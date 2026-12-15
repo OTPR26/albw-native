@@ -21,6 +21,9 @@
 #include <string.h>
 
 #include "../platform/gl.h"
+#include "fraglight.h"     /* fraglight_snap_lights (light scope) */
+#include "h3d.h"           /* H3D_INTERP_TAG (model scope) */
+#include "interp_math.h"  /* interp_rigid */
 
 /* ================================================================== GL entry points beyond gl.h
  * static (internal linkage, never in .dynsym: GitHub #82) with the GLPCS convention of platform/gl.h */
@@ -71,6 +74,7 @@ static void ip_gl_load(void) {
 /* ================================================================== configuration */
 
 static int g_enabled = -1;     /* -1: ALBW_INTERP not read yet */
+static int g_tags = -1;        /* interp_tags_wanted (any thread, __atomic): -1 not decided yet */
 static int g_perf_on = -1;
 static int g_seed_on = 1;
 static size_t g_arena_max, g_stage_max;
@@ -80,6 +84,7 @@ static const char *g_verify_dump;  /* ALBW_INTERP_VERIFY_DUMP (mismatch PPMs) */
 #ifndef ALBW_ANDROID   /* no debug present on Android (PR #104 F3) */
 static float g_present_alpha;      /* ALBW_INTERP_ALPHA: the debug present's alpha (0: off) */
 #endif
+static float g_perf_alpha;         /* ALBW_INTERP_PERF_ALPHA: the non-presenting probe's alpha (0: off; Android too) */
 
 int interp_parse_alpha(const char *s, float *out) {
     if (!s || (unsigned char)*s <= ' ') return 0;   /* empty, or leading white space (strtod would skip it) */
@@ -117,6 +122,17 @@ static void ip_cfg_load(void) {
         else g_present_alpha = a;
 #endif
     }
+    e = getenv("ALBW_INTERP_PERF_ALPHA");
+    if (e && *e) {
+        float a = 0.0f;
+        if (!g_enabled) fprintf(stderr, "interp: ALBW_INTERP_PERF_ALPHA needs ALBW_INTERP=1 (ignored)\n");
+        else if (!interp_parse_alpha(e, &a)) fprintf(stderr, "interp: ALBW_INTERP_PERF_ALPHA=%s is not a number in (0, 1] (ignored)\n", e);
+        else g_perf_alpha = a;
+#ifndef ALBW_ANDROID
+        if (g_perf_alpha > 0.0f && g_present_alpha > 0.0f)
+            fprintf(stderr, "interp: ALBW_INTERP_PERF_ALPHA is ignored while ALBW_INTERP_ALPHA's debug present replays\n");
+#endif
+    }
     e = getenv("ALBW_INTERP_SEED");
     if (e && !strcmp(e, "0")) g_seed_on = 0;
     e = getenv("ALBW_INTERP_ARENA_MB");
@@ -129,13 +145,32 @@ static void ip_cfg_load(void) {
 #ifdef ALBW_TEST_HOOKS
 void interp_debug_cfg_reload(void) {   /* as at process start: the next ip_cfg_load reads the environment again */
     g_enabled = g_perf_on = -1;
+    __atomic_store_n(&g_tags, -1, __ATOMIC_RELEASE);
     g_seed_on = 1;
 #ifndef ALBW_ANDROID
     g_present_alpha = 0.0f;
 #endif
+    g_perf_alpha = 0.0f;
 }
 #endif
-void interp_set_enabled(int on) { ip_cfg_load(); g_enabled = on != 0; }
+/* sdk/h3d.c's model tags (any thread: the game records commands where it runs; one getenv when not decided yet) */
+int interp_tags_wanted(void) {
+    int on = __atomic_load_n(&g_tags, __ATOMIC_ACQUIRE);
+    if (on < 0) {
+        const char *e = getenv("ALBW_INTERP");   /* as ip_cfg_load reads it */
+        int env = e && *e && strcmp(e, "0") != 0;
+        /* only over "not decided": an interp_set_enabled racing this first read wins (on: its value then) */
+        on = env;
+        int undecided = -1;
+        if (!__atomic_compare_exchange_n(&g_tags, &undecided, env, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) on = undecided;
+    }
+    return on;
+}
+void interp_set_enabled(int on) {
+    ip_cfg_load();
+    g_enabled = on != 0;
+    __atomic_store_n(&g_tags, g_enabled, __ATOMIC_RELEASE);
+}
 int interp_enabled(void) { ip_cfg_load(); return g_enabled; }
 int interp_perf_enabled(void) { ip_cfg_load(); return g_perf_on; }
 void interp_debug_set_seeding(int on) { ip_cfg_load(); g_seed_on = on != 0; }
@@ -148,7 +183,7 @@ static void *xrealloc(void *p, size_t n) {
 
 static const char *const FB_NAME[INTERP_FB_COUNT] = {
     "none", "disabled", "no-frame", "alpha", "cfg-gen", "inval-gen", "no-output", "uncaptured-dep",
-    "uncaptured-draw", "overflow", "missing-resource", "reentrant", "no-gl", "gl-error", "tex-mutated",
+    "uncaptured-draw", "overflow", "missing-resource", "reentrant", "no-gl", "gl-error", "tex-mutated", "patch-refused",
 };
 const char *interp_fallback_name(InterpFallback why) {
     return (unsigned)why < INTERP_FB_COUNT ? FB_NAME[why] : "?";
@@ -157,6 +192,21 @@ static const char *const ADMIT_NAME[INTERP_ADMIT_COUNT] = {
     "identity", "paired", "no-prev", "prev-ineligible", "id-gap", "cfg-gen", "prev-gens",
 };
 const char *interp_admit_name(InterpAdmit a) { return (unsigned)a < INTERP_ADMIT_COUNT ? ADMIT_NAME[a] : "?"; }
+static const char *const MODEL_NAME[INTERP_MODEL_COUNT] = {"lerped", "same", "unmatched", "count", "collision", "cut",
+                                                            "ambiguous"};
+const char *interp_model_result_name(InterpModelResult r) { return (unsigned)r < INTERP_MODEL_COUNT ? MODEL_NAME[r] : "?"; }
+static const char *const CAM_NAME[INTERP_CAM_RESULTS] = {"lerped", "same", "no-prev", "count", "cut-teleport", "cut-turn",
+                                                          "cut-proj", "cut-shear", "cut-nonfinite"};
+const char *interp_cam_result_name(InterpCamResult r) { return (unsigned)r < INTERP_CAM_RESULTS ? CAM_NAME[r] : "?"; }
+static const char *const NRM_NAME[INTERP_NRM_COUNT] = {"own", "near", "other", "other-cut", "ambiguous", "unmatched",
+                                                        "unmatched-after-other-program"};
+const char *interp_nrm_result_name(InterpNrmResult r) { return (unsigned)r < INTERP_NRM_COUNT ? NRM_NAME[r] : "?"; }
+static const char *const EFT_NAME[INTERP_EFT_COUNT] = {"matched", "unmatched", "static", "eye-unmatched"};
+const char *interp_eft_result_name(InterpEftResult r) { return (unsigned)r < INTERP_EFT_COUNT ? EFT_NAME[r] : "?"; }
+static const char *const LIGHT_NAME[INTERP_LIGHT_COUNT] = {"paired", "verbatim-same", "unpaired-sameval", "hold-nopass",
+                                                            "hold-count", "hold-dirflag", "hold-teleport", "hold-antipodal",
+                                                            "hold-shear", "hold-nonfinite", "keep-degenerate"};
+const char *interp_light_result_name(InterpLightResult r) { return (unsigned)r < INTERP_LIGHT_COUNT ? LIGHT_NAME[r] : "?"; }
 static InterpAdmit g_last_admit;
 InterpAdmit interp_last_admit(void) { return g_last_admit; }
 
@@ -208,6 +258,95 @@ typedef struct {
 
 enum { FR_EMPTY = 0, FR_BUILDING, FR_SEALED };
 
+/* ---------------------------------------------------------------- Phase 1 scopes (interp.h; SPEC 6.1, 6.2)
+ * The generic seam the scopes share. Per frame, built lazily by ip_scope_build at the first paired replay that needs the
+ * frame (nothing at all when interpolation never pairs): the ownership walk over the captured ops gives tag claims
+ * (IpClaim: a scope's identity over registers its tag claimed, with the arena offsets of the floats written there) and,
+ * per node and scope, the scope's entry for that node's draw (nsc). Per replay each scope evaluates its entries and the
+ * replay assembles one InterpPatch per draw. Scopes: the model scope (2D); the camera / NormMtx / EFT eye / light scopes
+ * (value-claimed, no tags) and the palette scope (post-write tags) join here. */
+enum { IP_SCOPE_MODEL = 0, IP_SCOPE_COUNT };
+#define IP_RUN_MAX 8          /* the VS_FLOAT ops right before a post-write tag the walk remembers */
+#define IP_CLAIM_SEGS 8       /* register segments (written by different ops) one claim may span */
+
+typedef struct {
+    uint8_t reg, count;       /* c[reg .. reg + count - 1] */
+    uint8_t pad[2];
+    uint32_t voff;            /* arena offset of their floats (inside the writing ROP_VS_FLOAT record) */
+} IpSeg;
+typedef struct {
+    uint8_t scope, post;      /* IP_SCOPE_*; post: claimed by a post-write tag */
+    uint8_t reg, count;       /* the registers it claims */
+    uint32_t a, b;            /* the tag's identity (model scope: matrix owner, resource) */
+    int32_t key;              /* the scope's key for it (model scope: MKey index) */
+    uint32_t seg0, nseg;      /* its segments in Frame.seg */
+} IpClaim;
+
+/* model scope: a frame's (model, register) keys and their distinct matrices in order of first appearance (a per-key
+   list). A matrix is one the model was drawn with: its 12 floats are read in the first such draw's captured VSF block
+   (voff), which the walk checked equals the tagged write - no pose data is copied */
+typedef struct {
+    uint32_t model, res;
+    uint8_t reg, collided;    /* collided: tagged under two resources in this frame */
+    uint8_t pad[2];
+    int32_t first;            /* its first value (index in mval), -1 none */
+    uint32_t nval;
+} MKey;
+typedef struct {
+    uint32_t key, voff;
+    int32_t next;             /* the key's next value, -1 none */
+} MVal;
+
+/* camera / NormMtx / effects / light scopes (Wave 2E; interp.h). Value-claimed: built from each kept draw's own VSF and
+   FL blocks, no tag. Registers of the H3D DefaultShader and the effects programs (render/h3d.c, render/effects.c) */
+#define IP_REG_NRM 3          /* c3..c5 NormMtx */
+#define IP_REG_EYE 85         /* c85 an effects draw's eye */
+#define IP_REG_CAM 86         /* c86..c89 ProjMtx, c90..c92 ViewMtx */
+#define IP_REG_VIEW 90
+#define IP_CAM_FLOATS 28      /* c86..c92 */
+#define IP_MATCH_TOL 1e-4f    /* a NormMtx rotation / an effects eye against a camera's */
+#define IP_NRM_MAX_CAND 8u    /* NormMtx OTHER candidates kept per draw (more: ambiguous), so Frame.cand grows with the
+                                 draws, never with draws x cameras */
+#define IP_F(r) ((uint32_t)(r) * 4u * (uint32_t)sizeof(float))   /* byte offset of register r in a VSF block */
+#define IP_VSB_OFF IP_F(RENDER_VS_FLOATS)                            /* ... of its bool mask (interp.h INTERP_BLK_VSF) */
+typedef struct {              /* a colour target of kept H3D / effects draws (identity: its surface without the object) */
+    InterpSurfDesc d;
+    uint32_t h3d;             /* its kept H3D draws */
+    int32_t first;            /* its camera instances in ordinal order (CInst list), -1 none */
+    uint32_t ninst;
+    int32_t efirst;           /* the effects camera values drawn on it (EVal list), -1 none */
+} CTgt;
+typedef struct {              /* a camera instance: a distinct c86..c92 value of a target's H3D draws */
+    uint32_t tgt, voff;       /* voff: arena offset of its c86 (in its first draw's VSF block) */
+    int32_t next;             /* the target's next instance (ordinal + 1), -1 */
+    uint32_t ord;
+    float eye[3];             /* E = -R^T t of its view */
+    int32_t lgrp[8];          /* light groups (pass = this instance, light id), -1 none */
+} CInst;
+typedef struct { uint32_t voff; int32_t next; } EVal;   /* an effects draw's camera c85..c92 (at voff) */
+typedef struct {              /* a (pass, light id) group: the distinct values of that light in that pass, in draw order */
+    uint32_t inst;
+    uint8_t id; uint8_t pad[3];
+    int32_t first;
+    uint32_t n;
+} LGrp;
+typedef struct {              /* a light value: the tuple (directional, position, spot direction), view space */
+    uint32_t grp, ord;
+    uint8_t dir; uint8_t pad[3];
+    float pos[3], spot[3];
+    int32_t next;
+} LVal;
+enum { CN_NONE = 0, CN_H3D, CN_EFT };
+enum { CNF_NRM_BITS = 1, CNF_TEXGEN = 2, CNF_VERTL = 4 };
+typedef struct {              /* a kept draw node's camera-scope entry */
+    uint8_t kind, nrm, flags, nl;   /* CN_*; H3D: InterpNrmResult class (OWN / OTHER / AMBIGUOUS / UNMATCHED[_AFTER]); CNF_*; light slots */
+    int32_t inst;             /* H3D: its camera instance; effects: the instance whose c86..c92 it has (-1 none) */
+    int32_t aux;              /* H3D: the NormMtx source instance (-1 none); effects: its eye source (-1 none) */
+    uint32_t cand0, ncand;    /* H3D NormMtx OTHER: the matching instances in Frame.cand (several: an ambiguity check);
+                                 effects: cand0 = its target */
+    int32_t lv[8];            /* per active light slot: its light value (LVal) */
+} CNode;
+
 typedef struct {
     int state;
     uint32_t submission_id, cfg_gen, inval_gen;
@@ -227,6 +366,39 @@ typedef struct {
     uint32_t ext_draws, kept_ext_draws, replayed_ext_draws;   /* extension (H3D) draws; replayed: by the last replay */
     uint64_t t_begin;
     uint64_t last_replay_fence;   /* fence point after the last replay of this frame (0 none) */
+    /* Phase 1 scopes (ip_scope_build, lazily at the first paired replay that needs this frame) */
+    int scoped;
+    IpClaim *claim; uint32_t nclaim, capclaim;
+    IpSeg *seg; uint32_t nseg, capseg;
+    int32_t *nsc; uint32_t capnsc;     /* per node x IP_SCOPE_COUNT: the scope's entry for the node's draw (-1: none) */
+    /* model scope */
+    MKey *mkey; uint32_t nmkey, capmkey;
+    uint32_t *mkh; uint32_t capmkh;    /* (model, register) -> key index + 1 (open addressing) */
+    MVal *mval; uint32_t nmval, capmval;
+    uint32_t mdraws;                   /* draws that belong to a model */
+    /* ... paired with the previous frame (ip_model_pair, cached for that frame's submission id): per value, the
+       previous frame's value of the same (model, register) it pairs with, or -1 - InterpModelResult (the snap reason) */
+    int32_t *mpair; uint32_t capmpair;
+    uint32_t mpair_sid;
+    int mpair_ok;
+    /* camera / NormMtx / effects / light scopes (ip_cam_build) */
+    CTgt *ctgt; uint32_t nctgt, capctgt;
+    CInst *cinst; uint32_t ncinst, capcinst;
+    EVal *ev; uint32_t nev, capev;
+    LGrp *lgrp; uint32_t nlgrp, caplgrp;
+    LVal *lval; uint32_t nlval, caplval;
+    int32_t *cand; uint32_t ncand, capcand;
+    CNode *cnode; uint32_t capcnode;    /* per node (kind CN_NONE: not a kept H3D / effects draw) */
+    int32_t cmain;                      /* the main instance, -1 */
+    uint32_t ch3d, ceft, clit;          /* kept H3D / effects / lit H3D draws */
+    /* ... paired with the previous frame (ip_cam_pair, cached for its submission id) */
+    int32_t *tpair; uint32_t captpair;  /* per target: the previous frame's target, -1 */
+    int32_t *cpair; uint32_t capcpair;  /* per instance: the previous instance it pairs with (also a cut one), -1 */
+    uint8_t *cres; uint32_t capcres;    /* per instance: InterpCamResult of the pair (before any mid-alpha cut) */
+    int32_t *lpair; uint32_t caplpair;  /* per light value: the previous value it interpolates from, or -1 - InterpLightResult */
+    uint32_t lswap;                     /* ... paired values equal to another ordinal's previous value (InterpPerf.light_swap) */
+    uint32_t cpair_sid;
+    int cpair_ok;
 } Frame;
 
 static Frame g_fr[3];
@@ -238,8 +410,10 @@ static unsigned g_present_tex;   /* this present's debug-present output for the 
 #ifdef ALBW_TEST_HOOKS
 static void (*g_node_hook)(int node);
 static void (*g_post_hook)(void);
+static void (*g_patch_hook)(int node, InterpPatch *patch);
 void interp_debug_set_node_hook(void (*fn)(int node)) { g_node_hook = fn; }
 void interp_debug_set_post_hook(void (*fn)(void)) { g_post_hook = fn; }
+void interp_debug_set_patch_hook(void (*fn)(int node, InterpPatch *patch)) { g_patch_hook = fn; }
 #define IP_TEST_HOOK(h, ...) do { if (h) h(__VA_ARGS__); } while (0)
 #else
 #define IP_TEST_HOOK(h, ...) do { } while (0)   /* production: no hooks, no dispatch */
@@ -463,6 +637,17 @@ static void ip_frame_clear(Frame *f) {
     f->draws = f->kept = f->kept_draws = f->seeds_needed = f->ops = 0;
     f->ext_draws = f->kept_ext_draws = f->replayed_ext_draws = 0;
     f->last_replay_fence = 0;
+    f->scoped = 0;
+    f->nclaim = f->nseg = 0;
+    f->nmkey = f->nmval = f->mdraws = 0;
+    if (f->mkh) memset(f->mkh, 0, f->capmkh * sizeof *f->mkh);
+    f->mpair_ok = 0;
+    f->mpair_sid = 0;
+    f->nctgt = f->ncinst = f->nev = f->nlgrp = f->nlval = f->ncand = 0;
+    f->cmain = -1;
+    f->ch3d = f->ceft = f->clit = 0;
+    f->cpair_ok = 0;
+    f->cpair_sid = 0;
 }
 
 /* ================================================================== capture */
@@ -818,6 +1003,965 @@ static __attribute__((noinline)) void ip_closure(Frame *f, uintptr_t top_display
     }
 }
 
+/* ================================================================== Phase 1 scopes (interp.h; SPEC 6.1, 6.2) */
+
+static uint32_t ip_mkey_slot(uint32_t model, uint8_t reg, uint32_t mask) {
+    return (uint32_t)((((uint64_t)model << 8) | reg) * 0x9E3779B97F4A7C15ull >> 32) & mask;
+}
+static int32_t ip_mkey_find(const Frame *f, uint32_t model, uint8_t reg) {
+    if (!f->capmkh) return -1;
+    uint32_t m = f->capmkh - 1;
+    for (uint32_t j = ip_mkey_slot(model, reg, m);; j = (j + 1) & m) {
+        uint32_t k = f->mkh[j];
+        if (!k) return -1;
+        if (f->mkey[k - 1].model == model && f->mkey[k - 1].reg == reg) return (int32_t)(k - 1);
+    }
+}
+static int32_t ip_mkey_add(Frame *f, uint32_t model, uint32_t res, uint8_t reg) {
+    if ((f->nmkey + 1) * 2 > f->capmkh) {   /* rebuilt at twice the size, at most half full */
+        f->capmkh = f->capmkh ? f->capmkh * 2 : 64;
+        f->mkh = xrealloc(f->mkh, f->capmkh * sizeof *f->mkh);
+        memset(f->mkh, 0, f->capmkh * sizeof *f->mkh);
+        for (uint32_t k = 0; k < f->nmkey; k++) {
+            uint32_t j = ip_mkey_slot(f->mkey[k].model, f->mkey[k].reg, f->capmkh - 1);
+            while (f->mkh[j]) j = (j + 1) & (f->capmkh - 1);
+            f->mkh[j] = k + 1;
+        }
+    }
+    if (f->nmkey == f->capmkey) {
+        f->capmkey = f->capmkey ? f->capmkey * 2 : 64;
+        f->mkey = xrealloc(f->mkey, f->capmkey * sizeof *f->mkey);
+    }
+    uint32_t k = f->nmkey++;
+    f->mkey[k] = (MKey){model, res, reg, 0, {0, 0}, -1, 0};
+    uint32_t j = ip_mkey_slot(model, reg, f->capmkh - 1);
+    while (f->mkh[j]) j = (j + 1) & (f->capmkh - 1);
+    f->mkh[j] = k + 1;
+    return (int32_t)k;
+}
+/* the key's value equal (bit for bit) to the 12 floats at arena offset voff, appended to its list if new */
+static int32_t ip_mval_get(Frame *f, int32_t key, uint32_t voff) {
+    MKey *k = &f->mkey[key];
+    int32_t last = -1;
+    for (int32_t v = k->first; v >= 0; last = v, v = f->mval[v].next)
+        if (!memcmp(f->arena + f->mval[v].voff, f->arena + voff, 12 * sizeof(float))) return v;
+    if (f->nmval == f->capmval) {
+        f->capmval = f->capmval ? f->capmval * 2 : 64;
+        f->mval = xrealloc(f->mval, f->capmval * sizeof *f->mval);
+    }
+    int32_t v = (int32_t)f->nmval++;
+    f->mval[v] = (MVal){(uint32_t)key, voff, -1};
+    if (last >= 0) f->mval[last].next = v;
+    else k->first = v;
+    k->nval++;
+    return v;
+}
+
+/* the registers a scope's tag claims */
+static int ip_scope_span(int scope) { return scope == IP_SCOPE_MODEL ? 3 : 0; }
+
+/* a claim of `scope` over c[reg .. reg + count - 1] written by the given segments (their floats in the arena) */
+static __attribute__((noinline)) int32_t ip_claim_new(Frame *f, int scope, int post, uint8_t reg, uint8_t count, uint32_t a,
+                                                      uint32_t b, const IpSeg *segs, uint32_t nseg) {
+    if (f->nclaim == f->capclaim) {
+        f->capclaim = f->capclaim ? f->capclaim * 2 : 64;
+        f->claim = xrealloc(f->claim, f->capclaim * sizeof *f->claim);
+    }
+    if (f->nseg + nseg > f->capseg) {
+        while (f->nseg + nseg > f->capseg) f->capseg = f->capseg ? f->capseg * 2 : 64;
+        f->seg = xrealloc(f->seg, f->capseg * sizeof *f->seg);
+    }
+    memcpy(f->seg + f->nseg, segs, nseg * sizeof *segs);
+    int32_t key = -1;
+    if (scope == IP_SCOPE_MODEL) {
+        key = ip_mkey_find(f, a, reg);
+        if (key < 0) key = ip_mkey_add(f, a, b, reg);
+        else if (f->mkey[key].res != b) f->mkey[key].collided = 1;
+    }
+    f->claim[f->nclaim] = (IpClaim){(uint8_t)scope, (uint8_t)(post != 0), reg, count, a, b, key, f->nseg, nseg};
+    f->nseg += nseg;
+    return (int32_t)f->nclaim++;
+}
+
+static void ip_cam_build(Frame *f);
+/* The ownership walk over the captured ops in stream order (every leaf op is a REC_OP before it executes, then a draw's
+ * blocks and its REC_DRAW). A tag claims registers for its scope:
+ *   pre-write (2D's model tag): the very next op is the ROP_VS_FLOAT that writes them (from its first register);
+ *   post-write (H3D_TAG_POST): the ROP_VS_FLOAT ops right before the tag wrote them (the latest writer of each).
+ * Any other float write clears the ownership of each register it writes, so a claim is intact while every register of it
+ * is still its own. A tag that does not find its write is an orphan. Per draw, each scope takes its latest claim when
+ * intact, the draw runs the scope's program and the draw's captured registers equal the claimed write bit for bit - else
+ * the draw is not the scope's (a mismatch: "stale", a writer the op stream does not show, e.g. the immediate API) */
+static __attribute__((noinline)) void ip_scope_build(Frame *f) {
+    uint64_t t0 = ip_now_ns();
+    f->scoped = 1;
+    size_t need = (size_t)f->nnode * IP_SCOPE_COUNT;
+    if (f->capnsc < need) {
+        f->capnsc = (uint32_t)need;
+        f->nsc = xrealloc(f->nsc, need * sizeof *f->nsc);
+    }
+    for (size_t i = 0; i < need; i++) f->nsc[i] = -1;
+    int32_t own[RENDER_VS_FLOATS];
+    for (int r = 0; r < RENDER_VS_FLOATS; r++) own[r] = -1;
+    int32_t act[IP_SCOPE_COUNT];
+    for (int s = 0; s < IP_SCOPE_COUNT; s++) act[s] = -1;
+    IpSeg run[IP_RUN_MAX];                /* the consecutive VS_FLOAT ops right before here, oldest first */
+    int nrun = 0;
+    int pend = 0;                         /* a pre-write tag waiting for its write */
+    uint8_t pscope = 0, preg = 0, pcount = 0;
+    uint32_t pa = 0, pb = 0;
+    uint32_t ni = 0;                      /* the next node (nodes are made in arena order) */
+    for (size_t at = 8; at + sizeof(RecHdr) <= f->alen;) {
+        RecHdr h;
+        memcpy(&h, f->arena + at, sizeof h);
+        uint32_t off = (uint32_t)(at + sizeof h);
+        at = off + ip_align8(h.len);
+        const uint8_t *p = f->arena + off;
+        if (h.type != REC_OP) {
+            if (pend) { pend = 0; g_perf.model_orphans++; }
+            nrun = 0;
+            if (h.type != REC_DRAW) continue;
+            while (ni < f->nnode && f->node[ni].rec < off) ni++;
+            if (ni >= f->nnode || f->node[ni].rec != off) continue;
+            uint32_t n = ni++;
+            if (h.len < sizeof(InterpDraw)) continue;
+            int32_t prog;
+            uint32_t vsf;
+            memcpy(&prog, p + offsetof(InterpDraw, prog_id), sizeof prog);
+            memcpy(&vsf, p + offsetof(InterpDraw, blk) + INTERP_BLK_VSF * sizeof(uint32_t), sizeof vsf);
+            /* model scope: the model program only (an EFT particle block's c1..c80 overlap UnivReg c25..c84) */
+            int32_t c = act[IP_SCOPE_MODEL];
+            if (c < 0 || prog != RPROG_H3D_DEFAULT) continue;
+            const IpClaim *cl = &f->claim[c];
+            bool intact = true;
+            for (int r = cl->reg; r < cl->reg + cl->count && intact; r++) intact = own[r] == c;
+            if (!intact) continue;
+            bool same = vsf != 0;
+            for (uint32_t s = 0; s < cl->nseg && same; s++) {
+                const IpSeg *sg = &f->seg[cl->seg0 + s];
+                same = !memcmp(f->arena + vsf + (size_t)sg->reg * 4 * sizeof(float), f->arena + sg->voff,
+                               (size_t)sg->count * 4 * sizeof(float));
+            }
+            if (!same) { g_perf.model_stale++; continue; }
+            f->nsc[(size_t)n * IP_SCOPE_COUNT + IP_SCOPE_MODEL] =
+                ip_mval_get(f, cl->key, vsf + (uint32_t)cl->reg * 4 * (uint32_t)sizeof(float));
+            f->mdraws++;
+            g_perf.model_owned++;
+            continue;
+        }
+        uint8_t unit, flags;
+        memcpy(&unit, p + offsetof(ROp, unit), 1);
+        memcpy(&flags, p + offsetof(ROp, flags), 1);
+        if (h.kind == ROP_VS_FLOAT && h.len >= offsetof(ROp, u.vsf.v)) {
+            uint8_t reg;
+            memcpy(&reg, p + offsetof(ROp, u.vsf.reg), 1);
+            unsigned cnt = unit > 16 ? 16 : unit;
+            if (h.len < offsetof(ROp, u.vsf.v) + (size_t)cnt * 4 * sizeof(float)) cnt = 0;   /* (never: op_len) */
+            uint32_t voff = off + (uint32_t)offsetof(ROp, u.vsf.v);
+            int32_t c = -1;
+            if (pend) {
+                pend = 0;
+                if (reg == preg && cnt >= pcount) {
+                    IpSeg sg = {reg, pcount, {0, 0}, voff};
+                    c = ip_claim_new(f, pscope, 0, preg, pcount, pa, pb, &sg, 1);
+                    act[pscope] = c;
+                    g_perf.model_tags++;
+                } else {
+                    g_perf.model_orphans++;   /* ... and this write is any other one */
+                }
+            }
+            for (unsigned r = reg; r < reg + cnt && r < RENDER_VS_FLOATS; r++)
+                own[r] = c >= 0 && r < (unsigned)preg + pcount ? c : -1;
+            if (nrun == IP_RUN_MAX) { memmove(run, run + 1, sizeof run - sizeof run[0]); nrun--; }
+            run[nrun++] = (IpSeg){reg, (uint8_t)cnt, {0, 0}, voff};
+            continue;
+        }
+        if (pend) { pend = 0; g_perf.model_orphans++; }
+        int was_run = nrun;
+        nrun = 0;   /* any other op ends the run */
+        if (h.kind != ROP_EXT || h.len < offsetof(ROp, u.ext.c)) continue;
+        uint16_t kind;
+        memcpy(&kind, p + offsetof(ROp, u.ext.kind), sizeof kind);
+        if (kind != H3D_INTERP_TAG) continue;
+        int scope = (flags & H3D_TAG_SCOPE) == H3D_TAG_MODEL ? IP_SCOPE_MODEL : -1;
+        if (scope < 0) continue;   /* a scope this build does not know */
+        uint8_t count = (uint8_t)ip_scope_span(scope);
+        uint32_t a, b;
+        memcpy(&a, p + offsetof(ROp, u.ext.a), sizeof a);
+        memcpy(&b, p + offsetof(ROp, u.ext.b), sizeof b);
+        if (unit + count > RENDER_VS_FLOATS) { g_perf.model_orphans++; continue; }
+        if (!(flags & H3D_TAG_POST)) {
+            pend = 1;
+            pscope = (uint8_t)scope;
+            preg = unit;
+            pcount = count;
+            pa = a;
+            pb = b;
+            continue;
+        }
+        /* post-write: each claimed register from the latest op of the run that wrote it, merged into segments */
+        IpSeg segs[IP_CLAIM_SEGS];
+        uint32_t nseg = 0;
+        bool ok = was_run > 0;
+        for (unsigned r = unit; r < (unsigned)unit + count && ok; r++) {
+            int k = was_run - 1;
+            while (k >= 0 && !(r >= run[k].reg && r < (unsigned)run[k].reg + run[k].count)) k--;
+            if (k < 0) { ok = false; break; }
+            uint32_t v = run[k].voff + (r - run[k].reg) * 4 * (uint32_t)sizeof(float);
+            if (nseg && segs[nseg - 1].reg + segs[nseg - 1].count == r &&
+                segs[nseg - 1].voff + segs[nseg - 1].count * 4 * (uint32_t)sizeof(float) == v)
+                segs[nseg - 1].count++;
+            else if (nseg < IP_CLAIM_SEGS)
+                segs[nseg++] = (IpSeg){(uint8_t)r, 1, {0, 0}, v};
+            else
+                ok = false;
+        }
+        if (!ok) { g_perf.model_orphans++; continue; }
+        int32_t c = ip_claim_new(f, scope, 1, unit, count, a, b, segs, nseg);
+        for (unsigned r = unit; r < (unsigned)unit + count; r++) own[r] = c;
+        act[scope] = c;
+        g_perf.model_tags++;
+    }
+    if (pend) g_perf.model_orphans++;
+    ip_cam_build(f);   /* the value-claimed camera / NormMtx / effects / light scopes (Wave 2E) */
+    uint64_t dt = ip_now_ns() - t0;
+    g_perf.walk_ns += dt;
+    ip_ring_put(INTERP_PCT_WALK, dt);
+}
+
+/* match the current frame's model keys with the previous frame's: (model, register), then the matrices of a matched key -
+   bit-identical ones with each other (a key's matrices are distinct, so at most one each), then the one left on each side
+   if exactly one is (a single matrix per frame always pairs so); several left are ambiguous (their order of first
+   appearance can change between frames: never blended into each other) and snap. Cached for the previous frame's
+   submission id (several sub-frames replay one pair) */
+static __attribute__((noinline)) void ip_model_pair(Frame *c, const Frame *p) {
+    if (c->mpair_ok && c->mpair_sid == p->submission_id) return;
+    if (c->capmpair < c->nmval) {
+        c->capmpair = c->nmval;
+        c->mpair = xrealloc(c->mpair, c->capmpair * sizeof *c->mpair);
+    }
+    for (uint32_t k = 0; k < c->nmkey; k++) {
+        const MKey *ck = &c->mkey[k];
+        int32_t pk = ip_mkey_find(p, ck->model, ck->reg);
+        InterpModelResult why = INTERP_MODEL_LERPED;   /* matched */
+        if (pk < 0) why = INTERP_MODEL_SNAP_UNMATCHED;
+        else if (ck->collided || p->mkey[pk].collided || p->mkey[pk].res != ck->res) why = INTERP_MODEL_SNAP_COLLISION;
+        else if (p->mkey[pk].nval != ck->nval) why = INTERP_MODEL_SNAP_COUNT;
+        if (why != INTERP_MODEL_LERPED) {
+            for (int32_t v = ck->first; v >= 0; v = c->mval[v].next) c->mpair[v] = -1 - (int32_t)why;
+            continue;
+        }
+        const MKey *pkey = &p->mkey[pk];
+        int32_t left = -1;
+        uint32_t nleft = 0;
+        for (int32_t v = ck->first; v >= 0; v = c->mval[v].next) {
+            int32_t m = -1;
+            for (int32_t pv = pkey->first; pv >= 0 && m < 0; pv = p->mval[pv].next)
+                if (!memcmp(p->arena + p->mval[pv].voff, c->arena + c->mval[v].voff, 12 * sizeof(float))) m = pv;
+            c->mpair[v] = m;
+            if (m < 0) { left = v; nleft++; }
+        }
+        if (nleft == 1) {   /* equal counts, one-to-one matches: exactly one previous matrix is left too */
+            int32_t pleft = -1;
+            for (int32_t pv = pkey->first; pv >= 0 && pleft < 0; pv = p->mval[pv].next) {
+                bool taken = false;
+                for (int32_t v = ck->first; v >= 0 && !taken; v = c->mval[v].next) taken = c->mpair[v] == pv;
+                if (!taken) pleft = pv;
+            }
+            c->mpair[left] = pleft >= 0 ? pleft : -1 - (int32_t)INTERP_MODEL_SNAP_AMBIGUOUS;
+        } else if (nleft > 1) {
+            for (int32_t v = ck->first; v >= 0; v = c->mval[v].next)
+                if (c->mpair[v] < 0) c->mpair[v] = -1 - (int32_t)INTERP_MODEL_SNAP_AMBIGUOUS;
+        }
+    }
+    c->mpair_sid = p->submission_id;
+    c->mpair_ok = 1;
+}
+
+/* one replay's model scope: per value of the current frame, its result and (LERPED) its interpolated matrix */
+static float (*g_mout)[12];
+static uint8_t *g_mres;
+static uint32_t g_capmo;
+static __attribute__((noinline)) void ip_model_eval(const Frame *c, const Frame *p, float alpha) {
+    if (g_capmo < c->nmval) {
+        g_capmo = c->nmval;
+        g_mout = xrealloc(g_mout, g_capmo * sizeof *g_mout);
+        g_mres = xrealloc(g_mres, g_capmo);
+    }
+    for (uint32_t v = 0; v < c->nmval; v++) {
+        int32_t pv = c->mpair[v];
+        if (pv < 0) { g_mres[v] = (uint8_t)(-1 - pv); continue; }
+        float a[12], b[12];
+        memcpy(a, p->arena + p->mval[pv].voff, sizeof a);
+        memcpy(b, c->arena + c->mval[v].voff, sizeof b);
+        InterpResult r = interp_rigid(a, b, alpha, g_mout[v]);
+        g_mres[v] = r & INTERP_SAME ? INTERP_MODEL_SAME : INTERP_IS_CUT(r) ? INTERP_MODEL_SNAP_CUT : INTERP_MODEL_LERPED;
+    }
+}
+
+/* ---------------------------------------------------------------- camera / NormMtx / effects / light scopes (Wave 2E) */
+
+static int ip_log_due(uint64_t n);
+static void *ip_grow(void *p, uint32_t *cap, uint32_t need, size_t elem) {
+    if (need <= *cap) return p;
+    uint32_t c = *cap ? *cap : 16;
+    while (c < need) c *= 2;
+    *cap = c;
+    return xrealloc(p, (size_t)c * elem);
+}
+static const float *ip_regs(const Frame *f, uint32_t vsf, int reg) {   /* register `reg` of a VSF block */
+    return (const float *)(const void *)(f->arena + vsf + IP_F(reg));
+}
+static const float *ip_inst_view(const Frame *f, int32_t i) {   /* c90..c92 of a camera instance */
+    return (const float *)(const void *)(f->arena + f->cinst[i].voff + IP_F(IP_REG_VIEW - IP_REG_CAM));
+}
+static const float *ip_inst_proj(const Frame *f, int32_t i) {
+    return (const float *)(const void *)(f->arena + f->cinst[i].voff);
+}
+static int ip_desc_eq(const InterpSurfDesc *a, const InterpSurfDesc *b) {   /* the target identity, not the object */
+    return a->addr == b->addr && a->w == b->w && a->h == b->h && a->ph == b->ph && a->fmt == b->fmt && a->scale == b->scale &&
+           a->depth == b->depth && a->display == b->display;
+}
+static int32_t ip_ctgt_find(const Frame *f, const InterpSurfDesc *d) {
+    for (uint32_t t = 0; t < f->nctgt; t++)
+        if (ip_desc_eq(&f->ctgt[t].d, d)) return (int32_t)t;
+    return -1;
+}
+/* the draw's target (its colour attachment, else its depth attachment), made on first sight; -1 none */
+static int32_t ip_ctgt_of(Frame *f, int32_t surf_c, int32_t surf_d) {
+    int32_t s = ip_surf_ok(f, surf_c) ? surf_c : ip_surf_ok(f, surf_d) ? surf_d : -1;
+    if (s < 0) return -1;
+    int32_t t = ip_ctgt_find(f, &f->surf[s].d);
+    if (t >= 0) return t;
+    f->ctgt = ip_grow(f->ctgt, &f->capctgt, f->nctgt + 1, sizeof *f->ctgt);
+    CTgt *c = &f->ctgt[f->nctgt];
+    memset(c, 0, sizeof *c);
+    c->d = f->surf[s].d;
+    c->d.key = 0;
+    c->first = c->efirst = -1;
+    return (int32_t)f->nctgt++;
+}
+/* the instance of target t whose c86..c92 equal the floats at arena offset voff bit for bit; made when `add` */
+static int32_t ip_cinst_get(Frame *f, int32_t t, uint32_t voff, int add) {
+    int32_t last = -1;
+    for (int32_t i = f->ctgt[t].first; i >= 0; last = i, i = f->cinst[i].next)
+        if (!memcmp(f->arena + f->cinst[i].voff, f->arena + voff, IP_CAM_FLOATS * sizeof(float))) return i;
+    if (!add) return -1;
+    f->cinst = ip_grow(f->cinst, &f->capcinst, f->ncinst + 1, sizeof *f->cinst);
+    int32_t i = (int32_t)f->ncinst++;
+    CInst *c = &f->cinst[i];
+    memset(c, 0, sizeof *c);
+    c->tgt = (uint32_t)t;
+    c->voff = voff;
+    c->next = -1;
+    c->ord = f->ctgt[t].ninst++;
+    for (int k = 0; k < 8; k++) c->lgrp[k] = -1;
+    interp_view_eye(ip_inst_view(f, i), c->eye);
+    if (last >= 0) f->cinst[last].next = i;
+    else f->ctgt[t].first = i;
+    return i;
+}
+/* max |a.xyz - b.xyz| over three rows (the rotation part of two 3x4 matrices); NaN for non-finite values */
+static float ip_rot_dev(const float *a, const float *b) {
+    float m = 0.0f;
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++) {
+            float d = a[r * 4 + c] - b[r * 4 + c];
+            if (d != d) return d;   /* NaN: never a match (a later finite component must not replace it) */
+            if (d < 0.0f) d = -d;
+            if (d > m) m = d;
+        }
+    return m;
+}
+/* the light value (dir, pos, spot) of group g, appended (next ordinal) if new */
+static int32_t ip_lval_get(Frame *f, int32_t g, uint8_t dir, const float pos[3], const float spot[3]) {
+    int32_t last = -1;
+    for (int32_t v = f->lgrp[g].first; v >= 0; last = v, v = f->lval[v].next) {
+        const LVal *l = &f->lval[v];
+        if (l->dir == dir && !memcmp(l->pos, pos, sizeof l->pos) && !memcmp(l->spot, spot, sizeof l->spot)) return v;
+    }
+    f->lval = ip_grow(f->lval, &f->caplval, f->nlval + 1, sizeof *f->lval);
+    int32_t v = (int32_t)f->nlval++;
+    LVal *l = &f->lval[v];
+    memset(l, 0, sizeof *l);
+    l->grp = (uint32_t)g;
+    l->ord = f->lgrp[g].n++;
+    l->dir = dir;
+    memcpy(l->pos, pos, sizeof l->pos);
+    memcpy(l->spot, spot, sizeof l->spot);
+    l->next = -1;
+    if (last >= 0) f->lval[last].next = v;
+    else f->lgrp[g].first = v;
+    return v;
+}
+
+/* a kept draw's record fields the camera scopes read */
+typedef struct { int32_t prog, surf_c, surf_d; uint32_t vsf, fl; } IpDrawRef;
+static IpDrawRef ip_draw_ref(const Frame *f, uint32_t n) {
+    IpDrawRef r;
+    const uint8_t *p = f->arena + f->node[n].rec;
+    memcpy(&r.prog, p + offsetof(InterpDraw, prog_id), sizeof r.prog);
+    memcpy(&r.surf_c, p + offsetof(InterpDraw, surf_c), sizeof r.surf_c);
+    memcpy(&r.surf_d, p + offsetof(InterpDraw, surf_d), sizeof r.surf_d);
+    memcpy(&r.vsf, p + offsetof(InterpDraw, blk) + INTERP_BLK_VSF * sizeof(uint32_t), sizeof r.vsf);
+    memcpy(&r.fl, p + offsetof(InterpDraw, blk) + INTERP_BLK_FL * sizeof(uint32_t), sizeof r.fl);
+    return r;
+}
+
+/* the frame's camera instances, NormMtx classes, effects cameras and light groups (interp.h), over its kept draws in
+   capture order: first the H3D draws' instances (an effects draw or a NormMtx may name a camera drawn later on), then
+   each draw's classification */
+static __attribute__((noinline)) void ip_cam_build(Frame *f) {
+    f->nctgt = f->ncinst = f->nev = f->nlgrp = f->nlval = f->ncand = 0;
+    f->cmain = -1;
+    f->ch3d = f->ceft = f->clit = 0;
+    f->cnode = ip_grow(f->cnode, &f->capcnode, f->nnode, sizeof *f->cnode);
+    for (uint32_t i = 0; i < f->nnode; i++) f->cnode[i].kind = CN_NONE;
+    for (uint32_t i = 0; i < f->nnode; i++) {
+        if (f->node[i].type != REC_DRAW || !f->node[i].keep) continue;
+        IpDrawRef d = ip_draw_ref(f, i);
+        if (d.prog != RPROG_H3D_DEFAULT || !d.vsf) continue;
+        int32_t t = ip_ctgt_of(f, d.surf_c, d.surf_d);
+        if (t < 0) continue;
+        CNode *cn = &f->cnode[i];
+        memset(cn, 0, sizeof *cn);
+        cn->kind = CN_H3D;
+        cn->inst = ip_cinst_get(f, t, d.vsf + IP_F(IP_REG_CAM), 1);
+        cn->aux = -1;
+        f->ctgt[t].h3d++;
+        f->ch3d++;
+    }
+    int32_t mt = -1;
+    for (uint32_t t = 0; t < f->nctgt; t++)
+        if (f->ctgt[t].h3d && (mt < 0 || f->ctgt[t].h3d > f->ctgt[mt].h3d)) mt = (int32_t)t;
+    if (mt >= 0) f->cmain = f->ctgt[mt].first;
+    uint32_t other_vsf = 0;   /* the VSF block of the last draw of another program (any draw: kept or pruned) */
+    for (uint32_t i = 0; i < f->nnode; i++) {
+        if (f->node[i].type != REC_DRAW) continue;
+        IpDrawRef d = ip_draw_ref(f, i);
+        if (d.prog != RPROG_H3D_DEFAULT) {
+            if (d.vsf) other_vsf = d.vsf;
+            if (d.prog != RPROG_EFT || !f->node[i].keep || !d.vsf) continue;
+            /* an effects draw: its view source (c86..c92 bit for bit) and eye source (c85 within IP_MATCH_TOL) */
+            int32_t t = ip_ctgt_of(f, d.surf_c, d.surf_d);
+            if (t < 0) continue;
+            CNode *cn = &f->cnode[i];
+            memset(cn, 0, sizeof *cn);
+            cn->kind = CN_EFT;
+            cn->inst = ip_cinst_get(f, t, d.vsf + IP_F(IP_REG_CAM), 0);
+            cn->aux = -1;
+            cn->cand0 = (uint32_t)t;
+            const float *eye = ip_regs(f, d.vsf, IP_REG_EYE);
+            for (int32_t k = f->ctgt[t].first; k >= 0 && cn->aux < 0; k = f->cinst[k].next) {
+                float m = 0.0f;
+                for (int c = 0; c < 3 && m == m; c++) {   /* a NaN sticks: never a match */
+                    float dd = eye[c] - f->cinst[k].eye[c];
+                    if (dd < 0.0f) dd = -dd;
+                    if (!(dd <= m)) m = dd;
+                }
+                if (m <= IP_MATCH_TOL) cn->aux = k;
+            }
+            /* its camera value, for the next frame's UI-camera test (InterpEftResult STATIC) */
+            int32_t last = -1, e = f->ctgt[t].efirst;
+            for (; e >= 0; last = e, e = f->ev[e].next)
+                if (!memcmp(f->arena + f->ev[e].voff, f->arena + d.vsf + IP_F(IP_REG_EYE), 8 * 4 * sizeof(float))) break;
+            if (e < 0) {
+                f->ev = ip_grow(f->ev, &f->capev, f->nev + 1, sizeof *f->ev);
+                f->ev[f->nev] = (EVal){d.vsf + IP_F(IP_REG_EYE), -1};
+                if (last >= 0) f->ev[last].next = (int32_t)f->nev;
+                else f->ctgt[t].efirst = (int32_t)f->nev;
+                f->nev++;
+            }
+            f->ceft++;
+            continue;
+        }
+        /* an H3D draw (kept or pruned) that rewrote c3..c5: they no longer hold the other program's value */
+        if (other_vsf && d.vsf && memcmp(ip_regs(f, d.vsf, IP_REG_NRM), ip_regs(f, other_vsf, IP_REG_NRM), 12 * sizeof(float)))
+            other_vsf = 0;
+        if (!f->node[i].keep || f->cnode[i].kind != CN_H3D) continue;
+        CNode *cn = &f->cnode[i];
+        int32_t inst = cn->inst;
+        uint32_t t = f->cinst[inst].tgt;
+        uint32_t vsb;
+        memcpy(&vsb, f->arena + d.vsf + IP_VSB_OFF, sizeof vsb);
+        /* generated texture coordinates (render/h3d.c: texcoord 0 without b9, 1 / 2 with b13 / b14 and no b10 / b11):
+           a TexMtx 003FA8AC may derive from the camera stays current (E10); vertex lights (b12) have no producer */
+        if (!(vsb >> 9 & 1) || (!(vsb >> 10 & 1) && (vsb >> 13 & 1)) || (!(vsb >> 11 & 1) && (vsb >> 14 & 1))) cn->flags |= CNF_TEXGEN;
+        if (vsb >> 12 & 1) cn->flags |= CNF_VERTL;
+        /* NormMtx: its own camera's rotation, else another instance's (own target, main target, the rest; ordinals) */
+        const float *nm = ip_regs(f, d.vsf, IP_REG_NRM), *own = ip_regs(f, d.vsf, IP_REG_VIEW);
+        float dev = ip_rot_dev(nm, own);
+        if (dev <= IP_MATCH_TOL) {
+            cn->nrm = INTERP_NRM_OWN;
+            cn->aux = inst;
+            if (!memcmp(nm, own, 12 * sizeof(float))) cn->flags |= CNF_NRM_BITS;
+            if (dev > g_perf.nrm_dev_max) g_perf.nrm_dev_max = dev;
+        } else {
+            cn->cand0 = f->ncand;
+            int32_t main_t = f->cmain >= 0 ? (int32_t)f->cinst[f->cmain].tgt : -1;
+            int over = 0;   /* more than IP_NRM_MAX_CAND match: ambiguous, none kept (bounded per draw) */
+            for (int pass = 0; pass < 3 && !over; pass++) {
+                for (uint32_t tt = 0; tt < f->nctgt && !over; tt++) {
+                    if (pass == 0 ? tt != t : pass == 1 ? ((int32_t)tt != main_t || tt == t) : (tt == t || (int32_t)tt == main_t))
+                        continue;
+                    for (int32_t k = f->ctgt[tt].first; k >= 0; k = f->cinst[k].next) {
+                        if (k == inst) continue;
+                        float dk = ip_rot_dev(nm, ip_inst_view(f, k));
+                        if (!(dk <= IP_MATCH_TOL)) continue;
+                        if (f->ncand - cn->cand0 >= IP_NRM_MAX_CAND) { over = 1; break; }
+                        f->cand = ip_grow(f->cand, &f->capcand, f->ncand + 1, sizeof *f->cand);
+                        f->cand[f->ncand++] = k;
+                        if (dk > g_perf.nrm_dev_max) g_perf.nrm_dev_max = dk;
+                    }
+                }
+            }
+            if (over) f->ncand = cn->cand0;
+            cn->ncand = f->ncand - cn->cand0;
+            if (over) {
+                cn->nrm = INTERP_NRM_AMBIGUOUS;
+            } else if (cn->ncand) {
+                cn->nrm = INTERP_NRM_OTHER;
+                cn->aux = f->cand[cn->cand0];
+                if (!memcmp(nm, ip_inst_view(f, cn->aux), 12 * sizeof(float))) cn->flags |= CNF_NRM_BITS;
+            } else {
+                cn->nrm = other_vsf && !memcmp(nm, ip_regs(f, other_vsf, IP_REG_NRM), 12 * sizeof(float))
+                              ? INTERP_NRM_UNMATCHED_AFTER_NONH3D : INTERP_NRM_UNMATCHED;
+            }
+        }
+        /* fragment lights: pass = the draw's camera instance; each active slot's value in its (pass, id) group */
+        FLSnapLights sl;
+        if (d.fl && fraglight_snap_lights(f->arena + d.fl, &sl) > 0) {
+            cn->nl = sl.n;
+            for (int k = 0; k < sl.n; k++) {
+                int id = sl.id[k];
+                int32_t g = f->cinst[inst].lgrp[id];
+                if (g < 0) {
+                    f->lgrp = ip_grow(f->lgrp, &f->caplgrp, f->nlgrp + 1, sizeof *f->lgrp);
+                    g = (int32_t)f->nlgrp++;
+                    f->lgrp[g] = (LGrp){(uint32_t)inst, (uint8_t)id, {0, 0, 0}, -1, 0};
+                    f->cinst[inst].lgrp[id] = g;
+                }
+                cn->lv[k] = ip_lval_get(f, g, sl.directional[id], sl.pos[id], sl.spot[id]);
+            }
+            f->clit++;
+        }
+    }
+}
+
+static InterpCamResult ip_cam_cut_reason(InterpResult r) {
+    if (r & INTERP_CUT_NONFINITE) return INTERP_CAM_CUT_NONFINITE;
+    if (r & INTERP_CUT_SHEAR) return INTERP_CAM_CUT_SHEAR;
+    if (r & INTERP_CUT_PROJ) return INTERP_CAM_CUT_PROJ;
+    if (r & INTERP_CUT_TELEPORT) return INTERP_CAM_CUT_TELEPORT;
+    if (r & INTERP_CUT_TURN) return INTERP_CAM_CUT_TURN;
+    return INTERP_CAM_CUT_NONFINITE;   /* (no other bit: the latch is 0) */
+}
+static int ip_cam_is_cut(int res) { return res >= INTERP_CAM_CUT_TELEPORT && res < INTERP_CAM_RESULTS; }
+static void ip_hist_put(uint64_t *h, float v, float bin) {
+    uint32_t b = v >= 0.0f && v < bin * (float)(INTERP_CAM_HIST - 1) ? (uint32_t)(v / bin) : INTERP_CAM_HIST - 1;
+    h[b]++;
+}
+
+/* pair the current frame's camera instances and light values with the previous frame's (interp.h). Cached for the
+   previous frame's submission id (several sub-frames replay one pair) */
+static __attribute__((noinline)) void ip_cam_pair(Frame *c, const Frame *p) {
+    if (c->cpair_ok && c->cpair_sid == p->submission_id) return;
+    c->tpair = ip_grow(c->tpair, &c->captpair, c->nctgt, sizeof *c->tpair);
+    c->cpair = ip_grow(c->cpair, &c->capcpair, c->ncinst, sizeof *c->cpair);
+    c->cres = ip_grow(c->cres, &c->capcres, c->ncinst, sizeof *c->cres);
+    c->lpair = ip_grow(c->lpair, &c->caplpair, c->nlval, sizeof *c->lpair);
+    for (uint32_t t = 0; t < c->nctgt; t++) {
+        int32_t pt = ip_ctgt_find(p, &c->ctgt[t].d);
+        c->tpair[t] = pt;
+        InterpCamResult why = pt < 0 || !p->ctgt[pt].ninst ? INTERP_CAM_NO_PREV
+                            : p->ctgt[pt].ninst != c->ctgt[t].ninst ? INTERP_CAM_COUNT_CHANGED : INTERP_CAM_LERPED;
+        int32_t pi = why == INTERP_CAM_LERPED ? p->ctgt[pt].first : -1;
+        for (int32_t i = c->ctgt[t].first; i >= 0; i = c->cinst[i].next, pi = pi >= 0 ? p->cinst[pi].next : -1) {
+            c->cpair[i] = -1;
+            c->cres[i] = (uint8_t)why;
+            if (why != INTERP_CAM_LERPED || pi < 0) continue;
+            c->cpair[i] = pi;
+            const float *v0 = ip_inst_view(p, pi), *v1 = ip_inst_view(c, i);
+            const float *p0 = ip_inst_proj(p, pi), *p1 = ip_inst_proj(c, i);
+            if (!memcmp(v0, v1, 12 * sizeof(float))) {
+                /* a still view: nothing to interpolate - unless its projection alone cut (a shot change at the same
+                   camera: an orthographic / perspective switch, a focal jump, a non-finite projection; E13 for the main
+                   camera). The projection is judged on its own: under the identity view, so that a view interp_view_cut
+                   rejects first (a mirror, NaN) cannot hide it */
+                static const float vid[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+                InterpResult pr = memcmp(p0, p1, 16 * sizeof(float)) ? interp_view_cut(vid, vid, p0, p1, 0) : 0;
+                c->cres[i] = (uint8_t)(pr ? ip_cam_cut_reason(pr) : INTERP_CAM_SAME);
+                continue;
+            }
+            InterpResult r = interp_view_cut(v0, v1, p0, p1, 0);
+            if (r) c->cres[i] = (uint8_t)ip_cam_cut_reason(r);
+            if (i != c->cmain) continue;
+            float de, dth;   /* the main camera's motion between the ticks (E11) */
+            interp_view_motion(v0, v1, &de, &dth);
+            if (!r) {
+                g_perf.cam_pairs++;
+                ip_hist_put(g_perf.cam_de, de, INTERP_CAM_DE_BIN);
+                ip_hist_put(g_perf.cam_dth, dth, INTERP_CAM_DTH_BIN);
+                if (de > g_perf.cam_de_max) g_perf.cam_de_max = de;
+                if (dth > g_perf.cam_dth_max) g_perf.cam_dth_max = dth;
+            } else if (g_perf_on > 0) {
+                static uint64_t ncut;
+                if (ip_log_due(++ncut))
+                    fprintf(stderr, "interp-cam: submission %u: main camera cut (%s): eye %.3f, forward %.1f deg\n",
+                            (unsigned)c->submission_id, CAM_NAME[c->cres[i]], (double)de, (double)dth);
+            }
+        }
+    }
+    /* light values: paired by (paired pass, id, ordinal) when both groups have as many values (D6, E14) */
+    c->lswap = 0;
+    for (uint32_t v = 0; v < c->nlval; v++) {
+        const LVal *l = &c->lval[v];
+        const LGrp *g = &c->lgrp[l->grp];
+        int32_t pi = c->cpair[g->inst];
+        if (pi < 0) { c->lpair[v] = -1 - (int32_t)INTERP_LIGHT_HOLD_NOPASS; continue; }
+        int32_t pg = p->cinst[pi].lgrp[g->id];
+        int32_t at = -1, same = -1;   /* the previous value at its ordinal; a bit-identical previous value */
+        for (int32_t q = pg >= 0 ? p->lgrp[pg].first : -1; q >= 0; q = p->lval[q].next) {
+            const LVal *o = &p->lval[q];
+            if (o->ord == l->ord) at = q;
+            if (same < 0 && o->dir == l->dir && !memcmp(o->pos, l->pos, sizeof o->pos) && !memcmp(o->spot, l->spot, sizeof o->spot))
+                same = q;
+        }
+        InterpLightResult why = INTERP_LIGHT_PAIRED;
+        if (pg < 0 || p->lgrp[pg].n != g->n || at < 0) why = INTERP_LIGHT_HOLD_COUNT;
+        else if (!p->lval[at].dir != !l->dir) why = INTERP_LIGHT_HOLD_DIRFLAG;
+        /* paired: bit-identical to its own ordinal's previous value - fixed in view space (camera attached, stale): the
+           current value (E5 (a)); else interpolated from it, also when it equals ANOTHER ordinal's previous value (the
+           order of first appearance moved: D6's ordinal key pairs it so all the same - counted, E7). Not paired: the
+           current value when the previous group had it bit for bit (E5 (c)), else world-hold */
+        if (why == INTERP_LIGHT_PAIRED) {
+            if (same == at) why = INTERP_LIGHT_VERBATIM_SAME;
+            else if (same >= 0) c->lswap++;
+        } else if (same >= 0) {
+            why = INTERP_LIGHT_UNPAIRED_SAMEVAL;
+        }
+        c->lpair[v] = why == INTERP_LIGHT_PAIRED ? at : -1 - (int32_t)why;
+    }
+    c->cpair_sid = p->submission_id;
+    c->cpair_ok = 1;
+}
+
+/* one replay's camera scopes: per instance its view at alpha (and eye delta), per light value its override */
+static float (*g_cv)[12];      /* per current instance: the view this replay draws it with (interpolated, else current) */
+static float (*g_cde)[3];      /* ... E(alpha) - E(current) (LERPED), else 0 */
+static uint8_t *g_cr;          /* ... InterpCamResult for this replay (a mid-alpha overflow cuts it here) */
+static uint32_t g_capcv;
+typedef struct { uint8_t fields, res; uint8_t pad[2]; float pos[3], spot[3]; } IpLo;
+static IpLo *g_lo;             /* per current light value: its override (fields 0: the captured value) and result */
+static uint32_t g_caplo;
+static int g_cam_cut;          /* this replay's main camera cut (E13): no patch at all */
+static int ip_zero3(const float v[3]) { return v[0] == 0.0f && v[1] == 0.0f && v[2] == 0.0f; }
+/* a light vector (position or direction) at alpha: interpolated (pair: from the previous value) or world-held */
+static InterpResult ip_light_vec(int dir, const float *v0, const float a0[3], const float *v1, const float a1[3],
+                                 const float *va, float alpha, float out[3]) {
+    if (dir && ip_zero3(a0) && ip_zero3(a1)) {   /* a zero vector (no spot direction): zero in every view */
+        memcpy(out, a1, 3 * sizeof(float));
+        return 0;
+    }
+    return dir ? interp_light_dir(v0, a0, v1, a1, va, alpha, out) : interp_light_pos(v0, a0, v1, a1, va, alpha, out);
+}
+static InterpLightResult ip_light_cut_reason(InterpResult r) {
+    if (r & INTERP_CUT_NONFINITE) return INTERP_LIGHT_HOLD_NONFINITE;
+    if (r & INTERP_CUT_SHEAR) return INTERP_LIGHT_HOLD_SHEAR;
+    if (r & INTERP_CUT_TELEPORT) return INTERP_LIGHT_HOLD_TELEPORT;
+    if (r & INTERP_CUT_ANTIPODAL) return INTERP_LIGHT_HOLD_ANTIPODAL;
+    return INTERP_LIGHT_KEEP_DEGENERATE;
+}
+static __attribute__((noinline)) void ip_cam_eval(const Frame *c, const Frame *p, float alpha) {
+    if (g_capcv < c->ncinst) {
+        g_capcv = c->ncinst;
+        g_cv = xrealloc(g_cv, g_capcv * sizeof *g_cv);
+        g_cde = xrealloc(g_cde, g_capcv * sizeof *g_cde);
+        g_cr = xrealloc(g_cr, g_capcv);
+    }
+    for (uint32_t i = 0; i < c->ncinst; i++) {
+        const float *v1 = ip_inst_view(c, (int32_t)i);
+        uint8_t res = c->cres[i];
+        memset(g_cde[i], 0, sizeof g_cde[i]);
+        if (res == INTERP_CAM_LERPED) {
+            const float *v0 = ip_inst_view(p, c->cpair[i]);
+            InterpResult r = interp_view(v0, v1, alpha, g_cv[i]);
+            if (INTERP_IS_CUT(r)) {
+                res = (uint8_t)ip_cam_cut_reason(r);   /* a mid-alpha result out of range: this sub-frame only */
+            } else {
+                float e0[3];
+                interp_view_eye(v0, e0);
+                for (int k = 0; k < 3; k++)
+                    g_cde[i][k] = e0[k] + (c->cinst[i].eye[k] - e0[k]) * alpha - c->cinst[i].eye[k];
+            }
+        }
+        if (res != INTERP_CAM_LERPED) memcpy(g_cv[i], v1, sizeof g_cv[i]);
+        g_cr[i] = res;
+    }
+    g_cam_cut = c->cmain >= 0 && ip_cam_is_cut(g_cr[c->cmain]);
+    if (g_caplo < c->nlval) {
+        g_caplo = c->nlval;
+        g_lo = xrealloc(g_lo, g_caplo * sizeof *g_lo);
+    }
+    for (uint32_t v = 0; v < c->nlval; v++) {
+        const LVal *l = &c->lval[v];
+        uint32_t inst = c->lgrp[l->grp].inst;
+        const float *v1 = ip_inst_view(c, (int32_t)inst), *va = g_cv[inst];
+        IpLo *o = &g_lo[v];
+        o->fields = 0;
+        memcpy(o->pos, l->pos, sizeof o->pos);
+        memcpy(o->spot, l->spot, sizeof o->spot);
+        int32_t lp = c->lpair[v];
+        InterpLightResult res = lp >= 0 ? INTERP_LIGHT_PAIRED : (InterpLightResult)(-1 - lp);
+        if (res == INTERP_LIGHT_VERBATIM_SAME || res == INTERP_LIGHT_UNPAIRED_SAMEVAL) { o->res = (uint8_t)res; continue; }
+        if (lp >= 0 && ip_cam_is_cut(g_cr[inst])) {   /* its pass cut (a shot change): never blended across it */
+            lp = -1;
+            res = INTERP_LIGHT_HOLD_NOPASS;
+        }
+        InterpResult rp = 0, rs = 0;
+        if (lp >= 0) {   /* paired, changed: from the previous value under the previous pass's view */
+            const LVal *q = &p->lval[lp];
+            const float *v0 = ip_inst_view(p, c->cpair[inst]);
+            rp = ip_light_vec(l->dir != 0, v0, q->pos, v1, l->pos, va, alpha, o->pos);
+            rs = ip_light_vec(1, v0, q->spot, v1, l->spot, va, alpha, o->spot);   /* the spot direction always (E8) */
+            int cut = (INTERP_IS_CUT(rp) && rp != INTERP_CUT_DEGENERATE) || (INTERP_IS_CUT(rs) && rs != INTERP_CUT_DEGENERATE);
+            if (cut) res = ip_light_cut_reason(INTERP_IS_CUT(rp) && rp != INTERP_CUT_DEGENERATE ? rp : rs);
+            else if (rp == INTERP_CUT_DEGENERATE || rs == INTERP_CUT_DEGENERATE) {
+                /* a vector with nothing to interpolate (zero at either end): its current value held in world space, as
+                   world-hold below (a zero current vector stays as it is), the other one interpolated */
+                res = INTERP_LIGHT_KEEP_DEGENERATE;
+                if (memcmp(va, v1, 12 * sizeof(float))) {
+                    if (rp == INTERP_CUT_DEGENERATE) ip_light_vec(l->dir != 0, v1, l->pos, v1, l->pos, va, alpha, o->pos);
+                    if (rs == INTERP_CUT_DEGENERATE) ip_light_vec(1, v1, l->spot, v1, l->spot, va, alpha, o->spot);
+                }
+            }
+            if (!cut) goto done;
+        }
+        /* world-hold: the current value taken to world space by its pass's current view, back by the replay's (a value
+           that is not interpolated never rides the interpolated camera; equal views give the captured value) */
+        memcpy(o->pos, l->pos, sizeof o->pos);
+        memcpy(o->spot, l->spot, sizeof o->spot);
+        if (memcmp(va, v1, 12 * sizeof(float))) {
+            rp = ip_light_vec(l->dir != 0, v1, l->pos, v1, l->pos, va, alpha, o->pos);
+            rs = ip_light_vec(1, v1, l->spot, v1, l->spot, va, alpha, o->spot);
+            (void)rp; (void)rs;   /* a cut leaves the captured value (out = curr) */
+        }
+    done:
+        o->res = (uint8_t)res;
+        if (memcmp(o->pos, l->pos, sizeof o->pos)) o->fields |= INTERP_FL_POS;
+        if (memcmp(o->spot, l->spot, sizeof o->spot)) o->fields |= INTERP_FL_SPOT;
+    }
+}
+
+/* per replay: the patch key of a draw's tuple of scope entries (S2: equal tuples share a key, unequal ones never do).
+   Open addressing, emptied per replay by an epoch */
+#define IP_PK_N 9   /* t[0]: the domain (1 VSF spans, 2 fragment-light overrides), then its entries */
+static struct { uint32_t epoch, key; int32_t t[IP_PK_N]; } *g_pk;
+static uint32_t g_capk, g_npk, g_pk_epoch;
+#ifdef ALBW_TEST_HOOKS
+static uint64_t g_pk_probes;   /* slots the lookups examined (interp_debug_patch_key_probes) */
+uint64_t interp_debug_patch_key_probes(void) { return g_pk_probes; }
+#define IP_PK_PROBE() (g_pk_probes++)
+#else
+#define IP_PK_PROBE() ((void)0)
+#endif
+/* a tuple's slot: FNV over its entries, then MurmurHash3's fmix64. Without the finalizer the multiply leaves small
+   consecutive value indices (the usual entries) in one slot, and the lookups probed linearly from it (quadratic) */
+static uint32_t ip_pk_slot(const int32_t t[IP_PK_N], uint32_t mask) {
+    uint64_t h = 0;
+    for (int s = 0; s < IP_PK_N; s++) h = (h ^ (uint32_t)t[s]) * 0x100000001b3ull;
+    h ^= h >> 33; h *= 0xff51afd7ed558ccdull;
+    h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ull;
+    h ^= h >> 33;
+    return (uint32_t)h & mask;
+}
+static void ip_patch_keys_reset(void) {
+    g_npk = 0;
+    if (++g_pk_epoch == 0) {   /* wrapped: every slot is stale again */
+        for (uint32_t i = 0; i < g_capk; i++) g_pk[i].epoch = 0;
+        g_pk_epoch = 1;
+    }
+}
+static uint32_t ip_patch_key(const int32_t t[IP_PK_N]) {
+    if ((g_npk + 1) * 2 > g_capk) {   /* grown: the live entries move over */
+        uint32_t ocap = g_capk, ncap = ocap ? ocap * 2 : 256;
+        __typeof__(g_pk) old = g_pk;
+        g_pk = calloc(ncap, sizeof *g_pk);
+        if (!g_pk) abort();
+        g_capk = ncap;
+        for (uint32_t i = 0; i < ocap; i++) {
+            if (old[i].epoch != g_pk_epoch) continue;
+            uint32_t j = ip_pk_slot(old[i].t, ncap - 1);
+            while (g_pk[j].epoch == g_pk_epoch) j = (j + 1) & (ncap - 1);
+            g_pk[j] = old[i];
+        }
+        free(old);
+    }
+    uint32_t m = g_capk - 1;
+    for (uint32_t j = ip_pk_slot(t, m);; j = (j + 1) & m) {
+        IP_PK_PROBE();
+        if (g_pk[j].epoch != g_pk_epoch) {
+            g_pk[j].epoch = g_pk_epoch;
+            memcpy(g_pk[j].t, t, sizeof g_pk[j].t);
+            g_pk[j].key = ++g_npk;
+            return g_pk[j].key;
+        }
+        if (!memcmp(g_pk[j].t, t, sizeof g_pk[j].t)) return g_pk[j].key;
+    }
+}
+
+/* one paired replay's scope counts (InterpPerf), added when the replay succeeds */
+typedef struct {
+    uint32_t model[INTERP_MODEL_COUNT], model_multi;
+    uint32_t cam[INTERP_CAM_RESULTS], cam_main[INTERP_CAM_RESULTS], cam_proj_diff, cam_draws, cam_draws_patched;
+    uint32_t nrm[INTERP_NRM_COUNT], nrm_patched, nrm_unmatched_main;
+    uint32_t eft[INTERP_EFT_COUNT], eft_patched, eft_eye_patched, eft_eye_dev[4];
+    uint32_t light[INTERP_LIGHT_COUNT], light_swap, lit_draws, fl_patched, fl_not_main, texgen_cam, vertl;
+    int span_conflict;   /* a scope's span did not fit (room, or registers another scope patches): the replay is refused */
+} IpRc;
+
+/* a span over registers no other span of the patch writes. 0: refused (room or an overlap) - two scopes claim the same
+   registers, so the draw has no consistent patch: rc->span_conflict, and the whole replay is refused (INTERP_FB_PATCH),
+   never a partial patch */
+static int ip_span_add(InterpPatch *pt, IpRc *rc, const float *v, int reg, int count) {
+    int ok = pt->nspan < INTERP_PATCH_SPANS;
+    for (int k = 0; ok && k < pt->nspan; k++)
+        if (reg < pt->span[k].reg + pt->span[k].count && pt->span[k].reg < reg + count) ok = 0;
+    if (!ok) {
+        rc->span_conflict = 1;
+        return 0;
+    }
+    pt->span[pt->nspan++] = (InterpRegSpan){v, (uint8_t)reg, (uint8_t)count, {0, 0}};
+    return 1;
+}
+
+/* the patch of node i's draw in this paired replay (NULL: verbatim); counts its scopes' results */
+static __attribute__((noinline)) const InterpPatch *ip_patch_for(const Frame *f, const Frame *p, uint32_t i, IpRc *rc) {
+    static InterpPatch pt;
+    static float nrm_rows[12], eye_reg[4];   /* derived register values (read during render_replay_draw only) */
+    if (g_cam_cut) return NULL;   /* E13: the main camera cut (a shot change) - the current frame exactly */
+    int32_t t[IP_PK_N], u[IP_PK_N];   /* the VSF / fragment-light patch-key tuples */
+    for (int k = 0; k < IP_PK_N; k++) t[k] = u[k] = -1;
+    t[0] = 1;
+    u[0] = 2;
+    pt.nspan = pt.nfl = 0;
+    pt.vsf_key = pt.fl_key = 0;
+    int32_t mv = f->nsc[(size_t)i * IP_SCOPE_COUNT + IP_SCOPE_MODEL];
+    if (mv >= 0) {
+        rc->model[g_mres[mv]]++;
+        if (f->mkey[f->mval[mv].key].nval > 1) rc->model_multi++;
+        if (g_mres[mv] == INTERP_MODEL_LERPED && ip_span_add(&pt, rc, g_mout[mv], f->mkey[f->mval[mv].key].reg, 3)) t[1] = mv;
+    }
+    const CNode *cn = &f->cnode[i];
+    if (cn->kind == CN_H3D) {
+        int32_t I = cn->inst;
+        rc->cam_draws++;
+        if (cn->flags & CNF_TEXGEN) rc->texgen_cam++;
+        if (cn->flags & CNF_VERTL) rc->vertl++;
+        if (g_cr[I] == INTERP_CAM_LERPED && memcmp(g_cv[I], ip_inst_view(f, I), sizeof g_cv[I]) &&
+            ip_span_add(&pt, rc, g_cv[I], IP_REG_VIEW, 3)) {
+            t[2] = I;
+            rc->cam_draws_patched++;
+        }
+        /* NormMtx: the matched camera's interpolated rotation (whole rows when they were its view bit for bit). A draw
+           whose own camera is cut or unpaired is drawn as the current frame (its view, its lights): so is its NormMtx,
+           also another camera's */
+        InterpNrmResult nc = (InterpNrmResult)cn->nrm;
+        int32_t src = cn->aux;
+        int own_cur = g_cr[I] != INTERP_CAM_LERPED && g_cr[I] != INTERP_CAM_SAME;
+        for (uint32_t k = 1; nc == INTERP_NRM_OTHER && k < cn->ncand; k++) {
+            const float *a = g_cv[src], *b = g_cv[f->cand[cn->cand0 + k]];
+            for (int r = 0; r < 3; r++)
+                if (memcmp(a + r * 4, b + r * 4, 3 * sizeof(float))) nc = INTERP_NRM_AMBIGUOUS;
+        }
+        if ((nc == INTERP_NRM_OWN || (nc == INTERP_NRM_OTHER && !own_cur)) && g_cr[src] == INTERP_CAM_LERPED) {
+            const float *va = g_cv[src], *rows = va;
+            int mode = 1;
+            if (!(cn->flags & CNF_NRM_BITS)) {   /* near: the rotation rows, the captured translation column */
+                IpDrawRef d = ip_draw_ref(f, i);
+                memcpy(nrm_rows, ip_regs(f, d.vsf, IP_REG_NRM), sizeof nrm_rows);
+                for (int r = 0; r < 3; r++) memcpy(nrm_rows + r * 4, va + r * 4, 3 * sizeof(float));
+                rows = nrm_rows;
+                mode = 2;
+            }
+            if (ip_span_add(&pt, rc, rows, IP_REG_NRM, 3)) {
+                t[3] = src;
+                t[4] = mode;
+                rc->nrm_patched++;
+            }
+        } else if (nc == INTERP_NRM_OTHER && g_cr[src] != INTERP_CAM_SAME) {
+            nc = INTERP_NRM_OTHER_CUT;
+        }
+        rc->nrm[nc]++;
+        if (nc == INTERP_NRM_OWN && !(cn->flags & CNF_NRM_BITS)) rc->nrm[INTERP_NRM_NEAR]++;
+        if (nc == INTERP_NRM_UNMATCHED && I == f->cmain) rc->nrm_unmatched_main++;
+        /* fragment lights: each active slot's override (one per light id) */
+        if (cn->nl) {
+            rc->lit_draws++;
+            if (I != f->cmain) rc->fl_not_main++;
+            for (int k = 0; k < cn->nl; k++) {
+                int32_t v = cn->lv[k];
+                const IpLo *o = &g_lo[v];
+                if (!o->fields) continue;
+                uint8_t id = f->lgrp[f->lval[v].grp].id;
+                int dup = 0;
+                for (int q = 0; q < pt.nfl; q++) dup |= pt.fl[q].id == id;
+                if (dup || pt.nfl >= INTERP_PATCH_LIGHTS) continue;   /* (one value per id: a repeated slot) */
+                InterpFlLight *l = &pt.fl[pt.nfl++];
+                memset(l, 0, sizeof *l);
+                l->id = id;
+                l->fields = o->fields;
+                memcpy(l->pos, o->pos, sizeof l->pos);
+                memcpy(l->spot, o->spot, sizeof l->spot);
+                u[1 + k] = v;
+            }
+            if (pt.nfl) rc->fl_patched++;
+        }
+    } else if (cn->kind == CN_EFT) {
+        int32_t I = cn->inst, K = cn->aux;
+        IpDrawRef d = ip_draw_ref(f, i);
+        const float *c85 = ip_regs(f, d.vsf, IP_REG_EYE);
+        if (I < 0) {   /* no camera of its target: verbatim (a UI camera when the previous frame drew it too) */
+            InterpEftResult er = INTERP_EFT_UNMATCHED;
+            int32_t ptg = f->tpair[cn->cand0];
+            for (int32_t e = ptg >= 0 ? p->ctgt[ptg].efirst : -1; e >= 0 && er == INTERP_EFT_UNMATCHED; e = p->ev[e].next)
+                if (!memcmp(p->arena + p->ev[e].voff, c85, 8 * 4 * sizeof(float))) er = INTERP_EFT_STATIC;
+            rc->eft[er]++;
+        } else {
+            rc->eft[K < 0 ? INTERP_EFT_EYE_UNMATCHED : INTERP_EFT_MATCHED]++;
+            if (g_cr[I] == INTERP_CAM_LERPED && memcmp(g_cv[I], ip_inst_view(f, I), sizeof g_cv[I]) &&
+                ip_span_add(&pt, rc, g_cv[I], IP_REG_VIEW, 3)) {
+                t[5] = I;
+                rc->eft_patched++;
+            }
+            if (K >= 0) {
+                float dev = 0.0f;
+                for (int c = 0; c < 3; c++) {
+                    float dd = c85[c] - f->cinst[K].eye[c];
+                    if (dd < 0.0f) dd = -dd;
+                    if (dd > dev) dev = dd;
+                }
+                rc->eft_eye_dev[dev == 0.0f ? 0 : dev < 1e-6f ? 1 : dev < 1e-5f ? 2 : 3]++;
+                /* the eye moves with camera K's eye (camera 0's in pass 1 too: never the view source's -R^T t, E9); a zero
+                   delta component keeps the captured bits (-0.0 included). Not when the camera it copied is cut or
+                   unpaired: that pass is drawn as the current frame */
+                if (g_cr[K] == INTERP_CAM_LERPED && (g_cr[I] == INTERP_CAM_LERPED || g_cr[I] == INTERP_CAM_SAME)) {
+                    memcpy(eye_reg, c85, sizeof eye_reg);
+                    for (int c = 0; c < 3; c++)
+                        if (g_cde[K][c] != 0.0f) eye_reg[c] += g_cde[K][c];
+                    if (memcmp(eye_reg, c85, sizeof eye_reg) && ip_span_add(&pt, rc, eye_reg, IP_REG_EYE, 1)) {
+                        t[6] = K;
+                        rc->eft_eye_patched++;
+                    }
+                }
+            }
+        }
+    }
+    if (pt.nspan) pt.vsf_key = ip_patch_key(t);
+    if (pt.nfl) pt.fl_key = ip_patch_key(u);
+    return pt.nspan || pt.nfl ? &pt : NULL;
+}
+
 __attribute__((noinline)) int interp_submission_seal(uintptr_t top_display) {
     Frame *f = ip_building();
     if (!f) return 0;
@@ -955,10 +2099,36 @@ __attribute__((noinline)) InterpStatus interp_replay_frame(float alpha, int out_
     if (!f->eligible) return ip_replay_fail(f->why ? f->why : INTERP_FB_NO_FRAME, why);
     InterpFallback g = ip_gens_check(f);
     if (g) return ip_replay_fail(g, why);
-    /* below 1: paired with the previous frame, or snapped (the current frame as at alpha 1, the reason counted). Phase 0
-       has no interpolation scopes: both replay the current frame verbatim */
+    /* below 1: paired with the previous frame, or snapped (the current frame as at alpha 1, the reason counted). A paired
+       replay interpolates the Phase 1 scopes (model matrices, cameras, NormMtx, effects cameras, fragment lights);
+       everything else, and every snapped replay, is the current frame verbatim */
     InterpAdmit admit = ip_admit(f, alpha);
     Frame *pf = admit == INTERP_ADMIT_PAIRED ? &g_fr[g_prev] : NULL;
+    IpRc rc;
+    memset(&rc, 0, sizeof rc);
+    if (pf) {   /* the scopes: built lazily for both frames (once each), paired once per pair, evaluated per replay */
+        if (!f->scoped) ip_scope_build(f);
+        if (!pf->scoped) ip_scope_build(pf);
+        uint64_t ts = ip_now_ns();
+        ip_model_pair(f, pf);
+        ip_model_eval(f, pf, alpha);
+        ip_cam_pair(f, pf);
+        ip_cam_eval(f, pf, alpha);
+        for (uint32_t i = 0; i < f->ncinst; i++) {
+            rc.cam[g_cr[i]]++;
+            if ((int32_t)i == f->cmain) rc.cam_main[g_cr[i]]++;
+            if (f->cpair[i] >= 0 && memcmp(ip_inst_proj(pf, f->cpair[i]), ip_inst_proj(f, (int32_t)i), 16 * sizeof(float)))
+                rc.cam_proj_diff++;
+        }
+        if (!g_cam_cut) {   /* a main-camera cut patches nothing (E13): no light result to count */
+            for (uint32_t v = 0; v < f->nlval; v++) rc.light[g_lo[v].res]++;
+            rc.light_swap = f->lswap;
+        }
+        ip_patch_keys_reset();
+        uint64_t dt = ip_now_ns() - ts;
+        g_perf.scope_ns += dt;
+        ip_ring_put(INTERP_PCT_SCOPE, dt);
+    }
     if (!render_replay_begin()) return ip_replay_fail(INTERP_FB_NO_GL, why);
     g_replaying = 1;
     ip_gl_load();
@@ -994,9 +2164,23 @@ __attribute__((noinline)) InterpStatus interp_replay_frame(float alpha, int out_
         case REC_DRAW: {
             InterpDraw d;
             memcpy(&d, f->arena + n->rec, sizeof d);
-            ok = render_replay_draw(&d, f->arena, g_twins, f->vbo, f->ibo);
+            const InterpPatch *patch = pf ? ip_patch_for(f, pf, i, &rc) : NULL;
+            if (rc.span_conflict) {   /* two scopes claim the draw's registers: refused whole (INTERP_FB_PATCH) */
+                ok = INTERP_REPLAY_PATCH_REFUSED;
+                break;
+            }
+#ifdef ALBW_TEST_HOOKS
+            static InterpPatch hp;   /* the test's copy (it may corrupt it) */
+            if (g_patch_hook) {
+                if (patch) hp = *patch;
+                else memset(&hp, 0, sizeof hp);
+                g_patch_hook((int)i, &hp);
+                patch = hp.nspan || hp.nfl || hp.vsf_key || hp.fl_key ? &hp : NULL;
+            }
+#endif
+            ok = render_replay_draw(&d, f->arena, g_twins, f->vbo, f->ibo, patch);
             draws++;
-            if (ok && d.kind == INTERP_DRAW_EXT) ext_draws++;
+            if (ok > 0 && d.kind == INTERP_DRAW_EXT) ext_draws++;
             break;
         }
         case REC_FILL: {
@@ -1019,7 +2203,8 @@ __attribute__((noinline)) InterpStatus interp_replay_frame(float alpha, int out_
         }
         default: break;
         }
-        if (!ok) r = INTERP_FB_MISSING_RESOURCE;
+        if (ok == INTERP_REPLAY_PATCH_REFUSED) r = INTERP_FB_PATCH;
+        else if (ok <= 0) r = INTERP_FB_MISSING_RESOURCE;
     }
     if (!r) {
         render_replay_set_output(0, g_twins[f->out_surf]);
@@ -1064,6 +2249,30 @@ __attribute__((noinline)) InterpStatus interp_replay_frame(float alpha, int out_
     if (admit == INTERP_ADMIT_PAIRED) {
         g_perf.paired++;
         if (!pf->eligible) g_perf.paired_prev_tex++;
+        for (int k = 0; k < INTERP_MODEL_COUNT; k++) g_perf.model[k] += rc.model[k];
+        g_perf.model_multi += rc.model_multi;
+        for (int k = 0; k < INTERP_CAM_RESULTS; k++) {
+            g_perf.cam[k] += rc.cam[k];
+            g_perf.cam_main[k] += rc.cam_main[k];
+        }
+        g_perf.cam_frame_cut += g_cam_cut != 0;
+        g_perf.cam_proj_diff += rc.cam_proj_diff;
+        g_perf.cam_draws += rc.cam_draws;
+        g_perf.cam_draws_patched += rc.cam_draws_patched;
+        for (int k = 0; k < INTERP_NRM_COUNT; k++) g_perf.nrm[k] += rc.nrm[k];
+        g_perf.nrm_patched += rc.nrm_patched;
+        g_perf.nrm_unmatched_main += rc.nrm_unmatched_main;
+        for (int k = 0; k < INTERP_EFT_COUNT; k++) g_perf.eft[k] += rc.eft[k];
+        g_perf.eft_patched += rc.eft_patched;
+        g_perf.eft_eye_patched += rc.eft_eye_patched;
+        for (int k = 0; k < 4; k++) g_perf.eft_eye_dev[k] += rc.eft_eye_dev[k];
+        for (int k = 0; k < INTERP_LIGHT_COUNT; k++) g_perf.light[k] += rc.light[k];
+        g_perf.light_swap += rc.light_swap;
+        g_perf.lit_draws += rc.lit_draws;
+        g_perf.fl_patched += rc.fl_patched;
+        g_perf.fl_not_main += rc.fl_not_main;
+        g_perf.texgen_cam += rc.texgen_cam;
+        g_perf.vertl += rc.vertl;
     }
     else if (admit != INTERP_ADMIT_IDENTITY) g_perf.snapped++;
     g_last_admit = admit;
@@ -1152,7 +2361,8 @@ void interp_perf_report(FILE *fp) {
             (unsigned long long)(p->idx_bytes_max >> 10), (unsigned long long)p->seeds_taken,
             (unsigned long long)p->tex_retired, (unsigned long long)p->tex_deleted, (unsigned long long)p->retire_deferred,
             (unsigned long long)p->fences, (unsigned long long)p->null_fence_grace);
-    static const char *const PCT_NAME[INTERP_PCT_COUNT] = {"submit", "seal", "replay", "gpu", "present", "guest-delay"};
+    static const char *const PCT_NAME[INTERP_PCT_COUNT] = {"submit", "seal", "replay", "gpu", "present", "guest-delay",
+                                                           "scope-walk", "scope-eval"};
     fprintf(fp, "interp-perf: p50 / p95 / p99 (ms):");
     for (int i = 0; i < INTERP_PCT_COUNT; i++)
         if (p->pct_samples[i])
@@ -1168,6 +2378,64 @@ void interp_perf_report(FILE *fp) {
     if (p->paired_prev_tex) fprintf(fp, " paired-prev-textures-changed %llu", (unsigned long long)p->paired_prev_tex);
     for (int i = INTERP_ADMIT_SNAP_NO_PREV; i < INTERP_ADMIT_COUNT; i++)
         if (p->admit[i]) fprintf(fp, " %s %llu", ADMIT_NAME[i], (unsigned long long)p->admit[i]);
+    fputc('\n', fp);
+    /* Phase 1 scopes: CPU totals of the walks (frames built at their first paired replay) and of the paired replays'
+       pairing + evaluation (their percentiles are the scope-walk / scope-eval series above). Model scope: the walked frames'
+       tags and model draws; the paired replays' model draws by result, and the share of them that took the previous frame
+       into account (interpolated, or bit-identical endpoints) */
+    fprintf(fp, "interp-perf: scopes: walk %.3f ms eval %.3f ms (totals)\n", (double)p->walk_ns / 1e6, (double)p->scope_ns / 1e6);
+    uint64_t mt = 0;
+    for (int i = 0; i < INTERP_MODEL_COUNT; i++) mt += p->model[i];
+    fprintf(fp, "interp-perf: model scope: tags %llu orphans %llu | draws %llu stale %llu | paired replays' model draws %llu:",
+            (unsigned long long)p->model_tags, (unsigned long long)p->model_orphans, (unsigned long long)p->model_owned,
+            (unsigned long long)p->model_stale, (unsigned long long)mt);
+    for (int i = 0; i < INTERP_MODEL_COUNT; i++) fprintf(fp, " %s %llu", MODEL_NAME[i], (unsigned long long)p->model[i]);
+    fprintf(fp, " (several matrices %llu)", (unsigned long long)p->model_multi);
+    if (mt) fprintf(fp, " | match %.2f%%\n", 100.0 * (double)(p->model[INTERP_MODEL_LERPED] + p->model[INTERP_MODEL_SAME]) / (double)mt);
+    else fprintf(fp, " | match -\n");
+    /* camera / NormMtx / effects / light scopes (Wave 2E): per paired replay, camera instances by result (the main one
+       apart), replays a main-camera cut left canonical, and the draws each scope patched or left current, by reason */
+    fprintf(fp, "interp-perf: camera scope: instances");
+    for (int i = 0; i < INTERP_CAM_RESULTS; i++) fprintf(fp, " %s %llu", CAM_NAME[i], (unsigned long long)p->cam[i]);
+    fprintf(fp, " | main");
+    for (int i = 0; i < INTERP_CAM_RESULTS; i++) fprintf(fp, " %s %llu", CAM_NAME[i], (unsigned long long)p->cam_main[i]);
+    fprintf(fp, " | frame cuts %llu | projection changed %llu | H3D draws %llu view patched %llu texgen %llu vertex-lit %llu\n",
+            (unsigned long long)p->cam_frame_cut, (unsigned long long)p->cam_proj_diff, (unsigned long long)p->cam_draws,
+            (unsigned long long)p->cam_draws_patched, (unsigned long long)p->texgen_cam, (unsigned long long)p->vertl);
+    fprintf(fp, "interp-perf: normmtx:");
+    for (int i = 0; i < INTERP_NRM_COUNT; i++) fprintf(fp, " %s %llu", NRM_NAME[i], (unsigned long long)p->nrm[i]);
+    fprintf(fp, " | patched %llu | unmatched on the main camera %llu | max deviation %.3g\n", (unsigned long long)p->nrm_patched,
+            (unsigned long long)p->nrm_unmatched_main, (double)p->nrm_dev_max);
+    uint64_t em = p->eft[INTERP_EFT_MATCHED] + p->eft[INTERP_EFT_EYE_UNMATCHED], eu = p->eft[INTERP_EFT_UNMATCHED];
+    fprintf(fp, "interp-perf: effects camera:");
+    for (int i = 0; i < INTERP_EFT_COUNT; i++) fprintf(fp, " %s %llu", EFT_NAME[i], (unsigned long long)p->eft[i]);
+    fprintf(fp, " | view patched %llu eye patched %llu | eye deviation 0 %llu <1e-6 %llu <1e-5 %llu <=1e-4 %llu",
+            (unsigned long long)p->eft_patched, (unsigned long long)p->eft_eye_patched, (unsigned long long)p->eft_eye_dev[0],
+            (unsigned long long)p->eft_eye_dev[1], (unsigned long long)p->eft_eye_dev[2], (unsigned long long)p->eft_eye_dev[3]);
+    if (em + eu) fprintf(fp, " | matched %.2f%%\n", 100.0 * (double)em / (double)(em + eu));
+    else fprintf(fp, " | matched -\n");
+    fprintf(fp, "interp-perf: lights: values");
+    for (int i = 0; i < INTERP_LIGHT_COUNT; i++) fprintf(fp, " %s %llu", LIGHT_NAME[i], (unsigned long long)p->light[i]);
+    fprintf(fp, " | ordinal swaps %llu | lit draws %llu patched %llu not on the main camera %llu\n",
+            (unsigned long long)p->light_swap, (unsigned long long)p->lit_draws, (unsigned long long)p->fl_patched,
+            (unsigned long long)p->fl_not_main);
+    /* the main camera's motion between ticks (paired, uncut): the cut thresholds' data (E11) */
+    fprintf(fp, "interp-perf: main camera motion: pairs %llu", (unsigned long long)p->cam_pairs);
+    if (p->cam_pairs) {
+        static const unsigned q[4] = {500, 990, 999, 1000};   /* per mille */
+        const uint64_t *hs[2] = {p->cam_de, p->cam_dth};
+        const float bins[2] = {INTERP_CAM_DE_BIN, INTERP_CAM_DTH_BIN}, maxv[2] = {p->cam_de_max, p->cam_dth_max};
+        for (int h = 0; h < 2; h++) {
+            fprintf(fp, h ? " | forward (deg) p50/p99/p99.9 <=" : " | eye distance p50/p99/p99.9 <=");
+            for (int k = 0; k < 3; k++) {
+                uint64_t need = (p->cam_pairs * q[k] + 999) / 1000, acc = 0;
+                int b = 0;
+                while (b < INTERP_CAM_HIST - 1 && (acc += hs[h][b]) < need) b++;
+                fprintf(fp, "%s%.3g", k ? "/" : " ", (double)(bins[h] * (float)(b + 1)));
+            }
+            fprintf(fp, " max %.3g", (double)maxv[h]);
+        }
+    }
     fputc('\n', fp);
 }
 
@@ -1198,6 +2466,22 @@ int interp_debug_frame_info(int which, InterpFrameInfo *out) {
     out->vtx_bytes = f->vlen;
     out->idx_bytes = f->ilen;
     out->last_replay_fence = f->last_replay_fence;
+    out->scoped = f->scoped;
+    out->model_keys = f->nmkey;
+    out->model_values = f->nmval;
+    out->model_draws = f->mdraws;
+    out->cam_main = -1;
+    if (f->scoped) {
+        for (uint32_t t = 0; t < f->nctgt; t++) out->cam_targets += f->ctgt[t].ninst > 0;
+        out->cam_instances = f->ncinst;
+        out->cam_main = f->cmain;
+        out->cam_h3d_draws = f->ch3d;
+        out->cam_eft_draws = f->ceft;
+        out->lit_draws = f->clit;
+        out->light_groups = f->nlgrp;
+        out->light_values = f->nlval;
+        out->nrm_cands = f->ncand;
+    }
     return 1;
 }
 
@@ -1269,12 +2553,19 @@ static float ip_present_alpha(void) {
     return g_force_alpha >= 0.0f ? g_force_alpha : g_present_alpha;
 #endif
 }
+static float g_force_perf_alpha = -1.0f;   /* interp_debug_set_perf_alpha (< 0: ALBW_INTERP_PERF_ALPHA's) */
+static float ip_perf_alpha(void) { return g_force_perf_alpha >= 0.0f ? g_force_perf_alpha : g_perf_alpha; }
 static int ip_probe(void) {
-    return ip_verify() || ip_present_alpha() > 0.0f || (g_force_probe >= 0 ? g_force_probe : g_perf_on > 0);
+    return ip_verify() || ip_present_alpha() > 0.0f || ip_perf_alpha() > 0.0f ||
+           (g_force_probe >= 0 ? g_force_probe : g_perf_on > 0);
 }
 void interp_debug_set_present_alpha(float alpha) {
     ip_cfg_load();
     g_force_alpha = alpha < 0.0f ? -1.0f : alpha > 0.0f && alpha <= 1.0f ? alpha : 0.0f;
+}
+void interp_debug_set_perf_alpha(float alpha) {
+    ip_cfg_load();
+    g_force_perf_alpha = alpha < 0.0f ? -1.0f : alpha > 0.0f && alpha <= 1.0f ? alpha : 0.0f;
 }
 unsigned interp_present_take(void) {
     unsigned t = g_present_tex;
@@ -1490,13 +2781,28 @@ static __attribute__((noinline)) void ip_present_replay(float alpha, int counted
     g_present_tex = tex;
 }
 
+/* ALBW_INTERP_PERF_ALPHA, the non-presenting probe: the waiting frame replayed at `alpha` (admitted or snapped) into
+   replay_screen[0] exactly as the debug present would, never composited (so also on Android). `counted` as above */
+static __attribute__((noinline)) void ip_perf_replay(float alpha, int counted) {
+    g_prod.perf_replays++;
+    InterpFallback why = INTERP_FB_NONE;
+    InterpStatus st = interp_replay_frame(alpha, g_pend.out_w, g_pend.out_h, &why);
+    if (st != INTERP_REPLAYED) {
+        if (!counted && (unsigned)why < INTERP_FB_COUNT) g_prod.fallback[why]++;
+        return;
+    }
+    g_prod.perf_replayed++;
+    g_prod.perf_admit[interp_last_admit()]++;
+}
+
 /* the probes' replays: VERIFY's (or PERF's) alpha 1 replay first, then the debug present's (which is PERF's probe when
-   it runs without VERIFY) */
+   it runs without VERIFY) or, without one, the non-presenting alpha probe's */
 static __attribute__((noinline)) void ip_probe_replay(void) {
-    float pa = ip_present_alpha();
+    float pa = ip_present_alpha(), qa = pa > 0.0f ? 0.0f : ip_perf_alpha();
     int counted = 0;
-    if (ip_verify() || !(pa > 0.0f)) counted = ip_probe_identity();
+    if (ip_verify() || !(pa > 0.0f || qa > 0.0f)) counted = ip_probe_identity();
     if (pa > 0.0f) ip_present_replay(pa, counted);
+    else if (qa > 0.0f) ip_perf_replay(qa, counted);
 }
 
 static uint64_t ip_fnv(const uint8_t *px, int w, int h) {
@@ -1671,6 +2977,12 @@ void interp_producer_report(FILE *fp) {
                 (unsigned long long)s.presented, (unsigned long long)s.present_fallbacks, (unsigned long long)s.present_other_top);
         for (int i = 0; i < INTERP_ADMIT_COUNT; i++)
             if (s.present_admit[i]) fprintf(fp, " %s %llu", ADMIT_NAME[i], (unsigned long long)s.present_admit[i]);
+    }
+    if (s.perf_replays) {
+        fprintf(fp, " | perf-alpha probe: replays %llu replayed %llu |", (unsigned long long)s.perf_replays,
+                (unsigned long long)s.perf_replayed);
+        for (int i = 0; i < INTERP_ADMIT_COUNT; i++)
+            if (s.perf_admit[i]) fprintf(fp, " %s %llu", ADMIT_NAME[i], (unsigned long long)s.perf_admit[i]);
     }
     fprintf(fp, " | cfg events:");
     for (int i = 0; i < INTERP_CFG_EVENT_COUNT; i++) fprintf(fp, " %s %llu", CFG_EV_NAME[i], (unsigned long long)s.cfg_events[i]);

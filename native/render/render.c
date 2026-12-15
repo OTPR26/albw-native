@@ -6494,6 +6494,7 @@ static void rcap_draw_state(Program *p, uint32_t kind) {
     if (p->fl) rcap_fl_block(&g_cap_d);
     g_cap_d.prog = (uintptr_t)p;
     g_cap_d.prog_name = p->prog;
+    g_cap_d.prog_id = R.prog_id;
     memcpy(g_cap_d.unit, g_cap_unit, sizeof g_cap_d.unit);
     /* One object on several units (the same texture entry, or the same render target): bind_unit writes each unit's
        sampler state into the OBJECT, so at the draw every such unit samples with the parameters the LAST of them set
@@ -6829,6 +6830,8 @@ static struct {
     uint32_t fill_seq;
 } g_rrp_saved;
 static uint32_t g_rrp_blk[INTERP_BLK_COUNT];   /* blocks applied last in this replay */
+static uint32_t g_rrp_key[INTERP_BLK_COUNT];   /* ... and the patch key each was applied under (InterpPatch vsf_key /
+                                                  fl_key; 0: verbatim): the cache key is (block, patch key) */
 static RGLPhys g_rrp_phys;                      /* the canonical physical GL state at render_replay_begin */
 static bool g_rrp_attr_saved;                   /* g_rrp_attr holds every generic attribute's current value */
 static GLfloat g_rrp_attr[RENDER_MAX_ATTRIBS][4];   /* ... as found at render_replay_begin, before any replay draw */
@@ -6876,6 +6879,7 @@ __attribute__((noinline)) int render_replay_begin(void) {
     g_replay_violation = false;
     g_cap_pending = false;
     memset(g_rrp_blk, 0, sizeof g_rrp_blk);
+    memset(g_rrp_key, 0, sizeof g_rrp_key);
     rgl_phys_save(&g_rrp_phys);   /* put back exactly at render_replay_end */
     /* units the replay samples beyond 0-3 (the LUTs: FL_LUT_UNIT, FOG_LUT_UNIT, and the rest up to RGL_UNITS): a
        sampler another GL user left bound there (a mipmapped one makes the single-level LUT incomplete) is replaced
@@ -7107,7 +7111,8 @@ static __attribute__((noinline)) int rrp_bind_unit(int i, const InterpUnit *cu, 
     }
 }
 
-__attribute__((noinline)) int render_replay_draw(const InterpDraw *d, const uint8_t *arena, const uintptr_t *twins, unsigned vbo, unsigned ibo) {
+__attribute__((noinline)) int render_replay_draw(const InterpDraw *d, const uint8_t *arena, const uintptr_t *twins, unsigned vbo, unsigned ibo,
+                                                 const InterpPatch *patch) {
     if (!R.replaying || !d || !arena) return 0;
     Program *p = (Program *)d->prog;
     if (!p || !d->prog_name || p->prog != d->prog_name) return 0;   /* validated, never rebuilt */
@@ -7122,22 +7127,47 @@ __attribute__((noinline)) int render_replay_draw(const InterpDraw *d, const uint
     Surface *z = surf_d >= 0 ? (Surface *)twins[surf_d] : NULL;
     if ((d->surf_c >= 0 && !c) || (surf_d >= 0 && !z) || (!c && !z)) return 0;
     if (!d->blk[INTERP_BLK_STATE] || !d->blk[INTERP_BLK_VSF]) return 0;
+    /* the Phase 1 scopes' patch (interp.c, interp.h InterpPatch): validated whole before anything (the state block too) is
+       applied, never partly applied (a refusal fails the whole replay: INTERP_FB_PATCH). Each applied block is cached with
+       the key of the patch it was applied under (0: verbatim) */
+    uint32_t vkey = patch ? patch->vsf_key : 0, fkey = patch ? patch->fl_key : 0;
+    if (patch) {
+        if (patch->nspan > INTERP_PATCH_SPANS || patch->nfl > INTERP_PATCH_LIGHTS || !patch->nspan != !vkey || !patch->nfl != !fkey)
+            return INTERP_REPLAY_PATCH_REFUSED;
+        if (patch->nfl && !d->blk[INTERP_BLK_FL]) return INTERP_REPLAY_PATCH_REFUSED;   /* overrides of no snapshot */
+        for (int i = 0; i < patch->nfl; i++) {
+            const InterpFlLight *l = &patch->fl[i];
+            if (l->id >= 8 || !l->fields || (l->fields & ~(INTERP_FL_POS | INTERP_FL_SPOT))) return INTERP_REPLAY_PATCH_REFUSED;
+        }
+        for (int i = 0; i < patch->nspan; i++) {
+            const InterpRegSpan *s = &patch->span[i];
+            if (!s->v || !s->count || s->reg + s->count > RENDER_VS_FLOATS) return INTERP_REPLAY_PATCH_REFUSED;
+            for (int j = 0; j < i; j++)   /* spans never overlap: two writes of one register are no patch */
+                if (s->reg < patch->span[j].reg + patch->span[j].count && patch->span[j].reg < s->reg + s->count)
+                    return INTERP_REPLAY_PATCH_REFUSED;
+        }
+    }
     if (d->blk[INTERP_BLK_STATE] != g_rrp_blk[INTERP_BLK_STATE]) {
         RRState st;
         memcpy(&st, arena + d->blk[INTERP_BLK_STATE], sizeof st);
         rrp_state_apply(&st);
         g_rrp_blk[INTERP_BLK_STATE] = d->blk[INTERP_BLK_STATE];
     }
-    if (d->blk[INTERP_BLK_VSF] != g_rrp_blk[INTERP_BLK_VSF]) {
+    if (d->blk[INTERP_BLK_VSF] != g_rrp_blk[INTERP_BLK_VSF] || vkey != g_rrp_key[INTERP_BLK_VSF]) {
         memcpy(R.vsf, arena + d->blk[INTERP_BLK_VSF], sizeof R.vsf);
         uint32_t vsb;
         memcpy(&vsb, arena + d->blk[INTERP_BLK_VSF] + offsetof(RRVsf, vsb), sizeof vsb);
         R.vsb = (uint16_t)vsb;
+        for (int i = 0; patch && i < patch->nspan; i++)
+            memcpy(&R.vsf[patch->span[i].reg * 4], patch->span[i].v, (size_t)patch->span[i].count * 4 * sizeof(float));
         g_rrp_blk[INTERP_BLK_VSF] = d->blk[INTERP_BLK_VSF];
+        g_rrp_key[INTERP_BLK_VSF] = vkey;
     }
-    if (d->blk[INTERP_BLK_FL] && d->blk[INTERP_BLK_FL] != g_rrp_blk[INTERP_BLK_FL]) {
-        if (!fraglight_replay_apply(arena + d->blk[INTERP_BLK_FL], arena)) return 0;
+    if (d->blk[INTERP_BLK_FL] && (d->blk[INTERP_BLK_FL] != g_rrp_blk[INTERP_BLK_FL] || fkey != g_rrp_key[INTERP_BLK_FL])) {
+        if (!fraglight_replay_apply(arena + d->blk[INTERP_BLK_FL], arena, patch ? patch->fl : NULL, patch ? patch->nfl : 0))
+            return 0;
         g_rrp_blk[INTERP_BLK_FL] = d->blk[INTERP_BLK_FL];
+        g_rrp_key[INTERP_BLK_FL] = fkey;
     }
     R.cur_c = c;
     R.cur_d = z;

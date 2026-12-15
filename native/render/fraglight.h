@@ -119,8 +119,21 @@ int fraglight_config(int cfg[4], int in[8]);
 size_t fraglight_snapshot_size(void);
 void fraglight_snapshot(void *out);            /* fraglight_snapshot_size() bytes, padding zeroed */
 void fraglight_replay_begin(void);
-/* NULL: the reset state; `arena`: the frame the snapshot was captured in. 0: a row is missing */
-int fraglight_replay_apply(const void *snap, const uint8_t *arena);
+/* NULL: the reset state; `arena`: the frame the snapshot was captured in. 0: a row is missing. ov[0 .. nov - 1]:
+   frame-interpolation overrides of light[ov.id] (interp.h InterpFlLight: INTERP_FL_POS / _SPOT fields, view space),
+   applied over the snapshot before it becomes the state (the caller validated them: id < 8, known fields) */
+struct InterpFlLight;
+int fraglight_replay_apply(const void *snap, const uint8_t *arena, const struct InterpFlLight *ov, int nov);
+/* frame interpolation (render/interp.c): the lights a captured snapshot (fraglight_snapshot bytes) lights with - the
+   active slots as fraglight_config counts them (n = enable ? max(nlights, 1) : 0, at most 8) and their light ids
+   (perm[k] & 7), and per light id its view-space position / direction, spot direction and directional flag. Returns n */
+typedef struct {
+    uint8_t n;
+    uint8_t id[8];                 /* slot k -> light id */
+    uint8_t directional[8];        /* by light id */
+    float pos[8][3], spot[8][3];   /* by light id */
+} FLSnapLights;
+int fraglight_snap_lights(const void *snap, FLSnapLights *out);
 int fraglight_replay_end(void);   /* 0: the replay's LUT texture could not be made (not exact) */
 unsigned fraglight_debug_tex(int replay);      /* tests: the LUT row texture (canonical / replay) */
 #ifdef ALBW_TEST_HOOKS   /* host tests only */

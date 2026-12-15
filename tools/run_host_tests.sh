@@ -560,9 +560,10 @@ suite_render_standalone() {
         clang -m"$m" -std=gnu11 -fsyntax-only -Wall -Wextra -Werror -Wno-unused-parameter -fms-extensions \
             -Wtentative-definition-incomplete-type -DALBW_ANDROID -DALBW_GLES -Inative/include "${SDL_CFLAGS[@]}" \
             native/render/render.c || return 1
-        clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-unused-parameter -fno-strict-aliasing -fms-extensions \
+        # -ffp-contract=off here and in interp_sandbox_test: interp_math.c is built as tools/link.sh builds the game
+        clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-unused-parameter -fno-strict-aliasing -fms-extensions -ffp-contract=off \
             -Inative/include "${SDL_CFLAGS[@]}" \
-            native/render/render.c native/render/interp.c native/render/spec_key.c native/render/prog_cache.c \
+            native/render/render.c native/render/interp.c native/render/interp_math.c native/render/spec_key.c native/render/prog_cache.c \
             native/render/fraglight.c native/render/prim.c native/render/effects.c native/render/font.c native/render/texdecode.c \
             native/render/test/render_shadow_test.c -lm -lpthread -no-pie -o "$TMP/render_shadow_test$m" || return 1
         "$TMP/render_shadow_test$m" || return 1
@@ -574,9 +575,9 @@ suite_render_standalone() {
         grep -q 'int gl_get_program_binary' "$TMP/progbin/progbin_block.inc" || return 1
         # ALBW_TEST_HOOKS: the test-only hooks (interp_debug_set_*_hook, fraglight_debug_set_upload_hook,
         # render_debug_trylock) exist only in this build, never in the game's
-        clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-unused-parameter -fno-strict-aliasing -fms-extensions \
+        clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-unused-parameter -fno-strict-aliasing -fms-extensions -ffp-contract=off \
             -DALBW_TEST_HOOKS -Inative/include -I"$TMP/progbin" "${SDL_CFLAGS[@]}" \
-            native/render/render.c native/render/interp.c native/render/spec_key.c native/render/prog_cache.c \
+            native/render/render.c native/render/interp.c native/render/interp_math.c native/render/spec_key.c native/render/prog_cache.c \
             native/render/fraglight.c native/render/prim.c native/render/effects.c native/render/font.c native/render/texdecode.c \
             native/render/h3d.c native/render/test/interp_sandbox_test.c -lm -lpthread -o "$TMP/interp_sandbox_test$m" || return 1
         "$TMP/interp_sandbox_test$m" || return 1
@@ -1023,6 +1024,7 @@ suite_gameplay() {
     run_gp64 selector383 -Idecomp/include "$G/test/selector383_test.c" native/compilefix/func_00383DF8.c || return 1
     run_gp64 argorder -Idecomp/include "$G/test/argorder_test.c" native/compilefix/func_002A52D8.c \
         native/compilefix/func_00109D78.c || return 1
+    run_gp64 selfret161 "$G/test/selfret161_test.c" native/compilefix/func_00161178.c || return 1
     # the decomp sources through tools/ptr32.py --native, as tools/link64.sh (run_tests.sh P32=1)
     local P=$TMP/p32 f SRC=()
     mkdir -p "$P"

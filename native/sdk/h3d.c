@@ -38,6 +38,9 @@
  *   00565204             material uniforms: combiner constants, blend colour, texture matrices
  *                        (c11-c18) + TexTran, border colours, MatAmbi / MatDiff
  *   00170378             NormMtx (c3) + hemisphere lighting constants
+ * With frame interpolation on, each unskinned world-matrix write (00170558, 00387E58, 002C3870) is
+ * preceded by a 2-word model tag, the model's static identity (ctx_model_mtx34, render/h3d.h
+ * H3D_INTERP_TAG); off, nothing is added.
  * Matrices are read from the game's objects when the producer runs (each frame), so animation
  * computed by the game's own code is what gets drawn.
  *
@@ -83,6 +86,7 @@ static void ss_free(void *p) { if (pmem_free) pmem_free(p); else free(p); }
 #ifdef ALBW_ARM64_LAYOUT
 #include "../render/arm64_memory.h"
 #endif
+#include "../render/interp.h"   /* interp_tags_wanted: frame-interpolation model tags (host side) */
 #include "../render/render.h"
 #include "../render/texdecode.h"
 
@@ -1790,6 +1794,25 @@ static void mtx34_mul(const float *a, const float *b, float *o) {
 /* 3x4 matrix (12 floats) -> 3 registers */
 static void ctx_mtx34(uint32_t *ctx, int reg, const float *m) { ctx_floats(ctx, reg, m, 3); }
 
+/* Frame interpolation, model scope (render/h3d.h H3D_INTERP_TAG, render/interp.h): the static identity of the unskinned
+ * model whose world matrix the very next op writes (registers reg .. reg + 2): model instance and resource (ResModel).
+ * Only while interpolation is on (interp_tags_wanted, decided on the host side: nothing of it is a static here);
+ * off, the command stream is exactly what it is without it. 2 words before the matrix op's 2, where the original
+ * wrote ~16 for the matrix alone. Equal tags share one op-pool entry: one per (model, resource, register), no pool
+ * growth per frame. A model drawn again right after itself (00170558's skip) writes neither: it keeps the identity. */
+static void ctx_model_mtx34(uint32_t *ctx, int reg, const float *m, uint32_t model, uint32_t res) {
+    if (interp_tags_wanted()) {
+        ROp op = op_new(ROP_EXT);
+        op.u.ext.kind = H3D_INTERP_TAG;
+        op.flags = H3D_TAG_MODEL;
+        op.unit = (uint8_t)reg;
+        op.u.ext.a = model;
+        op.u.ext.b = res;
+        ctx_rec(ctx, &op);
+    }
+    ctx_mtx34(ctx, reg, m);
+}
+
 /* mesh -> its culling entry (model +0x68, 0x1C bytes per mesh, mesh index = (mesh - model+0x40) / 0x38) */
 static uint32_t mesh_cull(uint32_t mesh) {
     uint32_t model = G32(mesh, 0x2C);
@@ -2037,7 +2060,7 @@ void func_00170558(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y) {
         } else {
             float m[12];
             read_mtx(model + 0x104, m, 12);
-            ctx_mtx34(ctx, G8(loc, 0x1A), m);
+            ctx_model_mtx34(ctx, G8(loc, 0x1A), m, model, G32(G32(elem, 0x90), 0x2C));
         }
     }
     uint32_t mesh = G32(elem, 0x90);
@@ -2104,7 +2127,7 @@ void func_00387E58(uint32_t obj, uint32_t *ctx, uint32_t loc, uint32_t x) {
     if (!G8(model, 0x16B)) {
         float m[12];
         read_mtx(model + 0x104, m, 12);
-        ctx_mtx34(ctx, G8(loc, 0x1A), m);
+        ctx_model_mtx34(ctx, G8(loc, 0x1A), m, model, G32(G32(model, 0x50), 8));
     } else {
         if (!(data_007270F4 & 1) && func_00100174(&data_007270F4)) {
             static const float id[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
@@ -2146,7 +2169,7 @@ int32_t func_002C3870(uint32_t obj, uint32_t *ctx, uint32_t loc, uint32_t res) {
     }
     float m[12];
     read_mtx(obj + 0x34, m, 12);
-    ctx_mtx34(ctx, G8(loc, 0x1A), m);
+    ctx_model_mtx34(ctx, G8(loc, 0x1A), m, obj, G32(res, 8));   /* the object owns the matrix: its identity */
     func_005681C0(G32(G32(res, 8), 0x40), ctx, 0, 0);
     return 0;
 }

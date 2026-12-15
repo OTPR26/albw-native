@@ -1399,6 +1399,7 @@ static void ext_op(const ROp *op) {
         break;
     case H3D_BLENDCOLOR: memcpy(render_frag_state()->blend_color, &a, 4); render_frag_dirty(); break;
     case H3D_TEXBORDER: memcpy(render_texunit(op->unit)->border, &a, 4); break;
+    case H3D_INTERP_TAG: break;   /* provenance for the frame-interpolation capture only (render/interp.c) */
     default: break;
     }
 }

@@ -58,10 +58,75 @@
  * old generation and still publish.
  *
  * Phase 0 replays the current frame exactly (the sandbox-leak gate): alpha 1, or an alpha in (0, 1) admitted with the
- * previous frame or snapped (InterpAdmit) - without interpolation scopes both show the current frame verbatim. The real
- * game's producer is wired through sdk/gfx.c (see "producer wiring" below), where only debug probes replay (and, with
- * ALBW_INTERP_ALPHA, the debug present). Phase 1 adds the submission-scoped interpolation, Phase 2 the display
- * scheduling (plat_end_frame integration).
+ * previous frame or snapped (InterpAdmit). The real game's producer is wired through sdk/gfx.c (see "producer wiring"
+ * below), where only debug probes replay (and, with ALBW_INTERP_ALPHA, the debug present). Phase 1 adds the
+ * submission-scoped interpolation (the model scope below is its first scope; every other value still replays verbatim),
+ * Phase 2 the display scheduling (plat_end_frame integration).
+ *
+ * Phase 1 scopes (SPEC 6.1, 6.2). A paired replay (never an alpha 1 or snapped one) builds, for its two frames, what
+ * each scope knows about them - lazily, once per frame, at the first paired replay that needs it - pairs them once per
+ * pair and evaluates them at the replay's alpha; each kept draw then gets one InterpPatch (register spans, later also
+ * fragment-light overrides) applied by render_replay_draw before the uniform upload. Tag-claimed scopes read the
+ * ownership walk over the frame's captured ops in stream order: a pre-write tag claims the registers the very next op, a
+ * ROP_VS_FLOAT, writes; a post-write tag (H3D_TAG_POST) the ones the ROP_VS_FLOAT ops right before it wrote - the latest
+ * writer of each, among the last 8 float writes with no other op or record in between (a top-level command range's
+ * boundary ends that run too; nested CALLs and decoded blobs record no boundary, so the walk cannot tell a callee's
+ * writes from its caller's: the producer must record a post-write tag in the same command list as its writes) - else the
+ * tag is an orphan; any other float write ends the claim of each register it writes. Per draw a scope takes its latest
+ * claim when the claim is intact, the draw runs the scope's program, and the draw's captured registers there equal the
+ * claimed writes bit for bit (else "stale": a writer the op stream does not show). No pose data is copied: values are
+ * read from the frame's own captured ops and blocks.
+ *
+ * Model scope (Wave 2D; SPEC 6.1.2, 6.2.3), the first scope. sdk/h3d.c records an H3D_INTERP_TAG op (render/h3d.h: a
+ * static identity, matrix owner + resource + register, 2 command words) right before each world-matrix write of an
+ * unskinned model (00170558, 00387E58, 002C3870; not 00171510's wall strip, which writes through h3d_rec_matrix34
+ * untagged and so replays the current frame, SPEC 6.2.7), only while interp_tags_wanted(). The claim covers the draws
+ * after it, also across 00170558's skip of a repeated model, and only RPROG_H3D_DEFAULT draws (an effects particle block
+ * overlaps UnivReg). Per frame each (model, register) key keeps the distinct matrices its draws had. A paired replay
+ * matches the current frame's key with the previous frame's (model, register) and pairs their matrices: bit-identical
+ * ones with each other, then the one matrix left on each side, if exactly one is (a single matrix per frame, the usual
+ * case, always pairs so). Several left on each side cannot be told apart (the order of first appearance can change between
+ * frames) and snap. A paired matrix gives the model's draws interp_rigid(previous, current, alpha) in its registers;
+ * everything else of the draw is the current frame's. A mismatch never blends: the draw shows the current matrix and the
+ * reason is counted (InterpModelResult: no such key before, a different matrix count, an identity naming another
+ * resource, interp_rigid's guards, several unpaired matrices). Known limits: the identity has no lifetime generation (an
+ * address reused between two frames by an object of the same resource pairs with the old one; interp_rigid's teleport
+ * guard catches only a jump), and with the op pool full (render.c POOL_MAX live ops, where the renderer already drops
+ * ops with a warning) a tag can take the slot the canonical op after it would have had.
+ *
+ * Camera, NormMtx, effects and light scopes (Wave 2E; SPEC 6.1.1, 6.1.4, 6.2.2, 6.2.5). No tag and no game-side change:
+ * they read what every kept draw already captured, its registers (VSF block) and fragment-lighting snapshot (FL block).
+ *   Camera instances. An RPROG_H3D_DEFAULT draw's camera is c86..c92 (ProjMtx, ViewMtx). Per colour target (its surface
+ *   identity without the renderer's object), each distinct camera value bit for bit is an instance; its ordinal is the
+ *   order of first appearance on the target. The main instance is ordinal 0 on the target with the most kept H3D draws.
+ *   A paired replay pairs the targets of the two frames, and on a target with as many instances in both the instances
+ *   by ordinal (another count snaps the whole target: INTERP_CAM_COUNT_CHANGED; a target new in the current frame:
+ *   INTERP_CAM_NO_PREV). A pair is cut by interp_view_cut (with both projections; held for the pair; a still view's
+ *   projection change is judged on its own, so a view the cut rejects first cannot hide it). A paired, uncut,
+ *   changed instance's draws take interp_view(previous, current, alpha) in c90..c92; the projection stays the current
+ *   one (counted when it differs). A cut of the main instance is a shot change: the whole replay is the current frame
+ *   (no patch at all, model scope included); any other instance's cut only keeps its own draws' camera.
+ *   NormMtx (c3..c5): the rotation rows of a camera's view (within 1e-4; a NaN never matches): the draw's own camera,
+ *   else another instance (own target, main target, then the rest, in ordinal order; several that interpolate
+ *   differently, or more than 8, are ambiguous). The matched camera's interpolated rotation replaces them (the whole
+ *   rows when they were its view bit for bit, else the rotation with the translation column kept); otherwise the current
+ *   NormMtx (counted) - also when the draw's own camera is cut or unpaired (its pass is drawn as the current frame).
+ *   Effects draws (RPROG_EFT, passes 0 / 1 copy the preceding layer's camera, 003EF0F8): a draw whose c86..c92 equal an
+ *   instance of its target bit for bit takes that instance's interpolated view; its eye c85 (camera 0's eye, also in
+ *   pass 1) moves by the eye delta of the instance whose current eye it is (within 1e-4), unless the instance it copied
+ *   is cut or unpaired. Others stay verbatim (the fixed UI camera of passes 2 / 3).
+ *   Fragment lights (D6, render-side). A lit H3D draw's pass is its camera instance; a light value is the tuple
+ *   (directional, position, spot direction) of an active slot's light id, and its ordinal the order of first appearance
+ *   of that value in the (pass, id) group. Values pair by (paired pass, id, ordinal) when both groups have as many values.
+ *   A paired, changed value is taken to world space by its pass's view in each frame and back by the replay's view
+ *   (interp_light_pos / _dir; the spot direction always); a bit-identical one stays (it is fixed in view space: camera
+ *   attached or stale). An unpaired value (another count, a pass not paired, point vs directional) that appears in the
+ *   previous pass's group unchanged stays too; any other, and a pair the light math cuts (a world-space jump), holds its
+ *   current world position under the replay's view (world-hold: never a view-space value riding the interpolated
+ *   camera; so does a vector zero at either end, the other one interpolating). The producing view is approximated by
+ *   the pass's view (exact for layer 0, counted otherwise).
+ *   Two scopes that would patch the same registers of a draw refuse the replay (INTERP_FB_PATCH): never a partial patch.
+ * Snapped reasons are counted in InterpPerf (cam, nrm, eft, light; ALBW_INTERP_PERF "camera scope" lines).
  * Host side: /native/render/ is outside save states (tools/gen_ssmap.py). */
 #pragma once
 #include <stddef.h>
@@ -88,6 +153,8 @@ typedef enum {
     INTERP_FB_NO_GL,            /* renderer not ready */
     INTERP_FB_GL_ERROR,         /* a GL error (or other GL failure signal) inside the captured submission */
     INTERP_FB_TEX_MUTATED,      /* the canonical renderer changed (in place) a texture object the frame samples */
+    INTERP_FB_PATCH,            /* render_replay_draw refused a Phase 1 patch (a malformed span or fragment-light
+                                   override: an interp.c bug, never a partial patch) */
     INTERP_FB_COUNT
 } InterpFallback;
 
@@ -100,8 +167,9 @@ const char *interp_fallback_name(InterpFallback why);
    eligible (or eligible at its seal and demoted since only by an in-place texture write, INTERP_FB_TEX_MUTATED with
    its capture not failed: pairing takes no texture from it, InterpPerf.paired_prev_tex), the current one's submission id exactly the previous id + 1, the same render_cfg_gen at both captures, and
    both frames passing the generation check now. Otherwise the replay SNAPS: it shows the current frame exactly as at
-   alpha 1 and counts the reason (never a silent fallback). Phase 0 has no interpolation scopes yet (Phase 1 adds them):
-   a PAIRED replay also shows the current frame verbatim, so its output equals the alpha 1 output. */
+   alpha 1 and counts the reason (never a silent fallback). A PAIRED replay interpolates the Phase 1 scopes (model,
+   camera, NormMtx, effects camera, fragment lights: see the top of this file); every other value of it is the current
+   frame's, so where no scope interpolates anything its output equals the alpha 1 output. */
 typedef enum {
     INTERP_ADMIT_IDENTITY = 0,           /* alpha == 1: the current frame alone */
     INTERP_ADMIT_PAIRED,                 /* alpha < 1: previous + current admitted */
@@ -116,6 +184,87 @@ typedef enum {
 const char *interp_admit_name(InterpAdmit a);
 /* the admission of the last interp_replay_frame that returned INTERP_REPLAYED */
 InterpAdmit interp_last_admit(void);
+
+/* Model scope (Phase 1, see the top of this file): what a paired replay did with one model-scope draw */
+typedef enum {
+    INTERP_MODEL_LERPED = 0,       /* interpolated: interp_rigid(previous, current, alpha) */
+    INTERP_MODEL_SAME,             /* the two matrices are bit-identical: the current one (nothing to patch) */
+    INTERP_MODEL_SNAP_UNMATCHED,   /* snapped: the previous frame has no such (model, register) */
+    INTERP_MODEL_SNAP_COUNT,       /* snapped: the model has a different number of distinct matrices in the two frames */
+    INTERP_MODEL_SNAP_COLLISION,   /* snapped: the identity names another resource (an address reused between the frames
+                                      by an object of another resource,
+                                      or two resources under one (model, register) in one frame) */
+    INTERP_MODEL_SNAP_CUT,         /* snapped: interp_rigid's guards (teleport, scale jump, handedness, shear, degenerate,
+                                      non-finite) */
+    INTERP_MODEL_SNAP_AMBIGUOUS,   /* snapped: one of several matrices of the model in both frames that pair neither
+                                      bit for bit nor as the only one left (which is which is unknown) */
+    INTERP_MODEL_COUNT
+} InterpModelResult;
+const char *interp_model_result_name(InterpModelResult r);
+/* any thread: 1 when sdk/h3d.c records model tags (ALBW_INTERP=1, or interp_set_enabled). Off, the command stream is
+   exactly what it is without frame interpolation */
+int interp_tags_wanted(void);
+
+/* Camera scope (Phase 1, Wave 2E; see the top of this file): what a paired replay did with one camera instance */
+typedef enum {
+    INTERP_CAM_LERPED = 0,      /* paired and interpolated: interp_view(previous, current, alpha) */
+    INTERP_CAM_SAME,            /* paired, the two views bit-identical: the current one (nothing to patch; a projection
+                                   that cut under the still view is INTERP_CAM_CUT_PROJ) */
+    INTERP_CAM_NO_PREV,         /* its target has no camera in the previous frame: the current view */
+    INTERP_CAM_COUNT_CHANGED,   /* its target has a different number of cameras in the two frames: the current view */
+    INTERP_CAM_CUT_TELEPORT,    /* paired, cut by interp_view_cut (the eye moved more than INTERP_CAM_MAX_EYE_DIST) */
+    INTERP_CAM_CUT_TURN,        /* ... the forward axes turned below INTERP_CAM_MIN_FWD_DOT */
+    INTERP_CAM_CUT_PROJ,        /* ... the projection flipped type or its focal length jumped */
+    INTERP_CAM_CUT_SHEAR,       /* ... a view that is not a proper rotation */
+    INTERP_CAM_CUT_NONFINITE,   /* ... out-of-range values (also a mid-alpha result that left the range) */
+    INTERP_CAM_RESULTS
+} InterpCamResult;
+const char *interp_cam_result_name(InterpCamResult r);
+/* NormMtx (c3..c5) of an H3D draw, classified against the frame's camera views (rotation rows within 1e-4) */
+typedef enum {
+    INTERP_NRM_OWN = 0,         /* its own camera's view (bit for bit, or near: the rotation rows only) */
+    INTERP_NRM_NEAR,            /* ... of them, not bit for bit (the rotation is patched, the translation column kept) */
+    INTERP_NRM_OTHER,           /* another camera's view (002FF5D0: the main camera under a render-texture view) */
+    INTERP_NRM_OTHER_CUT,       /* ... whose camera, or the draw's own one, is not interpolated (cut, unpaired): the
+                                   current NormMtx */
+    INTERP_NRM_AMBIGUOUS,       /* several cameras match and interpolate differently, or more than 8 match: the current
+                                   NormMtx */
+    INTERP_NRM_UNMATCHED,       /* no camera: the current NormMtx */
+    INTERP_NRM_UNMATCHED_AFTER_NONH3D,   /* ... a value another program's draw left there (effects / font c3..c5) */
+    INTERP_NRM_COUNT
+} InterpNrmResult;
+const char *interp_nrm_result_name(InterpNrmResult r);
+/* an effects (RPROG_EFT) draw's camera, c85..c92 (eye, projection, view) */
+typedef enum {
+    INTERP_EFT_MATCHED = 0,     /* its projection + view equal a camera's of its target bit for bit: that camera */
+    INTERP_EFT_UNMATCHED,       /* none: verbatim */
+    INTERP_EFT_STATIC,          /* ... none, the same camera value as an effects draw of its target had before (UI) */
+    INTERP_EFT_EYE_UNMATCHED,   /* matched, but no camera of its target has its eye c85 (within 1e-4): c85 verbatim */
+    INTERP_EFT_COUNT
+} InterpEftResult;
+const char *interp_eft_result_name(InterpEftResult r);
+/* a fragment light value (light id of a camera pass, D6) in a paired replay */
+typedef enum {
+    INTERP_LIGHT_PAIRED = 0,          /* paired by (pass, light id, ordinal), changed: interpolated in world space */
+    INTERP_LIGHT_VERBATIM_SAME,       /* paired, bit-identical: the current value (camera-attached / stale in view space) */
+    INTERP_LIGHT_UNPAIRED_SAMEVAL,    /* not paired, the same value in the previous pass's list: the current value */
+    INTERP_LIGHT_HOLD_NOPASS,         /* world-hold (the current world position under the replay's view): its camera
+                                         is not paired, or cut (the current value then) */
+    INTERP_LIGHT_HOLD_COUNT,          /* ... the (pass, light id) group has another number of values in the two frames */
+    INTERP_LIGHT_HOLD_DIRFLAG,        /* ... point vs directional differs */
+    INTERP_LIGHT_HOLD_TELEPORT,       /* ... the interpolation cut: a world-space jump (interp_light_pos) */
+    INTERP_LIGHT_HOLD_ANTIPODAL,      /* ... opposite directions */
+    INTERP_LIGHT_HOLD_SHEAR,          /* ... a producing view that is not a rotation */
+    INTERP_LIGHT_HOLD_NONFINITE,      /* ... out-of-range values */
+    INTERP_LIGHT_KEEP_DEGENERATE,     /* a direction / spot vector zero at either end: its current value, held in world
+                                         space (a zero current one stays as it is); the other vector interpolates */
+    INTERP_LIGHT_COUNT
+} InterpLightResult;
+const char *interp_light_result_name(InterpLightResult r);
+#define INTERP_CAM_HIST 200   /* camera motion histograms (InterpPerf.cam_de / cam_dth): bins of INTERP_CAM_DE_BIN
+                                 units / INTERP_CAM_DTH_BIN degrees, the last one open-ended */
+#define INTERP_CAM_DE_BIN 0.02f
+#define INTERP_CAM_DTH_BIN 0.25f
 
 /* ------------------------------------------------------------------ lifecycle (GL thread) */
 
@@ -193,6 +342,8 @@ enum {
     INTERP_PCT_GPU,            /* GL_TIME_ELAPSED of a replay */
     INTERP_PCT_PRESENT,        /* Phase 2: presentation delta (interp_perf_note_present) */
     INTERP_PCT_GUEST_DELAY,    /* Phase 2: guest-tick delay of a presented frame */
+    INTERP_PCT_WALK,           /* Phase 1: a frame's scope build (the ownership walk), at its first paired replay */
+    INTERP_PCT_SCOPE,          /* Phase 1: a paired replay's scope pairing + evaluation */
     INTERP_PCT_COUNT
 };
 #define INTERP_PERF_RING 512
@@ -219,6 +370,40 @@ typedef struct {
     /* Phase 2 presentation slots (interp_perf_note_present; zero until Phase 2 reports) */
     uint64_t presents, missed_slots;
     uint64_t queue_depth, queue_depth_max;
+    /* Phase 1 scopes: CPU time of the scope builds (walks) and of the paired replays' scope pairing + evaluation */
+    uint64_t walk_ns, scope_ns;
+    /* model scope. Frames walked (lazily, at their first paired replay): tagged matrix writes, tags without their write
+       (orphans), draws that belong to a model, and draws under a model whose captured registers differ from its write
+       (stale: not the model's) */
+    uint64_t model_tags, model_orphans, model_owned, model_stale;
+    uint64_t model[INTERP_MODEL_COUNT];   /* paired replays: the model-scope draws replayed, by result */
+    uint64_t model_multi;                 /* ... of them, the draws of a model with more than one matrix in its frame (any
+                                             result: paired bit for bit or as the only one left, else ambiguous) */
+    /* camera / NormMtx / effects / light scopes (Wave 2E), paired replays */
+    uint64_t cam[INTERP_CAM_RESULTS];     /* camera instances, by result (once per replay each) */
+    uint64_t cam_main[INTERP_CAM_RESULTS];   /* ... the main instance (camera 0 of the target with the most H3D draws) */
+    uint64_t cam_frame_cut;               /* replays whose main camera cut: no patch at all (canonical current frame) */
+    uint64_t cam_proj_diff;               /* paired instances whose projection changed (kept current, E3) */
+    uint64_t cam_draws, cam_draws_patched;   /* H3D draws replayed / given an interpolated view */
+    uint64_t nrm[INTERP_NRM_COUNT];       /* H3D draws by NormMtx class (OWN includes NEAR) */
+    uint64_t nrm_patched;                 /* ... given an interpolated NormMtx */
+    uint64_t nrm_unmatched_main;          /* ... UNMATCHED (not after another program) on the main camera */
+    float nrm_dev_max;                    /* the largest NormMtx-vs-view rotation deviation accepted (<= 1e-4) */
+    uint64_t eft[INTERP_EFT_COUNT];       /* effects draws by result */
+    uint64_t eft_patched, eft_eye_patched;   /* ... given the interpolated view / an eye delta */
+    uint64_t eft_eye_dev[4];              /* matched eyes: |c85 - E| 0, < 1e-6, < 1e-5, <= 1e-4 */
+    uint64_t light[INTERP_LIGHT_COUNT];   /* light values (pass, id, ordinal) by result (none in a main-camera cut) */
+    uint64_t light_swap;                  /* ... paired by ordinal while bit-identical to ANOTHER ordinal's previous value:
+                                             the order of first appearance moved (D6's ordinal key; E7 telemetry) */
+    uint64_t lit_draws, fl_patched;       /* lit H3D draws replayed / given fragment-light overrides */
+    uint64_t fl_not_main;                 /* lit draws whose pass is not the main camera (V_prod approximate) */
+    uint64_t texgen_cam, vertl;           /* H3D draws with generated texture coordinates (camera-derived TexMtx kept
+                                             current, E10) / vertex lights (b12) */
+    /* main camera motion of each pair evaluated once (paired, not bit-identical, not cut): eye distance and rotation
+       angle, histograms (INTERP_CAM_HIST bins), for the cut thresholds (E11) */
+    uint64_t cam_pairs;
+    uint64_t cam_de[INTERP_CAM_HIST], cam_dth[INTERP_CAM_HIST];
+    float cam_de_max, cam_dth_max;
 } InterpPerf;
 int interp_perf_enabled(void);
 void interp_perf_get(InterpPerf *out);
@@ -275,7 +460,14 @@ void interp_perf_note_present(uint64_t present_delta_ns, uint32_t queue_depth, u
  *                         canonical top screen shows the canonical target (the "debug present:" counts, "interp-present:"
  *                         lines); a frame without an eligible seal is not replayed and shows it too (counted under the
  *                         producer's ineligible-seal fallback reasons, no "interp-present:" line).
- *                         With ALBW_INTERP_VERIFY=1 too, the alpha 1 compare runs first and the present after it. */
+ *                         With ALBW_INTERP_VERIFY=1 too, the alpha 1 compare runs first and the present after it.
+ *   ALBW_INTERP_PERF_ALPHA=<a>  the non-presenting probe (needs ALBW_INTERP=1; a number in (0, 1]; Android too): after
+ *                         each eligible seal the frame is replayed at alpha a into replay_screen[0] as the debug present
+ *                         would, and nothing is composited (the debug present's hazard is the composite). It measures
+ *                         the Phase 1 scopes' real cost (ALBW_INTERP_PERF=1 reports it) where the debug present cannot
+ *                         run. Ignored while ALBW_INTERP_ALPHA is set (the debug present replays at its alpha). With
+ *                         ALBW_INTERP_VERIFY=1 too, the alpha 1 compare runs first: a later frame's compare follows this
+ *                         replay, so a patched register leaking out of it shows as a mismatch. */
 
 typedef enum { INTERP_PROD_SKIP = 0, INTERP_PROD_SEAL, INTERP_PROD_ABORT } InterpProdAction;
 /* pure policy: what to do with a bracketed kick. `id` 0: nothing was opened. `top_fresh`: the kick wrote the top
@@ -315,6 +507,8 @@ unsigned interp_present_take(void);
 int interp_parse_alpha(const char *s, float *out);
 /* debug / tests: the debug present's alpha (< 0 keeps ALBW_INTERP_ALPHA's, 0 off) */
 void interp_debug_set_present_alpha(float alpha);
+/* debug / tests: the non-presenting probe's alpha (< 0 keeps ALBW_INTERP_PERF_ALPHA's, 0 off) */
+void interp_debug_set_perf_alpha(float alpha);
 
 /* render_cfg_gen bumps by cause (one interp_notify_cfg_change each, counted for ALBW_INTERP_PERF / tests) */
 typedef enum {
@@ -352,6 +546,8 @@ typedef struct {
                                                          composite (on screen only where the layout shows the top screen) */
     uint64_t present_fallbacks, present_other_top;    /* ... canonical shown: a failed replay / another top buffer */
     uint64_t present_admit[INTERP_ADMIT_COUNT];       /* ... shown, by admission (paired, snapped by reason) */
+    uint64_t perf_replays, perf_replayed;             /* ALBW_INTERP_PERF_ALPHA: non-presenting replays / replayed */
+    uint64_t perf_admit[INTERP_ADMIT_COUNT];          /* ... replayed, by admission */
     uint64_t fallback[INTERP_FB_COUNT];               /* ineligible seals and probe fallbacks, by reason (once a frame) */
     uint64_t cfg_events[INTERP_CFG_EVENT_COUNT];
     uint32_t last_id;
@@ -387,6 +583,16 @@ typedef struct {
     uint32_t nodes, kept, draws, kept_draws, surfaces, seeds_needed, texrefs, ops;
     uint32_t ext_draws, kept_ext_draws;   /* extension (render/h3d.c) draws captured / in the closure */
     uint32_t replayed_ext_draws;          /* extension draws the last replay of this frame drew (0 after a fallback) */
+    int scoped;                           /* the Phase 1 scopes were built (at its first paired replay; 0 until then) */
+    uint32_t model_keys, model_values;    /* model scope (0 until scoped): (model, register) keys, the distinct matrices
+                                             their draws had */
+    uint32_t model_draws;                 /* ... draws that belong to a model (all, kept or pruned) */
+    /* camera / NormMtx / effects / light scopes (0 until scoped; kept draws only) */
+    uint32_t cam_targets, cam_instances;  /* colour targets with H3D draws, distinct camera values on them */
+    int32_t cam_main;                     /* the main instance (-1: no H3D draw) */
+    uint32_t cam_h3d_draws, cam_eft_draws, lit_draws;
+    uint32_t light_groups, light_values;  /* (pass, light id) groups, the distinct light values in them */
+    uint32_t nrm_cands;                   /* NormMtx OTHER candidate cameras stored for the frame's draws */
     size_t arena_bytes, vtx_bytes, idx_bytes;
     uint64_t last_replay_fence;           /* fence point after the last replay that used this frame (0 none) */
 } InterpFrameInfo;
@@ -405,6 +611,12 @@ void interp_debug_set_cfg_hook(void (*fn)(void));
 void interp_debug_set_fences(int on);
 /* the ALBW_INTERP* environment read again on the next call, as at process start (a forked child's own environment) */
 void interp_debug_cfg_reload(void);
+/* table slots the paired replays' patch-key lookups have examined so far (the patch-key hash's spread) */
+uint64_t interp_debug_patch_key_probes(void);
+/* called with each kept draw's patch (node index; NULL: verbatim) right before render_replay_draw: tests corrupt it
+   to exercise render_replay_draw's refusal. The hook may change *patch (not replace it) */
+struct InterpPatch;
+void interp_debug_set_patch_hook(void (*fn)(int node, struct InterpPatch *patch));
 /* 1: the render lock was free (taken and released), 0: another thread holds it (render.c) */
 int render_debug_trylock(void);
 /* ALBW_RENDER_DUMP's frame range (-1: off), set after init (render.c) */
@@ -427,6 +639,7 @@ enum { INTERP_TOUCH_READ = 1, INTERP_TOUCH_LOAD, INTERP_TOUCH_FULL };
 /* dependency-graph node kinds (a transfer's post-transfer clear of its source is its own CLEAR node,
  * separate from the BLIT, so needing the cleared source never pulls in the blit and its target) */
 enum { INTERP_NODE_DRAW = 1, INTERP_NODE_FILL, INTERP_NODE_BLIT, INTERP_NODE_CLEAR };
+/* INTERP_BLK_VSF: the float registers c0..c95 (4 floats each, RENDER_VS_FLOATS * 4) first, then the bool mask */
 enum { INTERP_BLK_STATE = 0, INTERP_BLK_VSF, INTERP_BLK_FL, INTERP_BLK_COUNT };
 enum { INTERP_UNIT_NONE = 0, INTERP_UNIT_TEX2D, INTERP_UNIT_CUBE, INTERP_UNIT_RTT };
 enum { INTERP_DRAW_ARRAYS = 1, INTERP_DRAW_INDEXED, INTERP_DRAW_EXT };
@@ -466,6 +679,7 @@ typedef struct {
     uint32_t blk[INTERP_BLK_COUNT];      /* arena offsets of the deduplicated state blocks (0 none) */
     uintptr_t prog;                      /* render.c Program * (resolved / specialised) */
     uint32_t prog_name;                  /* its GL program at capture (validated, never rebuilt) */
+    int32_t prog_id;                     /* RPROG_* at the draw (the model scope takes RPROG_H3D_DEFAULT draws only) */
     uint8_t prim, index_type, behind, rw;    /* index_type 0 none, 1 u8, 2 u16; rw: INTERP_RW_* */
     float behind_units;                  /* render_draw_behind */
     uint32_t count;
@@ -530,7 +744,46 @@ uintptr_t render_replay_twin(const InterpSurfDesc *d, uintptr_t seed);
 int render_replay_fill(uintptr_t twin, const InterpFill *f);
 int render_replay_blit(const InterpBlit *b, const uintptr_t *twins);   /* the blit only */
 int render_replay_clear(uintptr_t twin, const InterpClear *c);
-int render_replay_draw(const InterpDraw *d, const uint8_t *arena, const uintptr_t *twins, unsigned vbo, unsigned ibo);
+/* What a Phase 1 replay changes in one draw (InterpPatch; NULL = the draw exactly as captured). Built by interp.c per
+ * kept draw from every scope that claims it (model scope: one span over the model's world matrix; camera scope: the
+ * view c90..c92, NormMtx c3..c5, an effects draw's view and eye c85; palette spans later) and applied by
+ * render_replay_draw before the uniform upload:
+ *   span[i]   registers c[reg .. reg + count - 1] take v[0 .. 4 * count - 1], over the draw's captured float registers
+ *             (spans never overlap - two scopes claiming one register refuse the replay; v is read during the
+ *             render_replay_draw call only);
+ *   fl[i]     fragment-light overrides of light[id] (INTERP_FL_* fields, view space as ROP_FL FL_POS carries them),
+ *             applied by fraglight_replay_apply over the draw's captured fragment-lighting snapshot (a draw with
+ *             overrides must have one);
+ *   vsf_key / fl_key   0 when nspan / nfl is 0, else nonzero and unique per distinct span / override set within one replay:
+ *             with the block's arena offset, the key of the replay's applied-block caches. Blocks are deduplicated only
+ *             against the previous block, so patched and unpatched draws can share an offset - the cache must tell them
+ *             apart (a patched register set never leaks into another draw).
+ * render_replay_draw returns 1 (drawn), 0 (a resource is missing: INTERP_FB_MISSING_RESOURCE) or
+ * INTERP_REPLAY_PATCH_REFUSED: a malformed patch (counts, keys, span range or overlap, light id / fields, overrides
+ * without a snapshot), validated whole before anything of the draw is applied (INTERP_FB_PATCH; never a partial patch). */
+#define INTERP_REPLAY_PATCH_REFUSED (-1)
+#define INTERP_PATCH_SPANS 8
+#define INTERP_PATCH_LIGHTS 8
+typedef struct {
+    const float *v;
+    uint8_t reg, count;
+    uint8_t pad[2];
+} InterpRegSpan;
+enum { INTERP_FL_POS = 1, INTERP_FL_SPOT = 2 };
+typedef struct InterpFlLight {
+    uint8_t id, fields;      /* light[id]; fields: INTERP_FL_* */
+    uint8_t pad[2];
+    float pos[3], spot[3];
+} InterpFlLight;
+typedef struct InterpPatch {
+    uint32_t vsf_key, fl_key;
+    uint8_t nspan, nfl;
+    uint8_t pad[2];
+    InterpRegSpan span[INTERP_PATCH_SPANS];
+    InterpFlLight fl[INTERP_PATCH_LIGHTS];
+} InterpPatch;
+int render_replay_draw(const InterpDraw *d, const uint8_t *arena, const uintptr_t *twins, unsigned vbo, unsigned ibo,
+                       const InterpPatch *patch);
 void render_replay_set_output(int screen, uintptr_t twin);       /* R.replay_disp[screen] */
 int render_replay_scanout(int screen, int w, int h);            /* R.replay_disp[screen] -> replay_screen[screen] */
 unsigned render_replay_screen_tex(int screen);

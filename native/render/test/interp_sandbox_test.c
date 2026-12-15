@@ -89,6 +89,19 @@
  *      frame with its own fence, a snapped one does not.
  *  29. ALBW_INTERP_ALPHA's debug present (interp_present_take): handed to the composite once per present, 0 after a failed
  *      replay or another top buffer; screens[0..1] and canonical textures untouched; VERIFY compares first.
+ *  30. model scope (Phase 1): a paired replay renders exactly a canonical frame drawn with interp_rigid's matrices for the
+ *      tagged models' draws (regular, H3D extension, inherited across a repeated model) and exactly the current frame for
+ *      everything else; mismatches snap with their reason (unmatched, count, collision, guard cut); orphan / stale tags,
+ *      overlapping writes and other programs own nothing; the replay's uniform cache is keyed by the patch; C after a
+ *      patched B is unchanged; tag ops are inert canonically, recorded only while interpolation is on, and pooled once.
+ *  31. camera / NormMtx / effects / light scopes (Phase 1, Wave 2E): a paired replay renders exactly the current frame
+ *      with interp_view's view for every paired camera instance (per target, by ordinal; the projection current), the
+ *      matched camera's rotation in NormMtx (own / another / near / ambiguous / none), an effects draw's matched view
+ *      and camera 0's eye delta, and world-recovered fragment lights (paired by pass, id, ordinal; world-hold for an
+ *      unpaired or cut value; verbatim for a bit-identical one); count changes, cuts (a main-camera cut: the current
+ *      frame exactly, E13) and snaps keep the current values with their reason counted; the replay's register and
+ *      fragment-lighting caches are keyed by the patch; render_replay_draw refuses a malformed patch
+ *      (INTERP_FB_PATCH); C after a patched B is unchanged; ALBW_INTERP_PERF_ALPHA replays without compositing.
  */
 #define _GNU_SOURCE
 #include "../render.h"
@@ -96,6 +109,7 @@
 #include "../fraglight.h"
 #include "../h3d.h"
 #include "../interp.h"
+#include "../interp_math.h"
 #include "../prog_cache.h"
 #include "../../platform/gl.h"
 
@@ -5303,6 +5317,1830 @@ static void test_producer_wiring(void) {
     CHECK(pid > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0);
 }
 
+/* ================================================================== 30. model scope (Phase 1, Wave 2D)
+ * sdk/h3d.c records an H3D_INTERP_TAG (render/h3d.h) right before an unskinned model's world-matrix write. The seal
+ * gives the model the float write that follows its tag, and the model's draws until another write overlaps those
+ * registers; a paired replay draws them with interp_rigid(previous, current, alpha) in the registers. The mock's draw
+ * digests hash every uniform value, so a paired replay must render exactly what a canonical frame drawing the
+ * interpolated matrices renders, and every mismatch exactly what the current frame rendered (its reason counted). */
+#define TM_REG 25   /* UnivReg[0]: an unskinned model's world matrix (render/h3d.c's DefaultShader layout) */
+enum { TS_END = 0, TS_TAG, TS_TAG_POST, TS_TAG_OTHER, TS_VSF, TS_VSF_DIRECT, TS_DRAW, TS_DRAW_GR, TS_DRAW_EFT, TS_H3D,
+       TS_FLENV, TS_FLPOS, TS_RTT_BEGIN, TS_RTT_END };
+typedef struct { int k; uint32_t model, res; int reg; const float *m; } TStep;
+#define S_DRAW {TS_DRAW, 0, 0, 0, NULL}   /* a draw of the model program (RPROG_H3D_DEFAULT) */
+#define S_GR {TS_DRAW_GR, 0, 0, 0, NULL}   /* a draw of another program */
+#define S_H3D {TS_H3D, 0, 0, 0, NULL}      /* a model mesh through the render/h3d.c extension */
+#define S_END {TS_END, 0, 0, 0, NULL}
+#define S_EFT {TS_DRAW_EFT, 0, 0, 0, NULL}   /* a draw of the effects program (its particle block c1..c80 overlaps UnivReg) */
+#define S_OTHER {TS_TAG_OTHER, 0, 0, 0, NULL} /* a tag of a scope this build does not know: an op that is no float write */
+static void tm_tag_op(ROp *op, uint32_t model, uint32_t res, int reg) {
+    memset(op, 0, sizeof *op);
+    op->type = ROP_EXT;
+    op->flags = H3D_TAG_MODEL;
+    op->unit = (uint8_t)reg;
+    op->u.ext.kind = H3D_INTERP_TAG;
+    op->u.ext.a = model;
+    op->u.ext.b = res;
+}
+static void tm_vsf(int reg, const float *v, int count) {   /* a recorded float write (an op, as sdk/h3d.c records one) */
+    ROp op;
+    memset(&op, 0, sizeof op);
+    op.type = ROP_VS_FLOAT;
+    op.unit = (uint8_t)count;
+    op.u.vsf.reg = (uint8_t)reg;
+    memcpy(op.u.vsf.v, v, (size_t)count * 16);
+    render_exec_op(&op);
+}
+static void tm_steps(const TStep *s) {
+    for (; s->k != TS_END; s++) {
+        switch (s->k) {
+        case TS_TAG: { ROp op; tm_tag_op(&op, s->model, s->res, s->reg); render_exec_op(&op); break; }
+        case TS_VSF: tm_vsf(s->reg, s->m, s->res ? (int)s->res : 3); break;   /* res: the register count (0: 3) */
+        case TS_TAG_POST: { ROp op; tm_tag_op(&op, s->model, s->res, s->reg); op.flags |= H3D_TAG_POST; render_exec_op(&op); break; }
+        case TS_TAG_OTHER: { ROp op; tm_tag_op(&op, 0x1234, 0, 0); op.flags = 0x05; render_exec_op(&op); break; }
+        case TS_VSF_DIRECT: render_set_vs_float(s->reg, s->m, 3); break;   /* the immediate API: no op recorded */
+        case TS_DRAW: render_set_program_variant(RPROG_H3D_DEFAULT, 0); render_draw(RPRIM_STRIP, 0, 4); break;
+        case TS_DRAW_GR: render_set_program(RPROG_GR_DEFAULT); render_draw(RPRIM_STRIP, 0, 4); break;
+        case TS_DRAW_EFT: render_set_program(RPROG_EFT); render_draw(RPRIM_STRIP, 0, 4); break;
+        case TS_H3D: render_set_program_variant(RPROG_H3D_DEFAULT, 0); h3d_call(); geometry(); break;
+        case TS_FLENV: {   /* model: the light count (0: lighting off); res: perm[k] in nibble k */
+            FLEnv env;
+            memset(&env, 0, sizeof env);
+            env.enable = s->model != 0;
+            env.nlights = (uint8_t)s->model;
+            for (int k = 0; k < 8; k++) env.perm[k] = (uint8_t)(s->res >> (4 * k) & 7);
+            ROp op = fraglight_op(FL_ENV, &env, sizeof env);
+            render_exec_op(&op);
+            break;
+        }
+        case TS_FLPOS: {   /* reg: the light id; res: directional; m: position, spot direction (view space) */
+            FLPos fp;
+            memset(&fp, 0, sizeof fp);
+            fp.n = 1;
+            fp.l[0].id = (uint8_t)s->reg;
+            fp.l[0].directional = (uint8_t)s->res;
+            memcpy(fp.l[0].pos, s->m, sizeof fp.l[0].pos);
+            memcpy(fp.l[0].spot, s->m + 3, sizeof fp.l[0].spot);
+            ROp op = fraglight_op(FL_POS, &fp, sizeof fp);
+            render_exec_op(&op);
+            break;
+        }
+        case TS_RTT_BEGIN:   /* a render-to-texture pass (its own target) */
+            render_fill(g_rtt, sizeof g_rtt, 0x000000FFu, 32);
+            render_set_target((uintptr_t)g_rtt, RFMT_RGBA8, 0, 0, 64, 64);
+            render_set_viewport(0, 0, 64, 64);
+            break;
+        case TS_RTT_END: {   /* back on the main target, sampling the pass (so it is in the top output's closure) */
+            render_set_target((uintptr_t)g_main, RFMT_RGBA8, (uintptr_t)g_depth, RDEPTH_D24S8, TOP_W, TOP_H);
+            render_set_viewport(0, 0, TOP_W, TOP_H);
+            RTexUnit u = tex_unit(g_rtt, 64, 64);
+            render_set_texunit(0, &u);
+            render_set_texconfig(1, 0);
+            break;
+        }
+        default: break;
+        }
+    }
+}
+static void tm_body(const TStep *s) {   /* one frame: clear, the steps, the top transfer */
+    render_fill(g_main, sizeof g_main, 0x101010FFu, 32);
+    render_fill(g_depth, sizeof g_depth, 0x00FFFFFFu, 32);
+    render_set_target((uintptr_t)g_main, RFMT_RGBA8, (uintptr_t)g_depth, RDEPTH_D24S8, TOP_W, TOP_H);
+    render_set_viewport(0, 0, TOP_W, TOP_H);
+    RFragState *f = render_frag_state();
+    f->depth_test = 1; f->depth_func = 1; f->depth_write = 1; f->blend_enable = 0;
+    render_frag_dirty();
+    render_set_texconfig(0, 0);
+    geometry();
+    static const float zero[24 * 4];
+    render_set_vs_float(8, zero, 24);   /* every frame starts from the same registers (c8 .. c31: all the cases write) */
+    tm_steps(s);
+    render_transfer(g_main, TOP_W, TOP_H, RFMT_RGBA8, g_disp_top, TOP_W, TOP_H, RFMT_RGBA8, 0, 0);
+}
+static int tm_frame(uint32_t id, const TStep *s) {   /* a captured frame */
+    interp_submission_begin(id);
+    tm_body(s);
+    int ok = interp_submission_seal((uintptr_t)g_disp_top);
+    render_frame_end();
+    return ok;
+}
+static uint64_t tm_canonical(const TStep *s) {   /* what canonical renders for these steps (not captured) */
+    tm_body(s);
+    uint64_t t = top_now();
+    render_frame_end();
+    return t;
+}
+static void tm_mtx(float m[12], float yaw, float tx, float ty, float tz) {
+    float c = cosf(yaw), s = sinf(yaw);
+    const float r[12] = {c, 0, s, tx, 0, 1, 0, ty, -s, 0, c, tz};
+    memcpy(m, r, sizeof r);
+}
+static uint32_t g_tm_id = 3000;
+static uint64_t g_tm_multi;   /* the last tm_pair: its model draws of a key with more than one matrix in the frame */
+/* prev, curr: the two captured frames; want: the steps canonical renders for the expected alpha 0.5 output (NULL: curr's).
+   Checks the paired replay's output and returns the model-scope results it counted */
+static void tm_pair(const TStep *prev, const TStep *curr, const TStep *want, InterpAdmit admit, uint64_t out[INTERP_MODEL_COUNT],
+                    int line) {
+    uint64_t want_top = tm_canonical(want ? want : curr);
+    uint64_t curr_top = tm_canonical(curr);
+    CHECK(tm_frame(g_tm_id++, prev) == 1);
+    if (admit != INTERP_ADMIT_PAIRED) g_tm_id++;   /* the id gap case */
+    CHECK(tm_frame(g_tm_id++, curr) == 1);
+    CHECK(top_now() == curr_top);   /* tags change nothing canonical renders */
+    InterpPerf p0, p1;
+    interp_perf_get(&p0);
+    InterpFallback why = INTERP_FB_NONE;
+    CHECK(run_b_at(0.5f, &why) == INTERP_REPLAYED && why == INTERP_FB_NONE);
+    CHECK(interp_last_admit() == admit);
+    if (tex_content(render_replay_disp_tex(0)) != want_top) {
+        fprintf(stderr, "FAIL %s:%d: the alpha 0.5 replay is not the expected frame\n", __FILE__, line);
+        g_failures++;
+    }
+    interp_perf_get(&p1);
+    for (int r = 0; r < INTERP_MODEL_COUNT; r++) out[r] = p1.model[r] - p0.model[r];
+    g_tm_multi = p1.model_multi - p0.model_multi;
+    /* alpha 1: the current frame exactly, nothing interpolated or counted */
+    CHECK(run_b_at(1.0f, &why) == INTERP_REPLAYED && interp_last_admit() == INTERP_ADMIT_IDENTITY);
+    CHECK(tex_content(render_replay_disp_tex(0)) == curr_top);
+    InterpPerf p2;
+    interp_perf_get(&p2);
+    CHECK(!memcmp(p2.model, p1.model, sizeof p1.model));
+    render_frame_end();
+}
+#define TM_PAIR(p, c, w, ad, out) tm_pair((p), (c), (w), (ad), (out), __LINE__)
+static int tm_only(const uint64_t r[INTERP_MODEL_COUNT], int which, uint64_t n) {   /* n draws of `which`, nothing else */
+    for (int k = 0; k < INTERP_MODEL_COUNT; k++)
+        if (r[k] != (k == which ? n : 0)) return 0;
+    return 1;
+}
+
+#define TA 0x00A0A000u   /* model instances / resources (game addresses: identity only) */
+#define TB 0x00B0B000u
+#define TRA 0x00C0C000u
+#define TRB 0x00D0D000u
+static void test_model_scope(void) {
+    float a0[12], a1[12], ah[12], b1[12], a0b[12], a1b[12], ahb[12], tele[12], y[12];
+    tm_mtx(a0, 0.0f, 0.0f, 0.0f, 0.0f);
+    tm_mtx(a1, 0.3f, 1.0f, 0.25f, 0.5f);
+    CHECK(interp_rigid(a0, a1, 0.5f, ah) == 0);
+    CHECK(memcmp(ah, a0, sizeof ah) && memcmp(ah, a1, sizeof ah));
+    tm_mtx(b1, -0.2f, -1.0f, 0.0f, 2.0f);
+    tm_mtx(a0b, 0.1f, 0.0f, 1.0f, 0.0f);
+    tm_mtx(a1b, 0.2f, 0.5f, 1.0f, 0.0f);
+    CHECK(interp_rigid(a0b, a1b, 0.5f, ahb) == 0);
+    tm_mtx(tele, 0.0f, 10.0f, 0.0f, 0.0f);   /* 10 units away: interp_rigid's teleport guard */
+    float th[12];
+    CHECK(INTERP_IS_CUT(interp_rigid(a0, tele, 0.5f, th)));
+    tm_mtx(y, 1.0f, 3.0f, 3.0f, 3.0f);
+    uint64_t r[INTERP_MODEL_COUNT];
+    interp_reset();
+    render_frame_end();
+
+    /* paired: the model's draws (a regular one, an H3D extension draw, and one after 00170558's skip of the repeated
+       model - no tag, no write: the inherited identity) take the interpolated matrix */
+    {
+        const TStep p[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a0}, S_DRAW, S_H3D, S_DRAW, S_END};
+        const TStep c[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1}, S_DRAW, S_H3D, S_DRAW, S_END};
+        const TStep w[] = {{TS_VSF, 0, 0, TM_REG, ah}, S_DRAW, S_H3D, S_DRAW, S_END};
+        TM_PAIR(p, c, w, INTERP_ADMIT_PAIRED, r);
+        CHECK(tm_only(r, INTERP_MODEL_LERPED, g_h3d_on ? 3 : 2));
+        CHECK(g_tm_multi == 0);   /* one matrix per frame: no ordinal pairing */
+        InterpFrameInfo fi;
+        CHECK(interp_debug_frame_info(0, &fi) && fi.model_keys == 1 && fi.model_values == 1);
+        CHECK(fi.model_draws == (g_h3d_on ? 3u : 2u));
+    }
+    /* bit-identical matrices: nothing to patch */
+    {
+        const TStep p[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a0}, S_DRAW, S_END};
+        TM_PAIR(p, p, NULL, INTERP_ADMIT_PAIRED, r);
+        CHECK(tm_only(r, INTERP_MODEL_SAME, 1));
+    }
+    /* a model the previous frame did not draw: its draws show the current matrix; the matched one still interpolates */
+    {
+        const TStep p[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a0}, S_DRAW, S_END};
+        const TStep c[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1}, S_DRAW,
+                           {TS_TAG, TB, TRB, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, b1}, S_DRAW, S_DRAW, S_END};
+        const TStep w[] = {{TS_VSF, 0, 0, TM_REG, ah}, S_DRAW, {TS_VSF, 0, 0, TM_REG, b1}, S_DRAW, S_DRAW, S_END};
+        TM_PAIR(p, c, w, INTERP_ADMIT_PAIRED, r);
+        CHECK(r[INTERP_MODEL_LERPED] == 1 && r[INTERP_MODEL_SNAP_UNMATCHED] == 2);
+        CHECK(r[INTERP_MODEL_SAME] == 0 && r[INTERP_MODEL_SNAP_COUNT] == 0 && r[INTERP_MODEL_SNAP_COLLISION] == 0);
+    }
+    /* identity collision: the same model address names another resource (an object freed and another made there) */
+    {
+        const TStep p[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a0}, S_DRAW, S_END};
+        const TStep c[] = {{TS_TAG, TA, TRB, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1}, S_DRAW, S_END};
+        TM_PAIR(p, c, NULL, INTERP_ADMIT_PAIRED, r);
+        CHECK(tm_only(r, INTERP_MODEL_SNAP_COLLISION, 1));
+        /* ... or two resources under one (model, register) inside one frame: ambiguous, never paired */
+        const TStep c2[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1}, S_DRAW,
+                            {TS_TAG, TA, TRB, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1b}, S_DRAW, S_END};
+        TM_PAIR(p, c2, NULL, INTERP_ADMIT_PAIRED, r);
+        CHECK(tm_only(r, INTERP_MODEL_SNAP_COLLISION, 2));
+    }
+    /* count change: the model drawn with one matrix, then with two distinct ones - which pairs with which is unknown */
+    {
+        const TStep p[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a0}, S_DRAW, S_END};
+        const TStep c[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1}, S_DRAW,
+                           {TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1b}, S_DRAW, S_END};
+        TM_PAIR(p, c, NULL, INTERP_ADMIT_PAIRED, r);
+        CHECK(tm_only(r, INTERP_MODEL_SNAP_COUNT, 2));
+        CHECK(g_tm_multi == 2);
+    }
+    /* the same number of distinct matrices, all of them moved: which pairs with which is unknown (the order of first
+       appearance can change between frames), so none blends; a repeat of a known matrix (the model drawn again after
+       another one) is the same value, not a new one */
+    {
+        const TStep p[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a0}, S_DRAW,
+                           {TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a0b}, S_DRAW, S_END};
+        const TStep c[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1}, S_DRAW,
+                           {TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1b}, S_DRAW,
+                           {TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1}, S_DRAW, S_END};
+        TM_PAIR(p, c, NULL, INTERP_ADMIT_PAIRED, r);
+        CHECK(tm_only(r, INTERP_MODEL_SNAP_AMBIGUOUS, 3));
+        CHECK(g_tm_multi == 3);
+        InterpFrameInfo fi;
+        CHECK(interp_debug_frame_info(0, &fi) && fi.model_keys == 1 && fi.model_values == 2 && fi.model_draws == 3);
+    }
+    /* several matrices whose order of first appearance flips between the frames (Codex F3, PR #147): two stationary
+       instances keep their matrices - never blended into each other */
+    {
+        const TStep p[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a0}, S_DRAW,
+                           {TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a0b}, S_DRAW, S_END};
+        const TStep c[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a0b}, S_DRAW,
+                           {TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a0}, S_DRAW, S_END};
+        TM_PAIR(p, c, NULL, INTERP_ADMIT_PAIRED, r);
+        CHECK(tm_only(r, INTERP_MODEL_SAME, 2));
+        CHECK(g_tm_multi == 2);
+        /* ... one stationary, one moving, flipped: the stationary one is its own match, the moving one the only value
+           left on both sides */
+        const TStep c2[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1b}, S_DRAW,
+                            {TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a0}, S_DRAW, S_END};
+        const TStep w2[] = {{TS_VSF, 0, 0, TM_REG, ahb}, S_DRAW, {TS_VSF, 0, 0, TM_REG, a0}, S_DRAW, S_END};
+        TM_PAIR(p, c2, w2, INTERP_ADMIT_PAIRED, r);
+        CHECK(r[INTERP_MODEL_SAME] == 1 && r[INTERP_MODEL_LERPED] == 1);
+    }
+    /* interp_rigid's guards (a teleport): the current matrix */
+    {
+        const TStep p[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a0}, S_DRAW, S_END};
+        const TStep c[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, tele}, S_DRAW, S_END};
+        TM_PAIR(p, c, NULL, INTERP_ADMIT_PAIRED, r);
+        CHECK(tm_only(r, INTERP_MODEL_SNAP_CUT, 1));
+    }
+    /* any other float write overlapping the model's registers ends its ownership: the later draws are not the model's
+       and keep exactly their captured registers */
+    {
+        const TStep p[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a0}, S_DRAW,
+                           {TS_VSF, 0, 0, TM_REG + 2, y}, S_DRAW, S_END};
+        const TStep c[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1}, S_DRAW,
+                           {TS_VSF, 0, 0, TM_REG + 2, y}, S_DRAW, S_END};
+        const TStep w[] = {{TS_VSF, 0, 0, TM_REG, ah}, S_DRAW, {TS_VSF, 0, 0, TM_REG, a1}, {TS_VSF, 0, 0, TM_REG + 2, y},
+                           S_DRAW, S_END};
+        TM_PAIR(p, c, w, INTERP_ADMIT_PAIRED, r);
+        CHECK(tm_only(r, INTERP_MODEL_LERPED, 1));
+        /* a write that does not overlap them keeps it */
+        const TStep p2[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a0}, S_DRAW,
+                            {TS_VSF, 0, 0, TM_REG + 3, y}, S_DRAW, S_END};
+        const TStep c2[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1}, S_DRAW,
+                            {TS_VSF, 0, 0, TM_REG + 3, y}, S_DRAW, S_END};
+        const TStep w2[] = {{TS_VSF, 0, 0, TM_REG, ah}, S_DRAW, {TS_VSF, 0, 0, TM_REG + 3, y}, S_DRAW, S_END};
+        TM_PAIR(p2, c2, w2, INTERP_ADMIT_PAIRED, r);
+        CHECK(tm_only(r, INTERP_MODEL_LERPED, 2));
+    }
+    /* a tag whose write does not follow it (orphan), and a model write a writer the op stream does not show changed
+       before the draw (stale): neither is the model's */
+    {
+        InterpPerf q0, q1;
+        interp_perf_get(&q0);
+        const TStep p[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a0}, S_DRAW, S_END};
+        const TStep c[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, 10, y}, {TS_VSF, 0, 0, TM_REG, a1}, S_DRAW,
+                           {TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1}, {TS_VSF_DIRECT, 0, 0, TM_REG, y},
+                           S_DRAW, S_END};
+        TM_PAIR(p, c, NULL, INTERP_ADMIT_PAIRED, r);
+        CHECK(tm_only(r, INTERP_MODEL_LERPED, 0));
+        interp_perf_get(&q1);
+        CHECK(q1.model_orphans >= q0.model_orphans + 1);
+        CHECK(q1.model_stale >= q0.model_stale + 1);
+        InterpFrameInfo fi;
+        CHECK(interp_debug_frame_info(0, &fi) && fi.model_draws == 0);
+    }
+    /* only the model's own program: a draw of another program under the model's registers is not the model's */
+    {
+        const TStep p[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a0}, S_DRAW, S_GR, S_END};
+        const TStep c[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1}, S_DRAW, S_GR, S_END};
+        const TStep w[] = {{TS_VSF, 0, 0, TM_REG, ah}, S_DRAW, {TS_VSF, 0, 0, TM_REG, a1}, S_GR, S_END};
+        TM_PAIR(p, c, w, INTERP_ADMIT_PAIRED, r);
+        CHECK(tm_only(r, INTERP_MODEL_LERPED, 1));
+    }
+    /* the replay's applied-uniforms cache is keyed by the patch too: two draws with the same captured registers (one
+       VSF block), one the model's and one not - in both orders */
+    {
+        const TStep p[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a0}, S_DRAW,
+                           {TS_VSF, 0, 0, TM_REG, a0}, S_DRAW, S_END};
+        const TStep c[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1}, S_DRAW,
+                           {TS_VSF, 0, 0, TM_REG, a1}, S_DRAW, S_END};
+        const TStep w[] = {{TS_VSF, 0, 0, TM_REG, ah}, S_DRAW, {TS_VSF, 0, 0, TM_REG, a1}, S_DRAW, S_END};
+        TM_PAIR(p, c, w, INTERP_ADMIT_PAIRED, r);
+        CHECK(tm_only(r, INTERP_MODEL_LERPED, 1));
+        const TStep p2[] = {{TS_VSF, 0, 0, TM_REG, a0}, S_DRAW, {TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a0},
+                            S_DRAW, S_END};
+        const TStep c2[] = {{TS_VSF, 0, 0, TM_REG, a1}, S_DRAW, {TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1},
+                            S_DRAW, S_END};
+        const TStep w2[] = {{TS_VSF, 0, 0, TM_REG, a1}, S_DRAW, {TS_VSF, 0, 0, TM_REG, ah}, S_DRAW, S_END};
+        TM_PAIR(p2, c2, w2, INTERP_ADMIT_PAIRED, r);
+        CHECK(tm_only(r, INTERP_MODEL_LERPED, 1));
+    }
+    /* a snapped replay (a submission id gap) patches nothing and counts no model-scope draw */
+    {
+        const TStep p[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a0}, S_DRAW, S_END};
+        const TStep c[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1}, S_DRAW, S_END};
+        TM_PAIR(p, c, NULL, INTERP_ADMIT_SNAP_ID_GAP, r);
+        InterpFrameInfo fs;   /* a snapped (and an alpha 1) replay builds no scope */
+        CHECK(interp_debug_frame_info(0, &fs) && !fs.scoped && interp_debug_frame_info(1, &fs) && !fs.scoped);
+        CHECK(tm_only(r, INTERP_MODEL_LERPED, 0));
+    }
+    /* reported */
+    FILE *f = tmpfile();
+    if (f) {
+        interp_perf_report(f);
+        long n = ftell(f);
+        char *buf = n > 0 ? calloc(1, (size_t)n + 1) : NULL;
+        if (buf) {
+            rewind(f);
+            CHECK(fread(buf, 1, (size_t)n, f) == (size_t)n);
+            CHECK(strstr(buf, "interp-perf: model scope:") != NULL);
+            CHECK(strstr(buf, " lerped ") != NULL && strstr(buf, " collision ") != NULL && strstr(buf, " match ") != NULL);
+            CHECK(strstr(buf, " ambiguous ") != NULL);
+            free(buf);
+        }
+        fclose(f);
+    }
+    interp_reset();
+    render_frame_end();
+}
+
+/* the scopes' shared seam (2E / 2F plug in here): post-write tags, per-register ownership, the program guard against the
+   effects program, unknown scopes ignored, and the lazy build - nothing is walked until a paired replay needs the frame */
+static void test_model_scope_seam(void) {
+    float a0[12], a1[12], ah[12], y[12];
+    tm_mtx(a0, 0.0f, 0.0f, 0.0f, 0.0f);
+    tm_mtx(a1, 0.3f, 1.0f, 0.25f, 0.5f);
+    CHECK(interp_rigid(a0, a1, 0.5f, ah) == 0);
+    tm_mtx(y, 1.0f, 3.0f, 3.0f, 3.0f);
+    uint64_t r[INTERP_MODEL_COUNT];
+    InterpFrameInfo fc, fp;
+    interp_reset();
+    render_frame_end();
+    /* a post-write tag: the write right before it (one op), or the latest writers of its registers across the run of
+       float writes right before it (two ops) */
+    {
+        const TStep p[] = {{TS_VSF, 0, 0, TM_REG, a0}, {TS_TAG_POST, TA, TRA, TM_REG, NULL}, S_DRAW, S_END};
+        const TStep c[] = {{TS_VSF, 0, 0, TM_REG, a1}, {TS_TAG_POST, TA, TRA, TM_REG, NULL}, S_DRAW, S_END};
+        const TStep w[] = {{TS_VSF, 0, 0, TM_REG, ah}, S_DRAW, S_END};
+        TM_PAIR(p, c, w, INTERP_ADMIT_PAIRED, r);
+        CHECK(tm_only(r, INTERP_MODEL_LERPED, 1));
+        const TStep p2[] = {{TS_VSF, 0, 2, TM_REG, a0}, {TS_VSF, 0, 1, TM_REG + 2, a0 + 8}, {TS_VSF, 0, 0, 10, y},
+                            {TS_TAG_POST, TA, TRA, TM_REG, NULL}, S_DRAW, S_END};
+        const TStep c2[] = {{TS_VSF, 0, 2, TM_REG, a1}, {TS_VSF, 0, 1, TM_REG + 2, a1 + 8}, {TS_VSF, 0, 0, 10, y},
+                            {TS_TAG_POST, TA, TRA, TM_REG, NULL}, S_DRAW, S_END};
+        const TStep w2[] = {{TS_VSF, 0, 0, TM_REG, ah}, {TS_VSF, 0, 0, 10, y}, S_DRAW, S_END};
+        TM_PAIR(p2, c2, w2, INTERP_ADMIT_PAIRED, r);
+        CHECK(tm_only(r, INTERP_MODEL_LERPED, 1));
+        /* ... the latest writer of each register: an earlier write of them in the run is not the claimed value */
+        const TStep p3[] = {{TS_VSF, 0, 0, TM_REG, y}, {TS_VSF, 0, 0, TM_REG, a0}, {TS_TAG_POST, TA, TRA, TM_REG, NULL}, S_DRAW, S_END};
+        const TStep c3[] = {{TS_VSF, 0, 0, TM_REG, y}, {TS_VSF, 0, 0, TM_REG, a1}, {TS_TAG_POST, TA, TRA, TM_REG, NULL}, S_DRAW, S_END};
+        const TStep w3[] = {{TS_VSF, 0, 0, TM_REG, ah}, S_DRAW, S_END};
+        TM_PAIR(p3, c3, w3, INTERP_ADMIT_PAIRED, r);
+        CHECK(tm_only(r, INTERP_MODEL_LERPED, 1));
+    }
+    /* ... not right after its write (another op in between, here a tag of a scope this build does not know: ignored
+       itself): an orphan, nothing claimed */
+    {
+        InterpPerf q0, q1;
+        interp_perf_get(&q0);
+        const TStep p[] = {{TS_VSF, 0, 0, TM_REG, a0}, S_OTHER, {TS_TAG_POST, TA, TRA, TM_REG, NULL}, S_DRAW, S_END};
+        const TStep c[] = {{TS_VSF, 0, 0, TM_REG, a1}, S_OTHER, {TS_TAG_POST, TA, TRA, TM_REG, NULL}, S_DRAW, S_END};
+        TM_PAIR(p, c, NULL, INTERP_ADMIT_PAIRED, r);
+        CHECK(tm_only(r, INTERP_MODEL_LERPED, 0));
+        interp_perf_get(&q1);
+        CHECK(q1.model_orphans == q0.model_orphans + 2);   /* the previous and the current frame's tag */
+        CHECK(interp_debug_frame_info(0, &fc) && fc.model_keys == 0);
+    }
+    /* ownership is per register: an untagged write of one register of the model's ends the claim, even of the value it
+       already held (the draws after it keep their captured registers) */
+    {
+        const TStep p[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a0}, S_DRAW, {TS_VSF, 0, 1, TM_REG + 1, a0 + 4},
+                           S_DRAW, S_END};
+        const TStep c[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1}, S_DRAW, {TS_VSF, 0, 1, TM_REG + 1, a1 + 4},
+                           S_DRAW, S_END};
+        const TStep w[] = {{TS_VSF, 0, 0, TM_REG, ah}, S_DRAW, {TS_VSF, 0, 0, TM_REG, a1}, S_DRAW, S_END};
+        TM_PAIR(p, c, w, INTERP_ADMIT_PAIRED, r);
+        CHECK(tm_only(r, INTERP_MODEL_LERPED, 1));
+    }
+    /* two models drawn with the same current matrix (one VSF block) but different previous ones: two patches, two keys -
+       the replay's (block, key) cache never reuses the first model's patch for the second */
+    {
+        float b0[12], bh[12];
+        tm_mtx(b0, -0.2f, 2.0f, 0.0f, 1.0f);
+        CHECK(interp_rigid(b0, a1, 0.5f, bh) == 0);
+        const TStep p[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a0}, S_DRAW,
+                           {TS_TAG, TB, TRB, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, b0}, S_DRAW, S_END};
+        const TStep c[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1}, S_DRAW,
+                           {TS_TAG, TB, TRB, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1}, S_DRAW, S_END};
+        const TStep w[] = {{TS_VSF, 0, 0, TM_REG, ah}, S_DRAW, {TS_VSF, 0, 0, TM_REG, bh}, S_DRAW, S_END};
+        TM_PAIR(p, c, w, INTERP_ADMIT_PAIRED, r);
+        CHECK(tm_only(r, INTERP_MODEL_LERPED, 2));
+    }
+    /* the program guard: an effects draw under the model's registers keeps them (EFT particle blocks overlap UnivReg) */
+    {
+        const TStep p[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a0}, S_EFT, S_DRAW, S_END};
+        const TStep c[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1}, S_EFT, S_DRAW, S_END};
+        const TStep w[] = {{TS_VSF, 0, 0, TM_REG, a1}, S_EFT, {TS_VSF, 0, 0, TM_REG, ah}, S_DRAW, S_END};
+        TM_PAIR(p, c, w, INTERP_ADMIT_PAIRED, r);
+        CHECK(tm_only(r, INTERP_MODEL_LERPED, 1));
+    }
+    /* a post-write claim ends like any other: an untagged write of one of its registers, of the value it held */
+    {
+        const TStep p[] = {{TS_VSF, 0, 0, TM_REG, a0}, {TS_TAG_POST, TA, TRA, TM_REG, NULL}, S_DRAW,
+                           {TS_VSF, 0, 1, TM_REG + 2, a0 + 8}, S_DRAW, S_END};
+        const TStep c[] = {{TS_VSF, 0, 0, TM_REG, a1}, {TS_TAG_POST, TA, TRA, TM_REG, NULL}, S_DRAW,
+                           {TS_VSF, 0, 1, TM_REG + 2, a1 + 8}, S_DRAW, S_END};
+        const TStep w[] = {{TS_VSF, 0, 0, TM_REG, ah}, S_DRAW, {TS_VSF, 0, 0, TM_REG, a1}, S_DRAW, S_END};
+        TM_PAIR(p, c, w, INTERP_ADMIT_PAIRED, r);
+        CHECK(tm_only(r, INTERP_MODEL_LERPED, 1));
+    }
+    /* the run a post-write tag reads is bounded (the last 8 float writes): a write pushed out of it is not found */
+    {
+        InterpPerf q0, q1;
+        interp_perf_get(&q0);
+        TStep p[16], c[16];
+        int n = 0;
+        p[n] = (TStep){TS_VSF, 0, 0, TM_REG, a0}; c[n++] = (TStep){TS_VSF, 0, 0, TM_REG, a1};
+        for (int k = 0; k < 8; k++) { p[n] = c[n] = (TStep){TS_VSF, 0, 1, 10, y}; n++; }
+        p[n] = c[n] = (TStep){TS_TAG_POST, TA, TRA, TM_REG, NULL}; n++;
+        p[n] = c[n] = (TStep)S_DRAW; n++;
+        p[n] = c[n] = (TStep)S_END;
+        TM_PAIR(p, c, NULL, INTERP_ADMIT_PAIRED, r);
+        CHECK(tm_only(r, INTERP_MODEL_LERPED, 0));
+        interp_perf_get(&q1);
+        CHECK(q1.model_orphans == q0.model_orphans + 2);
+    }
+    /* many patches in one replay (the patch-key table grows past its first size) and, after them, two models with the
+       same current matrix (one VSF block) and different previous ones: still two keys */
+    {
+        enum { NM = 140 };
+        float (*m)[3][12] = calloc(NM + 2, sizeof *m);   /* previous, current, expected */
+        TStep *p = calloc(3 * (NM + 2) + 1, sizeof *p), *c = calloc(3 * (NM + 2) + 1, sizeof *c), *w = calloc(2 * (NM + 2) + 1, sizeof *w);
+        CHECK(m && p && c && w);
+        if (m && p && c && w) {
+            int np = 0, nw = 0;
+            for (int k = 0; k < NM + 2; k++) {
+                tm_mtx(m[k][0], 0.01f * (float)k, 0.02f * (float)k, 0.0f, 0.0f);
+                if (k < NM) tm_mtx(m[k][1], 0.01f * (float)k + 0.2f, 0.02f * (float)k + 0.5f, 0.25f, 0.0f);
+                else memcpy(m[k][1], a1, sizeof a1);   /* the last two: one current matrix */
+                CHECK(interp_rigid(m[k][0], m[k][1], 0.5f, m[k][2]) == 0);
+                uint32_t id = 0x00E00000u + (uint32_t)k * 0x100u;
+                p[np] = (TStep){TS_TAG, id, TRA, TM_REG, NULL};
+                c[np++] = (TStep){TS_TAG, id, TRA, TM_REG, NULL};
+                p[np] = (TStep){TS_VSF, 0, 0, TM_REG, m[k][0]};
+                c[np++] = (TStep){TS_VSF, 0, 0, TM_REG, m[k][1]};
+                p[np] = c[np] = (TStep)S_DRAW; np++;
+                w[nw++] = (TStep){TS_VSF, 0, 0, TM_REG, m[k][2]};
+                w[nw++] = (TStep)S_DRAW;
+            }
+            p[np] = c[np] = (TStep)S_END;
+            w[nw] = (TStep)S_END;
+            uint64_t k0 = interp_debug_patch_key_probes();
+            TM_PAIR(p, c, w, INTERP_ADMIT_PAIRED, r);
+            CHECK(tm_only(r, INTERP_MODEL_LERPED, NM + 2));
+            /* the patch-key hash spreads consecutive value indices (Codex F6, PR #147): with the table at most half full
+               a lookup examines a few slots, not one probe run from the same slot for every key */
+            uint64_t probes = interp_debug_patch_key_probes() - k0;
+            if (probes > 4u * (NM + 2)) fprintf(stderr, "FAIL patch-key lookups: %llu probes for %d keys\n",
+                                                 (unsigned long long)probes, NM + 2);
+            CHECK(probes <= 4u * (NM + 2));
+        }
+        free(m); free(p); free(c); free(w);
+    }
+    /* lazy: alpha 1 and snapped replays build nothing; the first paired replay builds both frames, once */
+    {
+        const TStep p[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a0}, S_DRAW, S_END};
+        const TStep c[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1}, S_DRAW, S_END};
+        InterpFallback why;
+        InterpPerf q0, q1, q2;
+        CHECK(tm_frame(g_tm_id++, p) == 1);
+        CHECK(tm_frame(g_tm_id++, c) == 1);
+        interp_perf_get(&q0);
+        CHECK(run_b_at(1.0f, &why) == INTERP_REPLAYED && interp_last_admit() == INTERP_ADMIT_IDENTITY);
+        CHECK(interp_debug_frame_info(0, &fc) && !fc.scoped && fc.model_keys == 0);
+        CHECK(interp_debug_frame_info(1, &fp) && !fp.scoped);
+        interp_perf_get(&q1);
+        CHECK(q1.walk_ns == q0.walk_ns && q1.scope_ns == q0.scope_ns && q1.model_tags == q0.model_tags);
+        CHECK(run_b_at(0.5f, &why) == INTERP_REPLAYED && interp_last_admit() == INTERP_ADMIT_PAIRED);
+        CHECK(interp_debug_frame_info(0, &fc) && fc.scoped && fc.model_keys == 1 && fc.model_draws == 1);
+        CHECK(interp_debug_frame_info(1, &fp) && fp.scoped && fp.model_keys == 1);
+        interp_perf_get(&q2);
+        CHECK(q2.model_tags == q1.model_tags + 2);   /* two frames walked */
+        CHECK(run_b_at(0.25f, &why) == INTERP_REPLAYED && interp_last_admit() == INTERP_ADMIT_PAIRED);
+        InterpPerf q3;
+        interp_perf_get(&q3);
+        CHECK(q3.model_tags == q2.model_tags);   /* not walked again */
+        CHECK(q3.model[INTERP_MODEL_LERPED] == q2.model[INTERP_MODEL_LERPED] + 1);
+        render_frame_end();
+        /* the next pair: the previous frame (walked as the current one) is not walked again either */
+        CHECK(tm_frame(g_tm_id++, p) == 1);
+        CHECK(run_b_at(0.5f, &why) == INTERP_REPLAYED && interp_last_admit() == INTERP_ADMIT_PAIRED);
+        InterpPerf q4;
+        interp_perf_get(&q4);
+        CHECK(q4.model_tags == q3.model_tags + 1);
+        render_frame_end();
+    }
+    interp_reset();
+    render_frame_end();
+}
+
+/* C after a paired, patched B is identical to C without B (the replay's patched registers stay in the replay) */
+static const float g_tm_c0[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+static const float g_tm_c1[12] = {0.9800666f, 0, 0.19866933f, 0.5f, 0, 1, 0, 0.25f, -0.19866933f, 0, 0.9800666f, 0};
+static void scen_model_c(int with_b) {
+    const TStep p[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, g_tm_c0}, S_DRAW, S_H3D, S_END};
+    const TStep c[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, g_tm_c1}, S_DRAW, S_H3D, S_END};
+    CHECK(tm_frame(3900, p) == 1);
+    interp_submission_begin(3901);
+    tm_body(c);
+    CHECK(interp_submission_seal((uintptr_t)g_disp_top) == 1);
+    if (with_b) {
+        InterpFallback why;
+        InterpPerf q0, q1;
+        GState b0, b1;
+        interp_perf_get(&q0);
+        gstate_get(&b0);
+        CHECK(run_b_at(0.5f, &why) == INTERP_REPLAYED && interp_last_admit() == INTERP_ADMIT_PAIRED);
+        gstate_get(&b1);
+        CHECK(gstate_eq(&b0, &b1));   /* the GL state exactly as found (test 19) */
+        CHECK(no_replay_bound());
+        interp_perf_get(&q1);
+        CHECK(q1.model[INTERP_MODEL_LERPED] > q0.model[INTERP_MODEL_LERPED]);
+        CHECK(g_live_writes == 0);
+    }
+    /* C: no render_frame_end, no register re-emitted - the next draw inherits what canonical left */
+    g_canon_trace = 0;
+    g_canon_draws = 0;
+    render_set_program_variant(RPROG_H3D_DEFAULT, 0);
+    render_draw(RPRIM_STRIP, 0, 4);
+    render_transfer(g_main, TOP_W, TOP_H, RFMT_RGBA8, g_disp_top, TOP_W, TOP_H, RFMT_RGBA8, 0, 0);
+    render_frame_end();
+}
+static void test_model_scope_c(void) {
+    DResult r[2];
+    diff_run(scen_model_c, 2, r);
+    /* what C rendered and every canonical texture. The GL state is compared around B itself: after any replay the
+       renderer re-applies its invalidated shadows, and C then ends on another active texture unit (the one difference,
+       with or without the model scope) */
+    CHECK(r[1].trace == r[0].trace && r[1].result == r[0].result && r[1].objs == r[0].objs && r[1].draws == r[0].draws);
+}
+
+/* tags are recorded only while interpolation is on (sdk/h3d.c asks interp_tags_wanted), and a tag op changes nothing
+   canonical renders or leaves in GL / the renderer; equal tags share one op-pool entry (no pool growth per frame) */
+static void tags_wanted_child(void) {
+    unsetenv("ALBW_INTERP");
+    interp_debug_cfg_reload();
+    CHECK(interp_tags_wanted() == 0);
+    setenv("ALBW_INTERP", "1", 1);
+    interp_debug_cfg_reload();
+    CHECK(interp_tags_wanted() == 1);
+    interp_set_enabled(0);
+    CHECK(interp_tags_wanted() == 0);
+    interp_set_enabled(1);
+    CHECK(interp_tags_wanted() == 1);
+    setenv("ALBW_INTERP", "0", 1);
+    interp_debug_cfg_reload();
+    CHECK(interp_tags_wanted() == 0);
+    setenv("ALBW_INTERP", "1", 1);
+    interp_debug_cfg_reload();
+}
+static void scen_tag_inert(int tags) {
+    float m[12];
+    tm_mtx(m, 0.4f, 1.0f, 2.0f, 3.0f);
+    const TStep with[] = {{TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, m}, S_DRAW, {TS_TAG, TB, TRB, 40, NULL},
+                          S_H3D, S_GR, S_END};
+    const TStep without[] = {{TS_VSF, 0, 0, TM_REG, m}, S_DRAW, S_H3D, S_GR, S_END};
+    interp_set_enabled(tags >= 2);   /* 2: inside a capture too */
+    if (tags >= 2) interp_submission_begin(3950);
+    tm_body(tags ? with : without);
+    if (tags >= 2) CHECK(interp_submission_seal((uintptr_t)g_disp_top) == 1);
+    render_frame_end();
+}
+static void test_model_tags(void) {
+    run_child(tags_wanted_child);
+    DResult r[3];
+    diff_run(scen_tag_inert, 3, r);
+    diff_same(r, 3, "model scope: tag ops are inert");
+    RStats s0 = render_stats();
+    uint32_t words[8];
+    ROp op;
+    tm_tag_op(&op, TA, TRA, TM_REG);
+    for (int i = 0; i < 4; i++) CHECK(render_rec(words + 2 * i, &op) == words + 2 * i + 2);
+    RStats s1 = render_stats();
+    CHECK(s1.ops_pooled <= s0.ops_pooled + 1);
+}
+
+/* ================================================================== 31. camera / NormMtx / effects / light scopes (Wave 2E)
+ * No tag: the scopes read every kept draw's captured registers (c86..c92 the camera, c3..c5 NormMtx, an effects draw's
+ * c85 eye) and fragment-lighting snapshot. Each case captures two frames and checks that the paired alpha 0.5 replay
+ * renders exactly what canonical renders for the steps `w` - the current frame with the interpolated values written
+ * where the scopes patch them (the mock digests every uniform: registers and fl_l) - and that the alpha 1 replay right
+ * after it is the current frame (no patched state leaks out of a replay). */
+#define TC_CAM 86
+static const float g_tc_zero[12];
+static void tc_view(float v[12], float ex, float ey, float ez, float tx, float ty, float tz) {
+    /* a camera at e looking at t, y up: rows x, y, z (z from t to e), translation -R e (a game view matrix) */
+    float z[3] = {ex - tx, ey - ty, ez - tz}, n = sqrtf(z[0] * z[0] + z[1] * z[1] + z[2] * z[2]);
+    for (int i = 0; i < 3; i++) z[i] /= n;
+    float x[3] = {z[2], 0.0f, -z[0]}, nx = sqrtf(x[0] * x[0] + x[2] * x[2]);
+    x[0] /= nx;
+    x[2] /= nx;
+    float y[3] = {z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0]};
+    const float *rows[3] = {x, y, z}, e[3] = {ex, ey, ez};
+    for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 3; c++) v[r * 4 + c] = rows[r][c];
+        v[r * 4 + 3] = -(rows[r][0] * e[0] + rows[r][1] * e[1] + rows[r][2] * e[2]);
+    }
+}
+static void tc_cam(float c[28], const float v[12], float focal) {   /* c86..c92: a perspective ProjMtx + the view */
+    memset(c, 0, 28 * sizeof(float));
+    c[0] = focal;
+    c[5] = focal;
+    c[10] = -1.0f;
+    c[11] = -0.2f;
+    c[14] = -1.0f;
+    memcpy(c + 16, v, 12 * sizeof(float));
+}
+/* the camera registers a paired replay draws: the current projection, interp_view's view */
+static void tc_cam_want(float w[28], const float c1[28], const float v0[12], const float v1[12]) {
+    memcpy(w, c1, 16 * sizeof(float));
+    CHECK(interp_view(v0, v1, 0.5f, w + 16) == 0);
+}
+static void tc_xform(const float v[12], const float p[3], float o[3]) {   /* a world point into view space */
+    for (int i = 0; i < 3; i++) o[i] = v[i * 4] * p[0] + v[i * 4 + 1] * p[1] + v[i * 4 + 2] * p[2] + v[i * 4 + 3];
+}
+static void tc_dir(const float v[12], const float d[3], float o[3]) {   /* a world direction as FL_POS carries it: -R d */
+    for (int i = 0; i < 3; i++) o[i] = -(v[i * 4] * d[0] + v[i * 4 + 1] * d[1] + v[i * 4 + 2] * d[2]);
+}
+#define S_CAM(c) {TS_VSF, 0, 7, TC_CAM, (c)}
+#define S_NRM(m) {TS_VSF, 0, 3, 3, (m)}
+#define S_NONRM {TS_VSF, 0, 3, 3, g_tc_zero}   /* a NormMtx that is no camera's (cases not about NormMtx) */
+#define S_EYE0 {TS_VSF, 0, 1, 85, g_tc_zero}   /* c85 reset (an H3D draw before a frame's effects eye write reads it) */
+#define S_EFTCAM(e) {TS_VSF, 0, 8, 85, (e)}   /* an effects draw's c85..c92 */
+#define S_NOLIGHT {TS_FLENV, 0, 0, 0, NULL}
+#define S_LIGHTS(n) {TS_FLENV, (n), 0x76543210u, 0, NULL}
+#define S_FLPOS(id, dir, v6) {TS_FLPOS, 0, (dir), (id), (v6)}
+#define S_RTT {TS_RTT_BEGIN, 0, 0, 0, NULL}
+#define S_MAIN {TS_RTT_END, 0, 0, 0, NULL}
+
+static InterpPerf g_tc;   /* the last tc_pair's paired replay: its 2E counts (deltas) */
+static void tc_delta(const InterpPerf *a, const InterpPerf *b) {
+    memset(&g_tc, 0, sizeof g_tc);
+#define TCD(f) g_tc.f = b->f - a->f
+#define TCDA(f, n) for (int k_ = 0; k_ < (n); k_++) g_tc.f[k_] = b->f[k_] - a->f[k_]
+    TCDA(cam, INTERP_CAM_RESULTS); TCDA(cam_main, INTERP_CAM_RESULTS); TCD(cam_frame_cut); TCD(cam_proj_diff);
+    TCD(cam_draws); TCD(cam_draws_patched); TCDA(nrm, INTERP_NRM_COUNT); TCD(nrm_patched); TCD(nrm_unmatched_main);
+    TCDA(eft, INTERP_EFT_COUNT); TCD(eft_patched); TCD(eft_eye_patched); TCDA(eft_eye_dev, 4); TCDA(light, INTERP_LIGHT_COUNT);
+    TCD(lit_draws); TCD(fl_patched); TCD(fl_not_main); TCD(texgen_cam); TCD(vertl); TCD(cam_pairs); TCDA(model, INTERP_MODEL_COUNT);
+    TCD(light_swap);
+    TCD(paired);
+#undef TCD
+#undef TCDA
+}
+static void tc_pair(const TStep *prev, const TStep *curr, const TStep *want, int line) {
+    InterpPerf a, b;
+    uint64_t r[INTERP_MODEL_COUNT];
+    interp_perf_get(&a);
+    tm_pair(prev, curr, want, INTERP_ADMIT_PAIRED, r, line);
+    interp_perf_get(&b);
+    tc_delta(&a, &b);
+}
+#define TC_PAIR(p, c, w) tc_pair((p), (c), (w), __LINE__)
+static int tc_cam_only(const uint64_t *r, int which, uint64_t n) {   /* n instances of `which`, nothing else */
+    for (int k = 0; k < INTERP_CAM_RESULTS; k++)
+        if (r[k] != (k == which ? n : 0)) return 0;
+    return 1;
+}
+
+/* camera fixtures: A the main camera (layer 0), B a second camera on the main target (layer 1), R a render-texture
+   pass's camera; 0 the previous frame, 1 the current one; cuts of R (a 4-unit eye jump, a 40 degree turn, a mirror) */
+static float g_va0[12], g_va1[12], g_vb0[12], g_vb1[12], g_vr0[12], g_vr1[12], g_vrt[12], g_vrturn[12], g_vrm[12], g_vat[12];
+static float g_ca0[28], g_ca1[28], g_cb0[28], g_cb1[28], g_cr0[28], g_cr1[28], g_crt[28], g_crturn[28], g_crm[28], g_cat[28];
+static float g_wa[28], g_wb[28], g_wr[28];   /* the paired replay's cameras (alpha 0.5) */
+static void tc_fixtures(void) {
+    tc_view(g_va0, 0.0f, 3.0f, 8.0f, 0.0f, 1.0f, 0.0f);
+    tc_view(g_va1, 0.6f, 3.0f, 7.8f, 0.0f, 1.0f, 0.0f);
+    tc_view(g_vb0, 2.0f, 1.0f, 5.0f, 0.0f, 0.0f, 0.0f);
+    tc_view(g_vb1, 2.3f, 1.1f, 4.9f, 0.0f, 0.0f, 0.0f);
+    tc_view(g_vr0, -3.2f, 2.0f, 4.1f, 0.0f, 1.0f, 0.0f);
+    tc_view(g_vr1, -3.0f, 2.0f, 4.0f, 0.0f, 1.0f, 0.0f);
+    tc_view(g_vrt, -3.2f + 4.0f, 2.0f, 4.1f, 4.0f, 1.0f, 0.0f);   /* R0 moved 4 units (a teleport, same rotation) */
+    float c = cosf(40.0f * 3.14159265f / 180.0f), s = sinf(40.0f * 3.14159265f / 180.0f);
+    tc_view(g_vrturn, -3.2f, 2.0f, 4.1f, -3.2f + 3.2f * c - 4.1f * s, 1.0f, 4.1f - 3.2f * s - 4.1f * c);   /* ~40 deg turn */
+    memcpy(g_vrm, g_vr1, sizeof g_vrm);
+    for (int k = 0; k < 4; k++) g_vrm[k] = -g_vrm[k];   /* mirrored: det < 0 (not a rotation) */
+    tc_view(g_vat, 4.0f, 3.0f, 8.0f, 4.0f, 1.0f, 0.0f);   /* A0 moved 4 units */
+    tc_cam(g_ca0, g_va0, 1.5f); tc_cam(g_ca1, g_va1, 1.5f);
+    tc_cam(g_cb0, g_vb0, 1.5f); tc_cam(g_cb1, g_vb1, 1.5f);
+    tc_cam(g_cr0, g_vr0, 1.2f); tc_cam(g_cr1, g_vr1, 1.2f);
+    tc_cam(g_crt, g_vrt, 1.2f); tc_cam(g_crturn, g_vrturn, 1.2f); tc_cam(g_crm, g_vrm, 1.2f);
+    tc_cam(g_cat, g_vat, 1.5f);
+    tc_cam_want(g_wa, g_ca1, g_va0, g_va1);
+    tc_cam_want(g_wb, g_cb1, g_vb0, g_vb1);
+    tc_cam_want(g_wr, g_cr1, g_vr0, g_vr1);
+    CHECK(interp_view_cut(g_vr0, g_vrt, NULL, NULL, 0) == INTERP_CUT_TELEPORT);
+    CHECK(interp_view_cut(g_vr0, g_vrturn, NULL, NULL, 0) == INTERP_CUT_TURN);
+    CHECK(interp_view_cut(g_vr0, g_vrm, NULL, NULL, 0) & INTERP_CUT_SHEAR);
+    CHECK(interp_view_cut(g_va0, g_vat, NULL, NULL, 0) == INTERP_CUT_TELEPORT);
+    CHECK(memcmp(g_wa + 16, g_va1, 48) && memcmp(g_wa + 16, g_va0, 48));
+}
+
+static void test_cam_scope(void) {
+    tc_fixtures();
+    interp_reset();
+    render_frame_end();
+    InterpFrameInfo fi;
+    /* a paired main camera: its draws (also an H3D extension draw) take interp_view's view, the projection the current
+       frame's; nothing else changes */
+    {
+        const TStep p[] = {S_NOLIGHT, S_NONRM, S_CAM(g_ca0), S_DRAW, S_H3D, S_DRAW, S_END};
+        const TStep c[] = {S_NOLIGHT, S_NONRM, S_CAM(g_ca1), S_DRAW, S_H3D, S_DRAW, S_END};
+        const TStep w[] = {S_NOLIGHT, S_NONRM, S_CAM(g_wa), S_DRAW, S_H3D, S_DRAW, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(tc_cam_only(g_tc.cam, INTERP_CAM_LERPED, 1) && tc_cam_only(g_tc.cam_main, INTERP_CAM_LERPED, 1));
+        CHECK(g_tc.cam_draws == (g_h3d_on ? 3u : 2u) && g_tc.cam_draws_patched == g_tc.cam_draws);
+        CHECK(g_tc.cam_frame_cut == 0 && g_tc.cam_proj_diff == 0 && g_tc.cam_pairs == 1);
+        CHECK(interp_debug_frame_info(0, &fi) && fi.cam_instances == 1 && fi.cam_targets == 1 && fi.cam_main == 0);
+    }
+    /* ... a projection change (a zoom) keeps the current projection (E3, counted) */
+    {
+        float cz[28], wz[28];
+        tc_cam(cz, g_va1, 1.6f);
+        tc_cam_want(wz, cz, g_va0, g_va1);
+        const TStep p[] = {S_NOLIGHT, S_NONRM, S_CAM(g_ca0), S_DRAW, S_END};
+        const TStep c[] = {S_NOLIGHT, S_NONRM, S_CAM(cz), S_DRAW, S_END};
+        const TStep w[] = {S_NOLIGHT, S_NONRM, S_CAM(wz), S_DRAW, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(tc_cam_only(g_tc.cam, INTERP_CAM_LERPED, 1) && g_tc.cam_proj_diff == 1);
+    }
+    /* a still camera: nothing to patch */
+    {
+        const TStep p[] = {S_NOLIGHT, S_NONRM, S_CAM(g_ca1), S_DRAW, S_END};
+        TC_PAIR(p, p, NULL);
+        CHECK(tc_cam_only(g_tc.cam, INTERP_CAM_SAME, 1) && g_tc.cam_draws_patched == 0 && g_tc.cam_pairs == 0);
+    }
+    /* instances: per target, by value in order of first appearance - two layers on the main target (B's draw between
+       two of A's), a render-texture pass; a draw of another program with its own c86..c92 is no camera */
+    {
+        float x0[28], x1[28];
+        for (int k = 0; k < 28; k++) { x0[k] = 0.25f * (float)k; x1[k] = 0.5f * (float)k; }
+        const TStep p[] = {S_NOLIGHT, S_NONRM, S_RTT, S_CAM(g_cr0), S_DRAW, S_MAIN, S_CAM(g_ca0), S_DRAW, S_CAM(g_cb0), S_DRAW,
+                           S_CAM(g_ca0), S_DRAW, S_CAM(x0), S_GR, S_END};
+        const TStep c[] = {S_NOLIGHT, S_NONRM, S_RTT, S_CAM(g_cr1), S_DRAW, S_MAIN, S_CAM(g_ca1), S_DRAW, S_CAM(g_cb1), S_DRAW,
+                           S_CAM(g_ca1), S_DRAW, S_CAM(x1), S_GR, S_END};
+        const TStep w[] = {S_NOLIGHT, S_NONRM, S_RTT, S_CAM(g_wr), S_DRAW, S_MAIN, S_CAM(g_wa), S_DRAW, S_CAM(g_wb), S_DRAW,
+                           S_CAM(g_wa), S_DRAW, S_CAM(x1), S_GR, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(tc_cam_only(g_tc.cam, INTERP_CAM_LERPED, 3) && tc_cam_only(g_tc.cam_main, INTERP_CAM_LERPED, 1));
+        CHECK(g_tc.cam_draws == 4 && g_tc.cam_draws_patched == 4);
+        CHECK(interp_debug_frame_info(0, &fi) && fi.cam_instances == 3 && fi.cam_targets == 2 && fi.cam_h3d_draws == 4);
+        CHECK(fi.cam_main == 1);   /* A: ordinal 0 of the target with the most H3D draws (R was made first) */
+    }
+    /* another number of cameras on a target snaps that target (E2): a layer-1 camera only in the current frame */
+    {
+        const TStep p[] = {S_NOLIGHT, S_NONRM, S_CAM(g_ca0), S_DRAW, S_END};
+        const TStep c[] = {S_NOLIGHT, S_NONRM, S_CAM(g_ca1), S_DRAW, S_CAM(g_cb1), S_DRAW, S_END};
+        TC_PAIR(p, c, NULL);
+        CHECK(tc_cam_only(g_tc.cam, INTERP_CAM_COUNT_CHANGED, 2) && tc_cam_only(g_tc.cam_main, INTERP_CAM_COUNT_CHANGED, 1));
+        CHECK(g_tc.cam_draws_patched == 0 && g_tc.cam_frame_cut == 0);
+    }
+    /* ... a target only in the current frame: no previous camera; the main camera still interpolates */
+    {
+        const TStep p[] = {S_NOLIGHT, S_NONRM, S_CAM(g_ca0), S_DRAW, S_DRAW, S_END};
+        const TStep c[] = {S_NOLIGHT, S_NONRM, S_RTT, S_CAM(g_cr1), S_DRAW, S_MAIN, S_CAM(g_ca1), S_DRAW, S_DRAW, S_END};
+        const TStep w[] = {S_NOLIGHT, S_NONRM, S_RTT, S_CAM(g_cr1), S_DRAW, S_MAIN, S_CAM(g_wa), S_DRAW, S_DRAW, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(g_tc.cam[INTERP_CAM_NO_PREV] == 1 && g_tc.cam[INTERP_CAM_LERPED] == 1);
+        CHECK(tc_cam_only(g_tc.cam_main, INTERP_CAM_LERPED, 1));
+    }
+    /* a cut of another camera (interp_view_cut: teleport, turn, mirror) keeps only its own draws' camera */
+    {
+        const float *cuts[3] = {g_crt, g_crturn, g_crm};
+        static const int why[3] = {INTERP_CAM_CUT_TELEPORT, INTERP_CAM_CUT_TURN, INTERP_CAM_CUT_SHEAR};
+        for (int k = 0; k < 3; k++) {
+            const TStep p[] = {S_NOLIGHT, S_NONRM, S_RTT, S_CAM(g_cr0), S_DRAW, S_MAIN, S_CAM(g_ca0), S_DRAW, S_DRAW, S_END};
+            const TStep c[] = {S_NOLIGHT, S_NONRM, S_RTT, S_CAM(cuts[k]), S_DRAW, S_MAIN, S_CAM(g_ca1), S_DRAW, S_DRAW, S_END};
+            const TStep w[] = {S_NOLIGHT, S_NONRM, S_RTT, S_CAM(cuts[k]), S_DRAW, S_MAIN, S_CAM(g_wa), S_DRAW, S_DRAW, S_END};
+            TC_PAIR(p, c, w);
+            CHECK(g_tc.cam[why[k]] == 1 && g_tc.cam[INTERP_CAM_LERPED] == 1 && g_tc.cam_frame_cut == 0);
+            CHECK(g_tc.cam_draws_patched == 2);
+        }
+    }
+    /* a cut of the MAIN camera is a shot change (E13): the replay is the current frame exactly - a tagged model that
+       would interpolate too */
+    {
+        float a0[12], a1[12];
+        tm_mtx(a0, 0.0f, 0.0f, 0.0f, 0.0f);
+        tm_mtx(a1, 0.3f, 1.0f, 0.25f, 0.5f);
+        const float wl[3] = {1.0f, 2.0f, 0.5f};
+        float l0[6] = {0}, l1[6] = {0};
+        tc_xform(g_va0, wl, l0);
+        tc_xform(g_vat, wl, l1);
+        const TStep p[] = {S_LIGHTS(1), S_FLPOS(0, 0, l0), S_NONRM, {TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a0},
+                           S_CAM(g_ca0), S_DRAW, S_END};
+        const TStep c[] = {S_LIGHTS(1), S_FLPOS(0, 0, l1), S_NONRM, {TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1},
+                           S_CAM(g_cat), S_DRAW, S_END};
+        TC_PAIR(p, c, NULL);
+        CHECK(g_tc.cam_frame_cut == 1 && tc_cam_only(g_tc.cam_main, INTERP_CAM_CUT_TELEPORT, 1));
+        uint64_t mt = 0, lt = 0;
+        for (int k = 0; k < INTERP_MODEL_COUNT; k++) mt += g_tc.model[k];
+        for (int k = 0; k < INTERP_LIGHT_COUNT; k++) lt += g_tc.light[k];
+        CHECK(mt == 0 && g_tc.cam_draws == 0 && lt == 0 && g_tc.lit_draws == 0);   /* no patch built, none counted */
+        /* ... also a projection-only cut: the same view, the projection turned orthographic (interp_view_cut's PROJ) */
+        float co0[28], co1[28];
+        tc_cam(co0, g_va1, 1.5f);
+        memcpy(co1, co0, sizeof co1);
+        co1[14] = 0.0f;   /* row 3 = (0, 0, 0, 1): orthographic */
+        co1[15] = 1.0f;
+        const TStep pp[] = {S_NOLIGHT, S_NONRM, {TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a0}, S_CAM(co0), S_DRAW,
+                            S_END};
+        const TStep cp[] = {S_NOLIGHT, S_NONRM, {TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1}, S_CAM(co1), S_DRAW,
+                            S_END};
+        TC_PAIR(pp, cp, NULL);
+        CHECK(g_tc.cam_frame_cut == 1 && tc_cam_only(g_tc.cam_main, INTERP_CAM_CUT_PROJ, 1));
+        /* ... a projection change under the cut ratio with the same view is no cut (a zoom: E3 keeps the current one) */
+        float cz[28];
+        tc_cam(cz, g_va1, 1.6f);
+        float ah0[12];
+        CHECK(interp_rigid(a0, a1, 0.5f, ah0) == 0);
+        const TStep cz2[] = {S_NOLIGHT, S_NONRM, {TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1}, S_CAM(cz), S_DRAW,
+                             S_END};
+        const TStep wz2[] = {S_NOLIGHT, S_NONRM, {TS_VSF, 0, 0, TM_REG, ah0}, S_CAM(cz), S_DRAW, S_END};
+        TC_PAIR(pp, cz2, wz2);
+        CHECK(g_tc.cam_frame_cut == 0 && tc_cam_only(g_tc.cam_main, INTERP_CAM_SAME, 1) && g_tc.cam_proj_diff == 1);
+        /* the same pair without the cut: the model interpolates */
+        const TStep c2[] = {S_NOLIGHT, S_NONRM, {TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1}, S_CAM(g_ca1), S_DRAW,
+                            S_END};
+        float ah[12];
+        CHECK(interp_rigid(a0, a1, 0.5f, ah) == 0);
+        const TStep w2[] = {S_NOLIGHT, S_NONRM, {TS_VSF, 0, 0, TM_REG, ah}, S_CAM(g_wa), S_DRAW, S_END};
+        TC_PAIR(p, c2, w2);
+        CHECK(g_tc.model[INTERP_MODEL_LERPED] == 1 && g_tc.cam_draws_patched == 1);
+    }
+    /* a snapped replay (an id gap) patches nothing */
+    {
+        const TStep p[] = {S_NOLIGHT, S_NONRM, S_CAM(g_ca0), S_DRAW, S_END};
+        const TStep c[] = {S_NOLIGHT, S_NONRM, S_CAM(g_ca1), S_DRAW, S_END};
+        uint64_t r[INTERP_MODEL_COUNT];
+        InterpPerf a, b;
+        interp_perf_get(&a);
+        TM_PAIR(p, c, NULL, INTERP_ADMIT_SNAP_ID_GAP, r);
+        interp_perf_get(&b);
+        tc_delta(&a, &b);
+        CHECK(g_tc.cam_draws == 0 && g_tc.paired == 0);
+    }
+    /* the replay's applied-uniforms cache is keyed by the patch: an H3D draw (patched) and a draw of another program
+       (verbatim) with the same captured registers (one VSF block), in both orders */
+    {
+        const TStep p[] = {S_NOLIGHT, S_NONRM, S_CAM(g_ca0), S_DRAW, S_GR, S_DRAW, S_END};
+        const TStep c[] = {S_NOLIGHT, S_NONRM, S_CAM(g_ca1), S_DRAW, S_GR, S_DRAW, S_END};
+        const TStep w[] = {S_NOLIGHT, S_NONRM, S_CAM(g_wa), S_DRAW, S_CAM(g_ca1), S_GR, S_CAM(g_wa), S_DRAW, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(g_tc.cam_draws_patched == 2);
+    }
+    interp_reset();
+    render_frame_end();
+}
+
+/* NormMtx (c3..c5): the rotation of a camera's view, its own or another instance's (E4) */
+static void test_nrm_scope(void) {
+    tc_fixtures();
+    interp_reset();
+    render_frame_end();
+    /* its own camera's view bit for bit: the interpolated view's rows */
+    {
+        const TStep p[] = {S_NOLIGHT, S_CAM(g_ca0), S_NRM(g_va0), S_DRAW, S_END};
+        const TStep c[] = {S_NOLIGHT, S_CAM(g_ca1), S_NRM(g_va1), S_DRAW, S_END};
+        const TStep w[] = {S_NOLIGHT, S_CAM(g_wa), S_NRM(g_wa + 16), S_DRAW, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(g_tc.nrm[INTERP_NRM_OWN] == 1 && g_tc.nrm[INTERP_NRM_NEAR] == 0 && g_tc.nrm_patched == 1);
+    }
+    /* near (a rotation within 1e-4, another translation column): the interpolated rotation, the captured column; just
+       past the tolerance: no camera - the current NormMtx */
+    {
+        static const float off[2] = {0.9e-4f, 1.1e-4f};
+        for (int k = 0; k < 2; k++) {
+            float n0[12], n1[12], nw[12];
+            memcpy(n0, g_va0, sizeof n0);
+            memcpy(n1, g_va1, sizeof n1);
+            n0[5] += off[k];
+            n1[5] += off[k];
+            for (int r = 0; r < 3; r++) { n0[r * 4 + 3] = 7.0f + (float)r; n1[r * 4 + 3] = 9.0f + (float)r; }
+            memcpy(nw, n1, sizeof nw);
+            for (int r = 0; r < 3; r++) memcpy(nw + r * 4, g_wa + 16 + r * 4, 3 * sizeof(float));
+            const TStep p[] = {S_NOLIGHT, S_CAM(g_ca0), S_NRM(n0), S_DRAW, S_END};
+            const TStep c[] = {S_NOLIGHT, S_CAM(g_ca1), S_NRM(n1), S_DRAW, S_END};
+            const TStep w[] = {S_NOLIGHT, S_CAM(g_wa), S_NRM(k ? n1 : nw), S_DRAW, S_END};
+            TC_PAIR(p, c, w);
+            if (!k) CHECK(g_tc.nrm[INTERP_NRM_OWN] == 1 && g_tc.nrm[INTERP_NRM_NEAR] == 1 && g_tc.nrm_patched == 1);
+            else CHECK(g_tc.nrm[INTERP_NRM_UNMATCHED] == 1 && g_tc.nrm_patched == 0 && g_tc.nrm_unmatched_main == 1);
+        }
+    }
+    /* another camera's (002FF5D0: the main camera's base view under a render-texture view) */
+    {
+        const TStep p[] = {S_NOLIGHT, S_RTT, S_CAM(g_cr0), S_NRM(g_va0), S_DRAW, S_MAIN, S_CAM(g_ca0), S_NRM(g_va0), S_DRAW, S_END};
+        const TStep c[] = {S_NOLIGHT, S_RTT, S_CAM(g_cr1), S_NRM(g_va1), S_DRAW, S_MAIN, S_CAM(g_ca1), S_NRM(g_va1), S_DRAW, S_END};
+        const TStep w[] = {S_NOLIGHT, S_RTT, S_CAM(g_wr), S_NRM(g_wa + 16), S_DRAW, S_MAIN, S_CAM(g_wa), S_NRM(g_wa + 16), S_DRAW,
+                           S_END};
+        TC_PAIR(p, c, w);
+        CHECK(g_tc.nrm[INTERP_NRM_OTHER] == 1 && g_tc.nrm[INTERP_NRM_OWN] == 1 && g_tc.nrm_patched == 2);
+    }
+    /* ... near (its rotation, another translation column): that camera's interpolated rotation, the captured column */
+    {
+        float n0[12], n1[12], nw[12];
+        memcpy(n0, g_va0, sizeof n0);
+        memcpy(n1, g_va1, sizeof n1);
+        for (int r = 0; r < 3; r++) { n0[r * 4 + 3] = 3.0f; n1[r * 4 + 3] = 4.0f + (float)r; }
+        memcpy(nw, n1, sizeof nw);
+        for (int r = 0; r < 3; r++) memcpy(nw + r * 4, g_wa + 16 + r * 4, 3 * sizeof(float));
+        const TStep p[] = {S_NOLIGHT, S_RTT, S_CAM(g_cr0), S_NRM(n0), S_DRAW, S_MAIN, S_CAM(g_ca0), S_NONRM, S_DRAW, S_DRAW, S_END};
+        const TStep c[] = {S_NOLIGHT, S_RTT, S_CAM(g_cr1), S_NRM(n1), S_DRAW, S_MAIN, S_CAM(g_ca1), S_NONRM, S_DRAW, S_DRAW, S_END};
+        const TStep w[] = {S_NOLIGHT, S_RTT, S_CAM(g_wr), S_NRM(nw), S_DRAW, S_MAIN, S_CAM(g_wa), S_NONRM, S_DRAW, S_DRAW, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(g_tc.nrm[INTERP_NRM_OTHER] == 1 && g_tc.nrm_patched == 1 && g_tc.nrm[INTERP_NRM_NEAR] == 0);
+    }
+    /* ... a camera that is cut: the current NormMtx */
+    {
+        const TStep p[] = {S_NOLIGHT, S_RTT, S_CAM(g_cr0), S_NONRM, S_DRAW, S_MAIN, S_CAM(g_ca0), S_NRM(g_vr0), S_DRAW, S_DRAW, S_END};
+        const TStep c[] = {S_NOLIGHT, S_RTT, S_CAM(g_crt), S_NONRM, S_DRAW, S_MAIN, S_CAM(g_ca1), S_NRM(g_vrt), S_DRAW, S_DRAW, S_END};
+        const TStep w[] = {S_NOLIGHT, S_RTT, S_CAM(g_crt), S_NONRM, S_DRAW, S_MAIN, S_CAM(g_wa), S_NRM(g_vrt), S_DRAW, S_DRAW, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(g_tc.nrm[INTERP_NRM_OTHER_CUT] == 2 && g_tc.nrm_patched == 0);
+    }
+    /* ... several cameras with that rotation that interpolate differently: ambiguous, the current NormMtx */
+    {
+        float vs0[12], vs1[12], cs0[28], cs1[28], ws[28], n1[12];
+        tc_view(vs0, -3.0f, 2.3f, 4.0f, 0.0f, 1.0f, 0.0f);   /* another rotation than R0 */
+        memcpy(vs1, g_vr1, sizeof vs1);
+        vs1[3] += 0.5f;                                          /* R1's rotation, another eye */
+        tc_cam(cs0, vs0, 1.2f);
+        tc_cam(cs1, vs1, 1.2f);
+        tc_cam_want(ws, cs1, vs0, vs1);
+        memcpy(n1, g_vr1, sizeof n1);
+        n1[3] = 5.0f;   /* not bit for bit: the rotation decides */
+        const TStep p[] = {S_NOLIGHT, S_NONRM, S_RTT, S_CAM(g_cr0), S_DRAW, S_CAM(cs0), S_DRAW, S_MAIN, S_CAM(g_ca0), S_NRM(g_vr0),
+                           S_DRAW, S_END};
+        const TStep c[] = {S_NOLIGHT, S_NONRM, S_RTT, S_CAM(g_cr1), S_DRAW, S_CAM(cs1), S_DRAW, S_MAIN, S_CAM(g_ca1), S_NRM(n1),
+                           S_DRAW, S_END};
+        const TStep w[] = {S_NOLIGHT, S_NONRM, S_RTT, S_CAM(g_wr), S_DRAW, S_CAM(ws), S_DRAW, S_MAIN, S_CAM(g_wa), S_NRM(n1),
+                           S_DRAW, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(g_tc.nrm[INTERP_NRM_AMBIGUOUS] == 1 && g_tc.nrm_patched == 0);
+    }
+    /* no camera's: a value another program's draw left there, or not */
+    {
+        float g[12];
+        for (int k = 0; k < 12; k++) g[k] = 0.1f * (float)(k + 1);
+        const TStep p[] = {S_NOLIGHT, S_CAM(g_ca0), S_NRM(g), S_GR, S_DRAW, S_NRM(g_tc_zero), S_DRAW, S_END};
+        const TStep c[] = {S_NOLIGHT, S_CAM(g_ca1), S_NRM(g), S_GR, S_DRAW, S_NRM(g_tc_zero), S_DRAW, S_END};
+        const TStep w[] = {S_NOLIGHT, S_CAM(g_ca1), S_NRM(g), S_GR, S_CAM(g_wa), S_DRAW, S_NRM(g_tc_zero), S_DRAW, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(g_tc.nrm[INTERP_NRM_UNMATCHED_AFTER_NONH3D] == 1 && g_tc.nrm[INTERP_NRM_UNMATCHED] == 1);
+        CHECK(g_tc.nrm_unmatched_main == 1);
+        uint64_t n = 0;   /* every H3D draw has one class (NEAR is a sub-count of OWN); the other program's none */
+        for (int k = 0; k < INTERP_NRM_COUNT; k++) n += k == INTERP_NRM_NEAR ? 0 : g_tc.nrm[k];
+        CHECK(n == g_tc.cam_draws && n == 2);
+    }
+    interp_reset();
+    render_frame_end();
+}
+
+/* effects draws (passes 0 / 1): the view of the camera whose c86..c92 they copied, the eye delta of the camera whose eye
+   their c85 is (camera 0's, E9) */
+static void tc_eft_cam(float e[32], const float cam[28], const float eye[3]) {
+    memcpy(e, eye, 3 * sizeof(float));
+    e[3] = 1.0f;
+    memcpy(e + 4, cam, 28 * sizeof(float));
+}
+static void test_eft_scope(void) {
+    tc_fixtures();
+    interp_reset();
+    render_frame_end();
+    float ea0[3], ea1[3], eb0[3], eb1[3];
+    interp_view_eye(g_va0, ea0);
+    interp_view_eye(g_va1, ea1);
+    interp_view_eye(g_vb0, eb0);
+    interp_view_eye(g_vb1, eb1);
+    float da[3];   /* A's eye delta at alpha 0.5, as the scope computes it */
+    for (int k = 0; k < 3; k++) da[k] = ea0[k] + (ea1[k] - ea0[k]) * 0.5f - ea1[k];
+    /* matched: the view and the eye */
+    {
+        float e0[32], e1[32], we[32], wc85[3];
+        tc_eft_cam(e0, g_ca0, ea0);
+        tc_eft_cam(e1, g_ca1, ea1);
+        for (int k = 0; k < 3; k++) wc85[k] = ea1[k] + da[k];
+        tc_eft_cam(we, g_ca1, wc85);
+        memcpy(we + 20, g_wa + 16, 48);
+        const TStep p[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(g_ca0), S_DRAW, S_EFTCAM(e0), S_EFT, S_END};
+        const TStep c[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(g_ca1), S_DRAW, S_EFTCAM(e1), S_EFT, S_END};
+        const TStep w[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(g_wa), S_DRAW, S_EFTCAM(we), S_EFT, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(g_tc.eft[INTERP_EFT_MATCHED] == 1 && g_tc.eft_patched == 1 && g_tc.eft_eye_patched == 1);
+        CHECK(g_tc.eft_eye_dev[0] == 1);
+        InterpFrameInfo fi;
+        CHECK(interp_debug_frame_info(0, &fi) && fi.cam_eft_draws == 1 && fi.cam_instances == 1);   /* no instance of its own */
+    }
+    /* one ulp, or -0.0 for +0.0, anywhere in c86..c92: not that camera - verbatim */
+    {
+        for (int k = 0; k < 2; k++) {
+            float e0[32], e1[32];
+            tc_eft_cam(e0, g_ca0, ea0);
+            tc_eft_cam(e1, g_ca1, ea1);
+            if (k) { e0[4 + 1] = -0.0f; e1[4 + 1] = -0.0f; }   /* ProjMtx [0][1] */
+            else { e0[4 + 21] = nextafterf(e0[4 + 21], 10.0f); e1[4 + 21] = nextafterf(e1[4 + 21], 10.0f); }
+            const TStep p[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(g_ca0), S_DRAW, S_EFTCAM(e0), S_EFT, S_END};
+            const TStep c[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(g_ca1), S_DRAW, S_EFTCAM(e1), S_EFT, S_END};
+            const TStep w[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(g_wa), S_DRAW, S_EFTCAM(e1), S_EFT, S_END};
+            TC_PAIR(p, c, w);
+            CHECK(g_tc.eft[INTERP_EFT_UNMATCHED] == 1 && g_tc.eft_patched == 0 && g_tc.eft_eye_patched == 0);
+        }
+    }
+    /* pass 1: the layer-1 camera's view, camera 0's eye (the eye source is not the view source) */
+    {
+        float e0[32], e1[32], we[32], wc85[3];
+        tc_eft_cam(e0, g_cb0, ea0);
+        tc_eft_cam(e1, g_cb1, ea1);
+        for (int k = 0; k < 3; k++) wc85[k] = ea1[k] + da[k];
+        tc_eft_cam(we, g_cb1, wc85);
+        memcpy(we + 20, g_wb + 16, 48);
+        const TStep p[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(g_ca0), S_DRAW, S_DRAW, S_CAM(g_cb0), S_DRAW, S_EFTCAM(e0), S_EFT, S_END};
+        const TStep c[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(g_ca1), S_DRAW, S_DRAW, S_CAM(g_cb1), S_DRAW, S_EFTCAM(e1), S_EFT, S_END};
+        const TStep w[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(g_wa), S_DRAW, S_DRAW, S_CAM(g_wb), S_DRAW, S_EFTCAM(we), S_EFT, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(g_tc.eft[INTERP_EFT_MATCHED] == 1 && g_tc.eft_patched == 1 && g_tc.eft_eye_patched == 1);
+    }
+    /* ... camera 0 still: the eye keeps its bits (-0.0 included), the view still interpolates */
+    {
+        float vi[12] = {1, 0, 0, 0, 0, 1, 0, -1, 0, 0, 1, -2}, ci[28], ei[3], e0[32], e1[32], we[32];
+        tc_cam(ci, vi, 1.5f);
+        interp_view_eye(vi, ei);
+        CHECK(ei[0] == 0.0f && signbit(ei[0]) && ei[1] == 1.0f && ei[2] == 2.0f);
+        tc_eft_cam(e0, g_cb0, ei);
+        tc_eft_cam(e1, g_cb1, ei);
+        tc_eft_cam(we, g_cb1, ei);
+        memcpy(we + 20, g_wb + 16, 48);
+        const TStep p[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(ci), S_DRAW, S_DRAW, S_CAM(g_cb0), S_DRAW, S_EFTCAM(e0), S_EFT, S_END};
+        const TStep c[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(ci), S_DRAW, S_DRAW, S_CAM(g_cb1), S_DRAW, S_EFTCAM(e1), S_EFT, S_END};
+        const TStep w[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(ci), S_DRAW, S_DRAW, S_CAM(g_wb), S_DRAW, S_EFTCAM(we), S_EFT, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(g_tc.eft[INTERP_EFT_MATCHED] == 1 && g_tc.eft_patched == 1 && g_tc.eft_eye_patched == 0);
+    }
+    /* its view matched, its eye no camera's: the view only */
+    {
+        float e0[32], e1[32], we[32];
+        const float far[3] = {100.0f, 100.0f, 100.0f};
+        tc_eft_cam(e0, g_ca0, far);
+        tc_eft_cam(e1, g_ca1, far);
+        tc_eft_cam(we, g_ca1, far);
+        memcpy(we + 20, g_wa + 16, 48);
+        const TStep p[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(g_ca0), S_DRAW, S_EFTCAM(e0), S_EFT, S_END};
+        const TStep c[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(g_ca1), S_DRAW, S_EFTCAM(e1), S_EFT, S_END};
+        const TStep w[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(g_wa), S_DRAW, S_EFTCAM(we), S_EFT, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(g_tc.eft[INTERP_EFT_EYE_UNMATCHED] == 1 && g_tc.eft_patched == 1 && g_tc.eft_eye_patched == 0);
+    }
+    /* the camera it copied cut (a render-texture pass): verbatim, view and eye */
+    {
+        float er0[32], ert[32], eyr0[3], eyrt[3];
+        interp_view_eye(g_vr0, eyr0);
+        interp_view_eye(g_vrt, eyrt);
+        tc_eft_cam(er0, g_cr0, eyr0);
+        tc_eft_cam(ert, g_crt, eyrt);
+        const TStep p[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_RTT, S_CAM(g_cr0), S_DRAW, S_EFTCAM(er0), S_EFT, S_MAIN, S_CAM(g_ca0),
+                           S_DRAW, S_DRAW, S_END};
+        const TStep c[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_RTT, S_CAM(g_crt), S_DRAW, S_EFTCAM(ert), S_EFT, S_MAIN, S_CAM(g_ca1),
+                           S_DRAW, S_DRAW, S_END};
+        const TStep w[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_RTT, S_CAM(g_crt), S_DRAW, S_EFTCAM(ert), S_EFT, S_MAIN, S_CAM(g_wa),
+                           S_DRAW, S_DRAW, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(g_tc.eft[INTERP_EFT_MATCHED] == 1 && g_tc.eft_patched == 0 && g_tc.eft_eye_patched == 0);
+        CHECK(g_tc.cam[INTERP_CAM_CUT_TELEPORT] == 1 && g_tc.cam_frame_cut == 0);
+    }
+    /* a camera of no H3D draw (passes 2 / 3: the UI camera): verbatim, STATIC when the previous frame drew it too */
+    {
+        float ui[32];
+        for (int k = 0; k < 32; k++) ui[k] = 0.125f * (float)(k + 3);
+        float ui2[32];
+        memcpy(ui2, ui, sizeof ui2);
+        ui2[0] += 1.0f;
+        const TStep p[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(g_ca0), S_DRAW, S_EFTCAM(ui), S_EFT, S_END};
+        const TStep c[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(g_ca1), S_DRAW, S_EFTCAM(ui), S_EFT, S_END};
+        const TStep w[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(g_wa), S_DRAW, S_EFTCAM(ui), S_EFT, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(g_tc.eft[INTERP_EFT_STATIC] == 1 && g_tc.eft_patched == 0);
+        const TStep c2[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(g_ca1), S_DRAW, S_EFTCAM(ui2), S_EFT, S_END};
+        const TStep w2[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(g_wa), S_DRAW, S_EFTCAM(ui2), S_EFT, S_END};
+        TC_PAIR(p, c2, w2);
+        CHECK(g_tc.eft[INTERP_EFT_UNMATCHED] == 1);
+    }
+    interp_reset();
+    render_frame_end();
+}
+
+/* fragment lights (D6, E5, E6, E8, E14): world-recovered under the pass's camera; unpaired / cut values held at their
+   world position; bit-identical ones verbatim */
+static void tc_lv(float o[6], const float p[3], const float s[3]) {
+    memcpy(o, p, 3 * sizeof(float));
+    memcpy(o + 3, s, 3 * sizeof(float));
+}
+static void test_light_scope(void) {
+    tc_fixtures();
+    interp_reset();
+    render_frame_end();
+    const float *va = g_wa + 16;
+    InterpFrameInfo fi;
+    /* a point light with a spot direction (spot bit clear: E8) and a directional light, fixed in the world, under the
+       moving main camera */
+    {
+        const float wp[3] = {1.0f, 2.0f, 0.5f}, ws[3] = {0.0f, -1.0f, 0.0f}, wd[3] = {0.3f, -1.0f, 0.2f}, z[3] = {0, 0, 0};
+        float p0[3], p1[3], s0[3], s1[3], d0[3], d1[3], l00[6], l01[6], l10[6], l11[6], pw[3], sw[3], dw[3], lw0[6], lw1[6];
+        tc_xform(g_va0, wp, p0); tc_xform(g_va1, wp, p1);
+        tc_dir(g_va0, ws, s0); tc_dir(g_va1, ws, s1);
+        tc_dir(g_va0, wd, d0); tc_dir(g_va1, wd, d1);
+        CHECK(interp_light_pos(g_va0, p0, g_va1, p1, va, 0.5f, pw) == 0);
+        CHECK(interp_light_dir(g_va0, s0, g_va1, s1, va, 0.5f, sw) == 0);
+        CHECK(interp_light_dir(g_va0, d0, g_va1, d1, va, 0.5f, dw) == 0);
+        tc_lv(l00, p0, s0); tc_lv(l01, p1, s1); tc_lv(l10, d0, z); tc_lv(l11, d1, z);
+        tc_lv(lw0, pw, sw); tc_lv(lw1, dw, z);
+        const TStep p[] = {S_LIGHTS(2), S_FLPOS(0, 0, l00), S_FLPOS(1, 1, l10), S_NONRM, S_CAM(g_ca0), S_DRAW, S_END};
+        const TStep c[] = {S_LIGHTS(2), S_FLPOS(0, 0, l01), S_FLPOS(1, 1, l11), S_NONRM, S_CAM(g_ca1), S_DRAW, S_END};
+        const TStep w[] = {S_LIGHTS(2), S_FLPOS(0, 0, lw0), S_FLPOS(1, 1, lw1), S_NONRM, S_CAM(g_wa), S_DRAW, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(g_tc.light[INTERP_LIGHT_PAIRED] == 2 && g_tc.lit_draws == 1 && g_tc.fl_patched == 1 && g_tc.fl_not_main == 0);
+        CHECK(interp_debug_frame_info(0, &fi) && fi.light_groups == 2 && fi.light_values == 2 && fi.lit_draws == 1);
+    }
+    /* a still camera, a light moving in the world: interpolated (the light scope runs for still passes too) */
+    {
+        const float w0[3] = {1.0f, 2.0f, 0.5f}, w1[3] = {1.5f, 2.0f, 0.5f}, z[3] = {0, 0, 0};
+        float p0[3], p1[3], pw[3], l0[6], l1[6], lw[6];
+        tc_xform(g_va1, w0, p0);
+        tc_xform(g_va1, w1, p1);
+        CHECK(interp_light_pos(g_va1, p0, g_va1, p1, g_va1, 0.5f, pw) == 0);
+        tc_lv(l0, p0, z); tc_lv(l1, p1, z); tc_lv(lw, pw, z);
+        const TStep p[] = {S_LIGHTS(1), S_FLPOS(0, 0, l0), S_NONRM, S_CAM(g_ca1), S_DRAW, S_END};
+        const TStep c[] = {S_LIGHTS(1), S_FLPOS(0, 0, l1), S_NONRM, S_CAM(g_ca1), S_DRAW, S_END};
+        const TStep w[] = {S_LIGHTS(1), S_FLPOS(0, 0, lw), S_NONRM, S_CAM(g_ca1), S_DRAW, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(g_tc.light[INTERP_LIGHT_PAIRED] == 1 && tc_cam_only(g_tc.cam, INTERP_CAM_SAME, 1) && g_tc.fl_patched == 1);
+    }
+    /* light 0 has two values in the previous pass, one now (count, E14): world-held under the interpolated camera
+       while light 1 interpolates; a bit-identical value stays (camera attached, E5); a world-space jump holds (E6) */
+    {
+        const float wa[3] = {1.0f, 2.0f, 0.5f}, wb[3] = {-1.0f, 1.0f, 2.0f}, wq[3] = {0.5f, 3.0f, -1.0f}, z[3] = {0, 0, 0};
+        float x0[3], y0[3], x1[3], xh[3], q0[3], q1[3], qw[3];
+        float lx0[6], ly0[6], lx1[6], lxh[6], lq0[6], lq1[6], lqw[6];
+        tc_xform(g_va0, wa, x0); tc_xform(g_va0, wb, y0); tc_xform(g_va1, wa, x1);
+        tc_xform(g_va0, wq, q0); tc_xform(g_va1, wq, q1);
+        CHECK(interp_light_pos(g_va1, x1, g_va1, x1, va, 0.5f, xh) == 0);   /* world-hold */
+        CHECK(interp_light_pos(g_va0, q0, g_va1, q1, va, 0.5f, qw) == 0);
+        CHECK(memcmp(xh, x1, sizeof xh));   /* never the view-space value riding the interpolated camera */
+        tc_lv(lx0, x0, z); tc_lv(ly0, y0, z); tc_lv(lx1, x1, z); tc_lv(lxh, xh, z);
+        tc_lv(lq0, q0, z); tc_lv(lq1, q1, z); tc_lv(lqw, qw, z);
+        const TStep p[] = {S_LIGHTS(2), S_FLPOS(1, 0, lq0), S_NONRM, S_CAM(g_ca0), S_FLPOS(0, 0, lx0), S_DRAW, S_FLPOS(0, 0, ly0),
+                           S_DRAW, S_END};
+        const TStep c[] = {S_LIGHTS(2), S_FLPOS(1, 0, lq1), S_NONRM, S_CAM(g_ca1), S_FLPOS(0, 0, lx1), S_DRAW, S_DRAW, S_END};
+        const TStep w[] = {S_LIGHTS(2), S_FLPOS(1, 0, lqw), S_NONRM, S_CAM(g_wa), S_FLPOS(0, 0, lxh), S_DRAW, S_DRAW, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(g_tc.light[INTERP_LIGHT_HOLD_COUNT] == 1 && g_tc.light[INTERP_LIGHT_PAIRED] == 1 && g_tc.fl_patched == 2);
+        /* camera attached: the same view-space value in both frames, the camera moving - verbatim */
+        const TStep pa[] = {S_LIGHTS(1), S_FLPOS(0, 0, lx0), S_NONRM, S_CAM(g_ca0), S_DRAW, S_END};
+        const TStep ca[] = {S_LIGHTS(1), S_FLPOS(0, 0, lx0), S_NONRM, S_CAM(g_ca1), S_DRAW, S_END};
+        const TStep wa2[] = {S_LIGHTS(1), S_FLPOS(0, 0, lx0), S_NONRM, S_CAM(g_wa), S_DRAW, S_END};
+        TC_PAIR(pa, ca, wa2);
+        CHECK(g_tc.light[INTERP_LIGHT_VERBATIM_SAME] == 1 && g_tc.fl_patched == 0);
+        /* a 10-unit jump in the world (a respawn): world-hold, not the view-space value */
+        const float wj[3] = {11.0f, 2.0f, 0.5f};
+        float j1[3], jh[3], lj1[6], ljh[6];
+        tc_xform(g_va1, wj, j1);
+        CHECK(interp_light_pos(g_va1, j1, g_va1, j1, va, 0.5f, jh) == 0 && memcmp(jh, j1, sizeof jh));
+        tc_lv(lj1, j1, z); tc_lv(ljh, jh, z);
+        const TStep cj[] = {S_LIGHTS(1), S_FLPOS(0, 0, lj1), S_NONRM, S_CAM(g_ca1), S_DRAW, S_END};
+        const TStep wj2[] = {S_LIGHTS(1), S_FLPOS(0, 0, ljh), S_NONRM, S_CAM(g_wa), S_DRAW, S_END};
+        const TStep pj[] = {S_LIGHTS(1), S_FLPOS(0, 0, lx0), S_NONRM, S_CAM(g_ca0), S_DRAW, S_END};
+        TC_PAIR(pj, cj, wj2);
+        CHECK(g_tc.light[INTERP_LIGHT_HOLD_TELEPORT] == 1);
+        /* not paired (another count), its value in the previous group bit for bit: verbatim */
+        const TStep pu[] = {S_LIGHTS(1), S_NONRM, S_CAM(g_ca0), S_FLPOS(0, 0, ly0), S_DRAW, S_FLPOS(0, 0, lx0), S_DRAW, S_END};
+        const TStep cu[] = {S_LIGHTS(1), S_NONRM, S_CAM(g_ca1), S_FLPOS(0, 0, lx0), S_DRAW, S_END};
+        const TStep wu[] = {S_LIGHTS(1), S_NONRM, S_CAM(g_wa), S_FLPOS(0, 0, lx0), S_DRAW, S_END};
+        TC_PAIR(pu, cu, wu);
+        CHECK(g_tc.light[INTERP_LIGHT_UNPAIRED_SAMEVAL] == 1 && g_tc.fl_patched == 0);
+        /* two still lights whose order of first appearance flips: paired by ordinal as D6 says (each blends towards the
+           other - E7's known risk), and counted as an ordinal swap (its value is another ordinal's previous value) */
+        float xy[3], yx[3], lxy[6], lyx[6];
+        CHECK(interp_light_pos(g_va1, x0, g_va1, y0, g_va1, 0.5f, xy) == 0);
+        CHECK(interp_light_pos(g_va1, y0, g_va1, x0, g_va1, 0.5f, yx) == 0);
+        tc_lv(lxy, xy, z); tc_lv(lyx, yx, z);
+        const TStep po[] = {S_LIGHTS(1), S_NONRM, S_CAM(g_ca1), S_FLPOS(0, 0, lx0), S_DRAW, S_FLPOS(0, 0, ly0), S_DRAW, S_END};
+        const TStep co[] = {S_LIGHTS(1), S_NONRM, S_CAM(g_ca1), S_FLPOS(0, 0, ly0), S_DRAW, S_FLPOS(0, 0, lx0), S_DRAW, S_END};
+        const TStep wo[] = {S_LIGHTS(1), S_NONRM, S_CAM(g_ca1), S_FLPOS(0, 0, lxy), S_DRAW, S_FLPOS(0, 0, lyx), S_DRAW, S_END};
+        TC_PAIR(po, co, wo);
+        CHECK(g_tc.light[INTERP_LIGHT_PAIRED] == 2 && g_tc.light_swap == 2 && g_tc.fl_patched == 2);
+        /* a pass whose camera cut (a shot change of a render-texture pass): its lights keep their current values, never
+           blended across the cut */
+        const float w0r[3] = {-1.0f, 1.5f, 0.5f}, w1r[3] = {-0.5f, 1.5f, 0.5f};
+        float r0[3], r1[3], lr0[6], lr1[6];
+        tc_xform(g_vr0, w0r, r0);
+        tc_xform(g_vrt, w1r, r1);
+        tc_lv(lr0, r0, z);
+        tc_lv(lr1, r1, z);
+        const TStep pc[] = {S_LIGHTS(1), S_FLPOS(0, 0, lr0), S_NONRM, S_RTT, S_CAM(g_cr0), S_DRAW, S_MAIN, S_NOLIGHT, S_CAM(g_ca0),
+                            S_DRAW, S_DRAW, S_END};
+        const TStep cc[] = {S_LIGHTS(1), S_FLPOS(0, 0, lr1), S_NONRM, S_RTT, S_CAM(g_crt), S_DRAW, S_MAIN, S_NOLIGHT, S_CAM(g_ca1),
+                            S_DRAW, S_DRAW, S_END};
+        const TStep wc[] = {S_LIGHTS(1), S_FLPOS(0, 0, lr1), S_NONRM, S_RTT, S_CAM(g_crt), S_DRAW, S_MAIN, S_NOLIGHT, S_CAM(g_wa),
+                            S_DRAW, S_DRAW, S_END};
+        TC_PAIR(pc, cc, wc);
+        CHECK(g_tc.light[INTERP_LIGHT_HOLD_NOPASS] == 1 && g_tc.fl_patched == 0 && g_tc.cam[INTERP_CAM_CUT_TELEPORT] == 1);
+    }
+    /* the light key: per (pass, id) the distinct values; an inactive slot's stale light makes none; one fragment-lighting
+       snapshot across a camera write belongs to two passes (two groups, two overrides of one block) */
+    {
+        const float wa[3] = {1.0f, 2.0f, 0.5f}, wb[3] = {-1.0f, 1.0f, 2.0f}, z[3] = {0, 0, 0};
+        float a0[3], a1[3], b0[3], b1[3], aw[3], bw[3], la0[6], la1[6], lb0[6], lb1[6], law[6], lbw[6], s1[6];
+        tc_xform(g_va0, wa, a0); tc_xform(g_va1, wa, a1);
+        tc_xform(g_vb0, wa, b0); tc_xform(g_vb1, wa, b1);
+        CHECK(interp_light_pos(g_va0, a0, g_va1, a1, va, 0.5f, aw) == 0);
+        CHECK(interp_light_pos(g_vb0, b0, g_vb1, b1, g_wb + 16, 0.5f, bw) == 0);
+        tc_lv(la0, a0, z); tc_lv(la1, a1, z); tc_lv(lb0, b0, z); tc_lv(lb1, b1, z); tc_lv(law, aw, z); tc_lv(lbw, bw, z);
+        tc_xform(g_va1, wb, s1);
+        memset(s1 + 3, 0, 3 * sizeof(float));
+        /* the light is "produced" per pass here (its value under each pass's view), as 0016AAAC does for layer 0 */
+        const TStep p[] = {S_LIGHTS(1), S_FLPOS(1, 0, s1), S_NONRM, S_CAM(g_ca0), S_FLPOS(0, 0, la0), S_DRAW, S_CAM(g_cb0),
+                           S_FLPOS(0, 0, lb0), S_DRAW, S_END};
+        const TStep c[] = {S_LIGHTS(1), S_FLPOS(1, 0, s1), S_NONRM, S_CAM(g_ca1), S_FLPOS(0, 0, la1), S_DRAW, S_CAM(g_cb1),
+                           S_FLPOS(0, 0, lb1), S_DRAW, S_END};
+        const TStep w[] = {S_LIGHTS(1), S_FLPOS(1, 0, s1), S_NONRM, S_CAM(g_wa), S_FLPOS(0, 0, law), S_DRAW, S_CAM(g_wb),
+                           S_FLPOS(0, 0, lbw), S_DRAW, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(g_tc.light[INTERP_LIGHT_PAIRED] == 2 && g_tc.fl_patched == 2 && g_tc.fl_not_main == 1);
+        CHECK(interp_debug_frame_info(0, &fi) && fi.light_groups == 2 && fi.light_values == 2);   /* no group for id 1 */
+        /* one snapshot (no light op between the draws), two passes: two groups; each draw its own pass's override */
+        const TStep p2[] = {S_LIGHTS(1), S_FLPOS(0, 0, la0), S_NONRM, S_CAM(g_ca0), S_DRAW, S_CAM(g_cb0), S_DRAW, S_END};
+        const TStep c2[] = {S_LIGHTS(1), S_FLPOS(0, 0, la1), S_NONRM, S_CAM(g_ca1), S_DRAW, S_CAM(g_cb1), S_DRAW, S_END};
+        float bw2[3], lbw2[6];
+        CHECK(interp_light_pos(g_vb0, a0, g_vb1, a1, g_wb + 16, 0.5f, bw2) == 0);
+        tc_lv(lbw2, bw2, z);
+        const TStep w2[] = {S_LIGHTS(1), S_FLPOS(0, 0, law), S_NONRM, S_CAM(g_wa), S_DRAW, S_CAM(g_wb), S_FLPOS(0, 0, lbw2), S_DRAW,
+                            S_END};
+        TC_PAIR(p2, c2, w2);
+        CHECK(g_tc.fl_patched == 2);
+        CHECK(interp_debug_frame_info(0, &fi) && fi.light_groups == 2 && fi.light_values == 2);
+    }
+    /* the other reasons (each world-holds under the moving camera, so a hold "fixed" to the captured value fails):
+       point -> directional at the same ordinal, a direction turned around, a producing view that is no rotation (a
+       still non-rotation camera), a non-finite value, a near-zero spot direction (kept, the position interpolated) */
+    {
+        const float wp[3] = {1.0f, 2.0f, 0.5f}, wd[3] = {0.3f, -1.0f, 0.2f}, wdn[3] = {-0.3f, 1.0f, -0.2f}, z[3] = {0, 0, 0};
+        float p0[3], d1[3], dh[3], n0[3], n1[3], nh[3], lp0[6], ld1[6], ldh[6], ln0[6], ln1[6], lnh[6];
+        tc_xform(g_va0, wp, p0);
+        tc_dir(g_va1, wd, d1);
+        CHECK(interp_light_dir(g_va1, d1, g_va1, d1, va, 0.5f, dh) == 0 && memcmp(dh, d1, sizeof dh));
+        tc_lv(lp0, p0, z); tc_lv(ld1, d1, z); tc_lv(ldh, dh, z);
+        const TStep pd[] = {S_LIGHTS(1), S_FLPOS(0, 0, lp0), S_NONRM, S_CAM(g_ca0), S_DRAW, S_END};
+        const TStep cd[] = {S_LIGHTS(1), S_FLPOS(0, 1, ld1), S_NONRM, S_CAM(g_ca1), S_DRAW, S_END};
+        const TStep wd2[] = {S_LIGHTS(1), S_FLPOS(0, 1, ldh), S_NONRM, S_CAM(g_wa), S_DRAW, S_END};
+        TC_PAIR(pd, cd, wd2);
+        CHECK(g_tc.light[INTERP_LIGHT_HOLD_DIRFLAG] == 1 && g_tc.fl_patched == 1);
+        /* a direction turned around (antipodal: no shortest arc) */
+        tc_dir(g_va0, wd, n0);
+        tc_dir(g_va1, wdn, n1);
+        CHECK(interp_light_dir(g_va0, n0, g_va1, n1, va, 0.5f, nh) == INTERP_CUT_ANTIPODAL);
+        CHECK(interp_light_dir(g_va1, n1, g_va1, n1, va, 0.5f, nh) == 0 && memcmp(nh, n1, sizeof nh));
+        tc_lv(ln0, n0, z); tc_lv(ln1, n1, z); tc_lv(lnh, nh, z);
+        const TStep pn[] = {S_LIGHTS(1), S_FLPOS(0, 1, ln0), S_NONRM, S_CAM(g_ca0), S_DRAW, S_END};
+        const TStep cn[] = {S_LIGHTS(1), S_FLPOS(0, 1, ln1), S_NONRM, S_CAM(g_ca1), S_DRAW, S_END};
+        const TStep wn[] = {S_LIGHTS(1), S_FLPOS(0, 1, lnh), S_NONRM, S_CAM(g_wa), S_DRAW, S_END};
+        TC_PAIR(pn, cn, wn);
+        CHECK(g_tc.light[INTERP_LIGHT_HOLD_ANTIPODAL] == 1 && g_tc.fl_patched == 1);
+        /* a still camera whose view is no rotation (row 0 scaled): the light math cannot invert it - the current value */
+        float vs[12], cs[28], s0[6] = {1, 2, -3, 0, 0, 0}, s1[6] = {1.5f, 2, -3, 0, 0, 0};
+        memcpy(vs, g_va1, sizeof vs);
+        for (int k = 0; k < 4; k++) vs[k] *= 2.0f;
+        tc_cam(cs, vs, 1.5f);
+        const TStep ps[] = {S_LIGHTS(1), S_FLPOS(0, 0, s0), S_NONRM, S_CAM(cs), S_DRAW, S_END};
+        const TStep cs2[] = {S_LIGHTS(1), S_FLPOS(0, 0, s1), S_NONRM, S_CAM(cs), S_DRAW, S_END};
+        TC_PAIR(ps, cs2, NULL);
+        CHECK(g_tc.light[INTERP_LIGHT_HOLD_SHEAR] == 1 && g_tc.fl_patched == 0 && tc_cam_only(g_tc.cam, INTERP_CAM_SAME, 1));
+        /* a non-finite value: the current one */
+        float q0[6] = {1, 2, -3, 0, 0, 0}, q1[6] = {NAN, 2, -3, 0, 0, 0};
+        const TStep pq[] = {S_LIGHTS(1), S_FLPOS(0, 0, q0), S_NONRM, S_CAM(g_ca0), S_DRAW, S_END};
+        const TStep cq[] = {S_LIGHTS(1), S_FLPOS(0, 0, q1), S_NONRM, S_CAM(g_ca1), S_DRAW, S_END};
+        const TStep wq[] = {S_LIGHTS(1), S_FLPOS(0, 0, q1), S_NONRM, S_CAM(g_wa), S_DRAW, S_END};
+        TC_PAIR(pq, cq, wq);
+        CHECK(g_tc.light[INTERP_LIGHT_HOLD_NONFINITE] == 1 && g_tc.fl_patched == 0);
+        /* a near-zero spot direction (no usable direction): kept, while the position interpolates */
+        float pp0[3], pp1[3], pw[3], t0[6], t1[6], tw[6];
+        tc_xform(g_va0, wp, pp0);
+        tc_xform(g_va1, wp, pp1);
+        CHECK(interp_light_pos(g_va0, pp0, g_va1, pp1, va, 0.5f, pw) == 0);
+        const float sp0[3] = {1e-7f, 0, 0}, sp1[3] = {0, 1e-7f, 0};
+        tc_lv(t0, pp0, sp0); tc_lv(t1, pp1, sp1); tc_lv(tw, pw, sp1);
+        const TStep pt[] = {S_LIGHTS(1), S_FLPOS(0, 0, t0), S_NONRM, S_CAM(g_ca0), S_DRAW, S_END};
+        const TStep ct[] = {S_LIGHTS(1), S_FLPOS(0, 0, t1), S_NONRM, S_CAM(g_ca1), S_DRAW, S_END};
+        const TStep wt[] = {S_LIGHTS(1), S_FLPOS(0, 0, tw), S_NONRM, S_CAM(g_wa), S_DRAW, S_END};
+        TC_PAIR(pt, ct, wt);
+        CHECK(g_tc.light[INTERP_LIGHT_KEEP_DEGENERATE] == 1 && g_tc.fl_patched == 1);
+    }
+    /* the replay's applied-snapshot cache is keyed by the overrides: one snapshot drawn patched, verbatim (a pass with no
+       previous camera: world-hold under its current view is the captured value), patched again */
+    {
+        const float wa[3] = {1.0f, 2.0f, 0.5f}, z[3] = {0, 0, 0};
+        float a0[3], a1[3], aw[3], la0[6], la1[6], law[6];
+        tc_xform(g_va0, wa, a0); tc_xform(g_va1, wa, a1);
+        CHECK(interp_light_pos(g_va0, a0, g_va1, a1, va, 0.5f, aw) == 0);
+        tc_lv(la0, a0, z); tc_lv(la1, a1, z); tc_lv(law, aw, z);
+        const TStep p[] = {S_LIGHTS(1), S_FLPOS(0, 0, la0), S_NONRM, S_CAM(g_ca0), S_DRAW, S_DRAW, S_END};
+        const TStep c[] = {S_LIGHTS(1), S_FLPOS(0, 0, la1), S_NONRM, S_CAM(g_ca1), S_DRAW, S_RTT, S_CAM(g_cr1), S_DRAW, S_MAIN,
+                           S_CAM(g_ca1), S_DRAW, S_END};
+        const TStep w[] = {S_LIGHTS(1), S_FLPOS(0, 0, law), S_NONRM, S_CAM(g_wa), S_DRAW, S_RTT, S_FLPOS(0, 0, la1), S_CAM(g_cr1),
+                           S_DRAW, S_MAIN, S_FLPOS(0, 0, law), S_CAM(g_wa), S_DRAW, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(g_tc.fl_patched == 2 && g_tc.light[INTERP_LIGHT_HOLD_NOPASS] == 1 && g_tc.light[INTERP_LIGHT_PAIRED] == 1);
+    }
+    interp_reset();
+    render_frame_end();
+}
+
+/* render_replay_draw refuses a malformed patch with its own reason (never a partial patch, never MISSING_RESOURCE) */
+static int g_tc_corrupt;
+static void tc_patch_hook(int node, InterpPatch *pt) {
+    (void)node;
+    static const float v[12];
+    switch (g_tc_corrupt) {
+    case 1: if (pt->nfl) pt->fl[0].id = 9; break;                                      /* a light id past 7 */
+    case 2: if (pt->nfl) pt->fl[0].fields = 4; break;                                  /* an unknown field */
+    case 3: if (pt->nspan) pt->vsf_key = 0; break;                                     /* spans without a key */
+    case 4: pt->nfl = 1; pt->fl_key = 77; pt->fl[0].id = 0; pt->fl[0].fields = INTERP_FL_POS; break;   /* any draw */
+    case 5: if (pt->nspan) { pt->span[0].reg = 94; pt->span[0].v = v; } break;         /* past c95 */
+    case 6:                                                                            /* two spans over one register */
+        if (pt->nspan && pt->nspan < INTERP_PATCH_SPANS) { pt->span[pt->nspan] = pt->span[0]; pt->span[pt->nspan].v = v; pt->nspan++; }
+        break;
+    default: break;
+    }
+}
+static void test_patch_refused(void) {
+    tc_fixtures();
+    interp_reset();
+    render_frame_end();
+    const float wp[3] = {1.0f, 2.0f, 0.5f}, z[3] = {0, 0, 0};
+    float p0[3], p1[3], l0[6], l1[6];
+    tc_xform(g_va0, wp, p0);
+    tc_xform(g_va1, wp, p1);
+    tc_lv(l0, p0, z);
+    tc_lv(l1, p1, z);
+    const TStep p[] = {S_LIGHTS(1), S_FLPOS(0, 0, l0), S_NONRM, S_CAM(g_ca0), S_DRAW, S_GR, S_END};
+    const TStep c[] = {S_LIGHTS(1), S_FLPOS(0, 0, l1), S_NONRM, S_CAM(g_ca1), S_DRAW, S_GR, S_END};
+    CHECK(tm_frame(g_tm_id++, p) == 1);
+    CHECK(tm_frame(g_tm_id++, c) == 1);
+    for (int k = 1; k <= 6; k++) {
+        InterpPerf a, b;
+        InterpFallback why = INTERP_FB_NONE;
+        interp_perf_get(&a);
+        g_tc_corrupt = k;
+        interp_debug_set_patch_hook(tc_patch_hook);
+        InterpStatus st = run_b_at(0.5f, &why);
+        interp_debug_set_patch_hook(NULL);
+        g_tc_corrupt = 0;
+        interp_perf_get(&b);
+        if (st != INTERP_CANONICAL || why != INTERP_FB_PATCH) fprintf(stderr, "FAIL patch refusal case %d: status %d why %s\n", k, st, interp_fallback_name(why));
+        CHECK(st == INTERP_CANONICAL && why == INTERP_FB_PATCH);
+        CHECK(b.fallback[INTERP_FB_PATCH] == a.fallback[INTERP_FB_PATCH] + 1);
+        CHECK(b.fallback[INTERP_FB_MISSING_RESOURCE] == a.fallback[INTERP_FB_MISSING_RESOURCE]);
+        CHECK(no_replay_bound());
+        render_frame_end();
+    }
+    /* untouched: replays */
+    InterpFallback why = INTERP_FB_NONE;
+    CHECK(run_b_at(0.5f, &why) == INTERP_REPLAYED && why == INTERP_FB_NONE);
+    CHECK(strcmp(interp_fallback_name(INTERP_FB_PATCH), "patch-refused") == 0);
+    render_frame_end();
+    interp_reset();
+    render_frame_end();
+}
+
+/* C after a paired, patched B (camera, NormMtx, effects eye, lights) is identical to C without B */
+static void scen_cam_c(int with_b) {
+    static float e0[32], e1[32], l0[6], l1[6];
+    float ea0[3], ea1[3], p0[3], p1[3];
+    const float wp[3] = {1.0f, 2.0f, 0.5f}, ws[3] = {0.0f, -1.0f, 0.0f};
+    tc_fixtures();
+    interp_view_eye(g_va0, ea0);
+    interp_view_eye(g_va1, ea1);
+    tc_eft_cam(e0, g_ca0, ea0);
+    tc_eft_cam(e1, g_ca1, ea1);
+    tc_xform(g_va0, wp, p0);
+    tc_xform(g_va1, wp, p1);
+    tc_lv(l0, p0, ws);
+    tc_lv(l1, p1, ws);
+    const TStep p[] = {S_LIGHTS(1), S_FLPOS(0, 0, l0), S_CAM(g_ca0), S_NRM(g_va0), S_DRAW, S_H3D, S_EFTCAM(e0), S_EFT, S_END};
+    const TStep c[] = {S_LIGHTS(1), S_FLPOS(0, 0, l1), S_CAM(g_ca1), S_NRM(g_va1), S_DRAW, S_H3D, S_EFTCAM(e1), S_EFT, S_END};
+    CHECK(tm_frame(3910, p) == 1);
+    interp_submission_begin(3911);
+    tm_body(c);
+    CHECK(interp_submission_seal((uintptr_t)g_disp_top) == 1);
+    if (with_b) {
+        InterpFallback why;
+        InterpPerf q0, q1;
+        GState b0, b1;
+        interp_perf_get(&q0);
+        gstate_get(&b0);
+        CHECK(run_b_at(0.5f, &why) == INTERP_REPLAYED && interp_last_admit() == INTERP_ADMIT_PAIRED);
+        gstate_get(&b1);
+        CHECK(gstate_eq(&b0, &b1));
+        CHECK(no_replay_bound());
+        interp_perf_get(&q1);
+        CHECK(q1.cam_draws_patched > q0.cam_draws_patched && q1.fl_patched > q0.fl_patched && q1.nrm_patched > q0.nrm_patched);
+        CHECK(q1.eft_eye_patched > q0.eft_eye_patched);
+        CHECK(g_live_writes == 0);
+    }
+    /* C: no render_frame_end, nothing re-emitted - the next draws inherit what canonical left (registers, lights) */
+    g_canon_trace = 0;
+    g_canon_draws = 0;
+    render_set_program_variant(RPROG_H3D_DEFAULT, 0);
+    render_draw(RPRIM_STRIP, 0, 4);
+    render_set_program(RPROG_EFT);
+    render_draw(RPRIM_STRIP, 0, 4);
+    render_transfer(g_main, TOP_W, TOP_H, RFMT_RGBA8, g_disp_top, TOP_W, TOP_H, RFMT_RGBA8, 0, 0);
+    render_frame_end();
+}
+static void test_cam_scope_c(void) {
+    DResult r[2];
+    diff_run(scen_cam_c, 2, r);
+    CHECK(r[1].trace == r[0].trace && r[1].result == r[0].result && r[1].objs == r[0].objs && r[1].draws == r[0].draws);
+}
+
+/* the cross-family review of Wave 2E (GPT 6.3 Astra, 2026-12-15): one block per finding */
+static void test_scope_review(void) {
+    tc_fixtures();
+    interp_reset();
+    render_frame_end();
+    const float *va = g_wa + 16, z[3] = {0, 0, 0};
+    InterpFrameInfo fi;
+    float a0[12], a1[12];
+    tm_mtx(a0, 0.0f, 0.0f, 0.0f, 0.0f);
+    tm_mtx(a1, 0.3f, 1.0f, 0.25f, 0.5f);
+    /* F1: more cameras with a NormMtx's rotation than a draw keeps candidates for (8): ambiguous, none stored - the
+       candidate list grows with the draws, never with draws x cameras */
+    {
+        static float vk[9][12], ck[9][28];
+        TStep p[2 + 2 * 9 + 4], c[2 + 2 * 9 + 4], w[2 + 2 * 9 + 4];
+        int n = 0;
+        float nm[12];
+        for (int k = 0; k < 9; k++) {   /* one rotation (eye - target the same), nine eyes */
+            tc_view(vk[k], -3.0f + (float)k, 2.0f, 4.0f, (float)k, 1.0f, 0.0f);
+            tc_cam(ck[k], vk[k], 1.2f);
+        }
+        for (int k = 1; k < 9; k++) CHECK(!memcmp(vk[k], vk[0], 3 * sizeof(float)) && memcmp(vk[k], vk[0], 12 * sizeof(float)));
+        memcpy(nm, vk[0], sizeof nm);
+        for (int r = 0; r < 3; r++) nm[r * 4 + 3] = 5.0f;
+        p[n] = c[n] = w[n] = (TStep)S_NOLIGHT; n++;
+        p[n] = c[n] = w[n] = (TStep)S_NONRM; n++;
+        for (int k = 0; k < 9; k++) {
+            p[n] = c[n] = w[n] = (TStep)S_CAM(ck[k]); n++;
+            p[n] = c[n] = w[n] = (TStep)S_DRAW; n++;
+        }
+        p[n] = (TStep)S_CAM(g_ca0); c[n] = (TStep)S_CAM(g_ca1); w[n] = (TStep)S_CAM(g_wa); n++;
+        p[n] = c[n] = w[n] = (TStep)S_NRM(nm); n++;
+        p[n] = c[n] = w[n] = (TStep)S_DRAW; n++;
+        p[n] = c[n] = w[n] = (TStep)S_END;
+        TC_PAIR(p, c, w);
+        CHECK(g_tc.nrm[INTERP_NRM_AMBIGUOUS] == 1 && g_tc.nrm[INTERP_NRM_OTHER] == 0 && g_tc.nrm_patched == 0);
+        CHECK(interp_debug_frame_info(0, &fi) && fi.cam_instances == 10 && fi.nrm_cands == 0);
+    }
+    /* F2: a still main view's projection is judged on its own - a mirrored view (no rotation) whose projection turned
+       orthographic, and one whose projection became non-finite, are cuts (E13: a model that would interpolate does not) */
+    {
+        float cm0[28], cm1[28], cn1[28];
+        tc_cam(cm0, g_vrm, 1.5f);
+        memcpy(cm1, cm0, sizeof cm1);
+        cm1[14] = 0.0f;
+        cm1[15] = 1.0f;
+        const TStep p[] = {S_NOLIGHT, S_NONRM, {TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a0}, S_CAM(cm0), S_DRAW, S_END};
+        const TStep c[] = {S_NOLIGHT, S_NONRM, {TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1}, S_CAM(cm1), S_DRAW, S_END};
+        TC_PAIR(p, c, NULL);
+        CHECK(g_tc.cam_frame_cut == 1 && tc_cam_only(g_tc.cam_main, INTERP_CAM_CUT_PROJ, 1));
+        memcpy(cn1, g_ca1, sizeof cn1);
+        cn1[0] = NAN;
+        const TStep p2[] = {S_NOLIGHT, S_NONRM, {TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a0}, S_CAM(g_ca1), S_DRAW, S_END};
+        const TStep c2[] = {S_NOLIGHT, S_NONRM, {TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1}, S_CAM(cn1), S_DRAW, S_END};
+        TC_PAIR(p2, c2, NULL);
+        CHECK(g_tc.cam_frame_cut == 1 && tc_cam_only(g_tc.cam_main, INTERP_CAM_CUT_NONFINITE, 1));
+    }
+    /* F3: a light vector that was zero and is not now (a spot direction, a directional light's direction) has nothing
+       to interpolate from: held in world space, never the view-space value riding the interpolated camera */
+    {
+        const float wp[3] = {1.0f, 2.0f, 0.5f}, ws[3] = {0.0f, -1.0f, 0.0f}, wd[3] = {0.3f, -1.0f, 0.2f};
+        float p0[3], p1[3], pw[3], s1[3], sh[3], d1[3], dh[3], l0[6], l1[6], lw[6];
+        tc_xform(g_va0, wp, p0);
+        tc_xform(g_va1, wp, p1);
+        CHECK(interp_light_pos(g_va0, p0, g_va1, p1, va, 0.5f, pw) == 0);
+        tc_dir(g_va1, ws, s1);
+        CHECK(interp_light_dir(g_va1, s1, g_va1, s1, va, 0.5f, sh) == 0 && memcmp(sh, s1, sizeof sh));
+        tc_lv(l0, p0, z); tc_lv(l1, p1, s1); tc_lv(lw, pw, sh);
+        const TStep p[] = {S_LIGHTS(1), S_FLPOS(0, 0, l0), S_NONRM, S_CAM(g_ca0), S_DRAW, S_END};
+        const TStep c[] = {S_LIGHTS(1), S_FLPOS(0, 0, l1), S_NONRM, S_CAM(g_ca1), S_DRAW, S_END};
+        const TStep w[] = {S_LIGHTS(1), S_FLPOS(0, 0, lw), S_NONRM, S_CAM(g_wa), S_DRAW, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(g_tc.light[INTERP_LIGHT_KEEP_DEGENERATE] == 1 && g_tc.fl_patched == 1);
+        tc_dir(g_va1, wd, d1);
+        CHECK(interp_light_dir(g_va1, d1, g_va1, d1, va, 0.5f, dh) == 0 && memcmp(dh, d1, sizeof dh));
+        float m0[6] = {0, 0, 0, 0, 0, 0}, m1[6], mw[6];
+        tc_lv(m1, d1, z); tc_lv(mw, dh, z);
+        const TStep pd[] = {S_LIGHTS(1), S_FLPOS(0, 1, m0), S_NONRM, S_CAM(g_ca0), S_DRAW, S_END};
+        const TStep cd[] = {S_LIGHTS(1), S_FLPOS(0, 1, m1), S_NONRM, S_CAM(g_ca1), S_DRAW, S_END};
+        const TStep wd2[] = {S_LIGHTS(1), S_FLPOS(0, 1, mw), S_NONRM, S_CAM(g_wa), S_DRAW, S_END};
+        TC_PAIR(pd, cd, wd2);
+        CHECK(g_tc.light[INTERP_LIGHT_KEEP_DEGENERATE] == 1 && g_tc.fl_patched == 1);
+    }
+    /* F4: a NaN never matches - in a NormMtx (first, and after a component already past the tolerance) and in an effects
+       draw's eye: the current values */
+    {
+        for (int k = 0; k < 2; k++) {
+            float n0[12], n1[12];
+            memcpy(n0, g_va0, sizeof n0);
+            memcpy(n1, g_va1, sizeof n1);
+            if (!k) { n0[0] = NAN; n1[0] = NAN; }
+            else { n0[0] += 0.5f; n1[0] += 0.5f; n0[1] = NAN; n1[1] = NAN; }
+            const TStep p[] = {S_NOLIGHT, S_CAM(g_ca0), S_NRM(n0), S_DRAW, S_END};
+            const TStep c[] = {S_NOLIGHT, S_CAM(g_ca1), S_NRM(n1), S_DRAW, S_END};
+            const TStep w[] = {S_NOLIGHT, S_CAM(g_wa), S_NRM(n1), S_DRAW, S_END};
+            TC_PAIR(p, c, w);
+            CHECK(g_tc.nrm[INTERP_NRM_UNMATCHED] == 1 && g_tc.nrm_patched == 0);
+        }
+        float ea0[3], ea1[3], e0[32], e1[32], we[32];
+        interp_view_eye(g_va0, ea0);
+        interp_view_eye(g_va1, ea1);
+        ea0[0] = NAN;
+        ea1[0] = NAN;
+        tc_eft_cam(e0, g_ca0, ea0);
+        tc_eft_cam(e1, g_ca1, ea1);
+        tc_eft_cam(we, g_ca1, ea1);
+        memcpy(we + 20, g_wa + 16, 48);
+        const TStep p[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(g_ca0), S_DRAW, S_EFTCAM(e0), S_EFT, S_END};
+        const TStep c[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(g_ca1), S_DRAW, S_EFTCAM(e1), S_EFT, S_END};
+        const TStep w[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(g_wa), S_DRAW, S_EFTCAM(we), S_EFT, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(g_tc.eft[INTERP_EFT_EYE_UNMATCHED] == 1 && g_tc.eft_patched == 1 && g_tc.eft_eye_patched == 0);
+    }
+    /* F5: a pass whose own camera cut is drawn as the current frame - also the registers that follow another camera: a
+       render-texture draw's NormMtx of the moving main camera, and an effects draw's eye of the moving camera 0 */
+    {
+        const TStep p[] = {S_NOLIGHT, S_RTT, S_CAM(g_cr0), S_NRM(g_va0), S_DRAW, S_MAIN, S_CAM(g_ca0), S_NRM(g_va0), S_DRAW, S_DRAW,
+                           S_END};
+        const TStep c[] = {S_NOLIGHT, S_RTT, S_CAM(g_crt), S_NRM(g_va1), S_DRAW, S_MAIN, S_CAM(g_ca1), S_NRM(g_va1), S_DRAW, S_DRAW,
+                           S_END};
+        const TStep w[] = {S_NOLIGHT, S_RTT, S_CAM(g_crt), S_NRM(g_va1), S_DRAW, S_MAIN, S_CAM(g_wa), S_NRM(g_wa + 16), S_DRAW,
+                           S_DRAW, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(g_tc.nrm[INTERP_NRM_OTHER_CUT] == 1 && g_tc.nrm[INTERP_NRM_OWN] == 2 && g_tc.nrm_patched == 2);
+        CHECK(g_tc.cam[INTERP_CAM_CUT_TELEPORT] == 1 && g_tc.cam_frame_cut == 0);
+        float vbt[12], cbt[28], ea0[3], ea1[3], e0[32], e1[32];
+        tc_view(vbt, 2.0f + 4.0f, 1.0f, 5.0f, 4.0f, 0.0f, 0.0f);   /* B0 moved 4 units: a teleport */
+        CHECK(interp_view_cut(g_vb0, vbt, NULL, NULL, 0) == INTERP_CUT_TELEPORT);
+        tc_cam(cbt, vbt, 1.5f);
+        interp_view_eye(g_va0, ea0);
+        interp_view_eye(g_va1, ea1);
+        tc_eft_cam(e0, g_cb0, ea0);
+        tc_eft_cam(e1, cbt, ea1);
+        const TStep pe[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(g_ca0), S_DRAW, S_DRAW, S_CAM(g_cb0), S_DRAW, S_EFTCAM(e0), S_EFT, S_END};
+        const TStep ce[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(g_ca1), S_DRAW, S_DRAW, S_CAM(cbt), S_DRAW, S_EFTCAM(e1), S_EFT, S_END};
+        const TStep we[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(g_wa), S_DRAW, S_DRAW, S_CAM(cbt), S_DRAW, S_EFTCAM(e1), S_EFT, S_END};
+        TC_PAIR(pe, ce, we);
+        CHECK(g_tc.eft[INTERP_EFT_MATCHED] == 1 && g_tc.eft_patched == 0 && g_tc.eft_eye_patched == 0);
+        CHECK(g_tc.cam[INTERP_CAM_CUT_TELEPORT] == 1 && g_tc.cam_frame_cut == 0);
+    }
+    /* F6: scopes that would write the same registers refuse the replay (INTERP_FB_PATCH), never a partial patch: a model
+       claim on c90..c92, the registers the camera scope patches */
+    {
+        const TStep p[] = {S_NOLIGHT, S_NONRM, S_CAM(g_ca0), {TS_TAG, TA, TRA, 90, NULL}, {TS_VSF, 0, 0, 90, a0}, S_DRAW, S_END};
+        const TStep c[] = {S_NOLIGHT, S_NONRM, S_CAM(g_ca1), {TS_TAG, TA, TRA, 90, NULL}, {TS_VSF, 0, 0, 90, a1}, S_DRAW, S_END};
+        CHECK(tm_frame(g_tm_id++, p) == 1);
+        CHECK(tm_frame(g_tm_id++, c) == 1);
+        InterpPerf q0, q1;
+        interp_perf_get(&q0);
+        InterpFallback why = INTERP_FB_NONE;
+        InterpStatus st = run_b_at(0.5f, &why);
+        interp_perf_get(&q1);
+        if (st != INTERP_CANONICAL || why != INTERP_FB_PATCH)
+            fprintf(stderr, "FAIL scope conflict: status %d why %s\n", st, interp_fallback_name(why));
+        CHECK(st == INTERP_CANONICAL && why == INTERP_FB_PATCH);
+        CHECK(q1.fallback[INTERP_FB_PATCH] == q0.fallback[INTERP_FB_PATCH] + 1);
+        CHECK(no_replay_bound());
+        render_frame_end();
+    }
+    /* F7: a NormMtx is "after another program" only while c3..c5 still hold that program's value: rewritten by an H3D
+       draw in between, the same value again is a real unmatched one (counted on the main camera) */
+    {
+        float g[12];
+        for (int k = 0; k < 12; k++) g[k] = 0.1f * (float)(k + 1);
+        const TStep p[] = {S_NOLIGHT, S_CAM(g_ca0), S_NRM(g), S_GR, S_NRM(g_va0), S_DRAW, S_NRM(g), S_DRAW, S_END};
+        const TStep c[] = {S_NOLIGHT, S_CAM(g_ca1), S_NRM(g), S_GR, S_NRM(g_va1), S_DRAW, S_NRM(g), S_DRAW, S_END};
+        const TStep w[] = {S_NOLIGHT, S_CAM(g_ca1), S_NRM(g), S_GR, S_CAM(g_wa), S_NRM(g_wa + 16), S_DRAW, S_NRM(g), S_DRAW, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(g_tc.nrm[INTERP_NRM_UNMATCHED] == 1 && g_tc.nrm[INTERP_NRM_UNMATCHED_AFTER_NONH3D] == 0);
+        CHECK(g_tc.nrm[INTERP_NRM_OWN] == 1 && g_tc.nrm_unmatched_main == 1);
+    }
+    /* F8: one VSF block drawn on two targets (the same current camera, two previous ones): each draw its own target's
+       interpolated view - the applied-uniforms cache key names the camera instance. Equal H3D draw counts: the first
+       target in draw order is the main one */
+    {
+        float vq0[12], cq0[28], wq[28];
+        tc_view(vq0, 0.3f, 3.1f, 8.1f, 0.0f, 1.0f, 0.0f);
+        tc_cam(cq0, vq0, 1.5f);
+        tc_cam_want(wq, g_ca1, vq0, g_va1);
+        CHECK(memcmp(wq + 16, g_wa + 16, 48));
+        const TStep p[] = {S_NOLIGHT, S_NONRM, S_RTT, S_CAM(cq0), S_DRAW, S_MAIN, S_CAM(g_ca0), S_DRAW, S_END};
+        const TStep c[] = {S_NOLIGHT, S_NONRM, S_RTT, S_CAM(g_ca1), S_DRAW, S_MAIN, S_DRAW, S_END};
+        const TStep w[] = {S_NOLIGHT, S_NONRM, S_RTT, S_CAM(wq), S_DRAW, S_MAIN, S_CAM(g_wa), S_DRAW, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(tc_cam_only(g_tc.cam, INTERP_CAM_LERPED, 2) && g_tc.cam_draws_patched == 2);
+        CHECK(interp_debug_frame_info(0, &fi) && fi.cam_instances == 2 && fi.cam_targets == 2 && fi.cam_main == 0);
+    }
+    /* F9: a light id is perm[k] & 7, not the slot k: lights 2 and 5 on slots 0 / 1, then light 5 alone on slot 0 - it
+       keeps its pairing; light 2, inactive now, takes no override */
+    {
+        const float w5[3] = {1.0f, 2.0f, 0.5f}, w2[3] = {-1.0f, 1.0f, 2.0f};
+        float q0[3], q1[3], qw[3], r2[3], l50[6], l51[6], l5w[6], l2[6];
+        tc_xform(g_va0, w5, q0);
+        tc_xform(g_va1, w5, q1);
+        CHECK(interp_light_pos(g_va0, q0, g_va1, q1, va, 0.5f, qw) == 0);
+        tc_xform(g_va1, w2, r2);
+        tc_lv(l50, q0, z); tc_lv(l51, q1, z); tc_lv(l5w, qw, z); tc_lv(l2, r2, z);
+        const TStep p[] = {{TS_FLENV, 2, 0x52u, 0, NULL}, S_FLPOS(2, 0, l2), S_FLPOS(5, 0, l50), S_NONRM, S_CAM(g_ca0), S_DRAW, S_END};
+        const TStep c[] = {{TS_FLENV, 1, 0x5u, 0, NULL}, S_FLPOS(2, 0, l2), S_FLPOS(5, 0, l51), S_NONRM, S_CAM(g_ca1), S_DRAW, S_END};
+        const TStep w[] = {{TS_FLENV, 1, 0x5u, 0, NULL}, S_FLPOS(2, 0, l2), S_FLPOS(5, 0, l5w), S_NONRM, S_CAM(g_wa), S_DRAW, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(g_tc.light[INTERP_LIGHT_PAIRED] == 1 && g_tc.fl_patched == 1);
+        CHECK(interp_debug_frame_info(0, &fi) && fi.light_groups == 1 && fi.light_values == 1);
+    }
+    /* F10: the eye moves by the eye source's delta from its CAPTURED value (a small offset from the camera's recovered eye
+       kept, E9), and an axis the camera does not move keeps its bits (-0.0) */
+    {
+        const float vk0[12] = {1, 0, 0, -1, 0, 1, 0, -0.0f, 0, 0, 1, -3}, vk1[12] = {1, 0, 0, -2, 0, 1, 0, -0.0f, 0, 0, 1, -3};
+        float ck0[28], ck1[28], wk[28], ek0[3], ek1[3], d[3], c85[3], e0[32], e1[32], we[32], wc85[3];
+        tc_cam(ck0, vk0, 1.5f);
+        tc_cam(ck1, vk1, 1.5f);
+        tc_cam_want(wk, ck1, vk0, vk1);
+        interp_view_eye(vk0, ek0);
+        interp_view_eye(vk1, ek1);
+        CHECK(ek1[0] == 2.0f && ek1[1] == 0.0f && !signbit(ek1[1]) && ek1[2] == 3.0f);
+        for (int k = 0; k < 3; k++) d[k] = ek0[k] + (ek1[k] - ek0[k]) * 0.5f - ek1[k];
+        CHECK(d[0] != 0.0f && d[1] == 0.0f && d[2] == 0.0f);
+        c85[0] = 2.0f + 3e-5f;
+        c85[1] = -0.0f;
+        c85[2] = 3.0f;
+        for (int k = 0; k < 3; k++) wc85[k] = d[k] != 0.0f ? c85[k] + d[k] : c85[k];
+        CHECK(signbit(wc85[1]) && wc85[0] != ek0[0] + (ek1[0] - ek0[0]) * 0.5f);
+        float c85p[3] = {1.0f + 3e-5f, -0.0f, 3.0f};
+        tc_eft_cam(e0, ck0, c85p);
+        tc_eft_cam(e1, ck1, c85);
+        tc_eft_cam(we, ck1, wc85);
+        memcpy(we + 20, wk + 16, 48);
+        const TStep p[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(ck0), S_DRAW, S_EFTCAM(e0), S_EFT, S_END};
+        const TStep c[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(ck1), S_DRAW, S_EFTCAM(e1), S_EFT, S_END};
+        const TStep w[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(wk), S_DRAW, S_EFTCAM(we), S_EFT, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(g_tc.eft[INTERP_EFT_MATCHED] == 1 && g_tc.eft_patched == 1 && g_tc.eft_eye_patched == 1);
+        CHECK(g_tc.eft_eye_dev[3] == 1);
+    }
+    interp_reset();
+    render_frame_end();
+}
+
+static void prod_steps(const TStep *s) {   /* a producer frame (a bracketed early kick, then its present) drawing the steps */
+    uint32_t id = interp_producer_begin((uintptr_t)g_disp_top);
+    tm_body(s);
+    InterpProducerKick k = prod_kick(1);
+    interp_producer_end(id, &k);
+    prod_present();
+}
+
+/* ALBW_INTERP_PERF_ALPHA: the non-presenting probe replays at its alpha into replay_screen[0] and composites nothing;
+   VERIFY's compare runs first; the debug present takes precedence; read from the environment */
+static void perf_alpha_child(void) {
+    InterpProducerStats s0, s1;
+    InterpPerf q0, q1;
+    interp_set_enabled(1);
+    interp_debug_set_producer_modes(0, 0, "");
+    interp_debug_set_present_alpha(0.0f);
+    interp_debug_set_perf_alpha(0.5f);
+    CHECK(interp_producer_wanted());
+    prod_frame(0, 1);   /* (an id gap from the suite's frames: snapped) */
+    render_frame_end();
+    interp_producer_stats(&s0);
+    interp_perf_get(&q0);
+    prod_frame(0, 1);
+    interp_producer_stats(&s1);
+    interp_perf_get(&q1);
+    CHECK(s1.perf_replays == s0.perf_replays + 1 && s1.perf_replayed == s0.perf_replayed + 1);
+    CHECK(s1.perf_admit[INTERP_ADMIT_PAIRED] == s0.perf_admit[INTERP_ADMIT_PAIRED] + 1);
+    CHECK(q1.admit[INTERP_ADMIT_PAIRED] == q0.admit[INTERP_ADMIT_PAIRED] + 1);
+    CHECK(q1.admit[INTERP_ADMIT_IDENTITY] == q0.admit[INTERP_ADMIT_IDENTITY]);   /* no alpha 1 probe without VERIFY */
+    CHECK(s1.present_replays == s0.present_replays);
+    CHECK(interp_present_take() == 0);   /* nothing composited */
+    unsigned t = interp_replay_output_tex();
+    CHECK(t != 0 && t < MAXN && g_tex[t].replay && tex_content(t) == tex_content(g_scr_tex[0]));   /* replay_screen[0] */
+    CHECK(report_has("perf-alpha probe: replays"));
+    render_frame_end();
+    /* with VERIFY: the alpha 1 compare first, then the probe */
+    interp_debug_set_producer_modes(1, 0, NULL);
+    interp_producer_stats(&s0);
+    interp_perf_get(&q0);
+    prod_frame(0, 1);
+    interp_producer_stats(&s1);
+    interp_perf_get(&q1);
+    CHECK(s1.identical == s0.identical + 1 && s1.mismatched == s0.mismatched);
+    CHECK(q1.admit[INTERP_ADMIT_IDENTITY] == q0.admit[INTERP_ADMIT_IDENTITY] + 1);
+    CHECK(s1.perf_replays == s0.perf_replays + 1 && interp_last_admit() == INTERP_ADMIT_PAIRED);
+    CHECK(interp_present_take() == 0);
+    render_frame_end();
+    interp_debug_set_producer_modes(0, 0, NULL);
+    /* the debug present set too: it replays, the probe does not */
+    interp_debug_set_present_alpha(0.5f);
+    interp_producer_stats(&s0);
+    prod_frame(0, 1);
+    interp_producer_stats(&s1);
+    CHECK(s1.present_replays == s0.present_replays + 1 && s1.perf_replays == s0.perf_replays);
+    CHECK(interp_present_take() != 0);
+    render_frame_end();
+    interp_debug_set_present_alpha(0.0f);
+    /* off */
+    interp_debug_set_perf_alpha(0.0f);
+    interp_producer_stats(&s0);
+    prod_frame(0, 1);
+    interp_producer_stats(&s1);
+    CHECK(s1.perf_replays == s0.perf_replays);
+    render_frame_end();
+    /* from the environment (needs ALBW_INTERP=1; a number in (0, 1]) */
+    static const struct { const char *interp, *alpha; int expect; } env[] = {
+        {"1", "0.25", 1}, {NULL, "0.25", 0}, {"1", "2", 0}, {"1", "0.75", 1}};
+    for (size_t k = 0; k < sizeof env / sizeof env[0]; k++) {
+        if (env[k].interp) setenv("ALBW_INTERP", env[k].interp, 1); else unsetenv("ALBW_INTERP");
+        setenv("ALBW_INTERP_PERF_ALPHA", env[k].alpha, 1);
+        unsetenv("ALBW_INTERP_ALPHA");
+        interp_debug_cfg_reload();
+        interp_debug_set_perf_alpha(-1.0f);
+        interp_debug_set_present_alpha(-1.0f);
+        interp_debug_set_producer_modes(0, 0, NULL);
+        if (!env[k].interp) { CHECK(!interp_producer_wanted()); continue; }
+        prod_frame(0, 1);
+        render_frame_end();
+        interp_producer_stats(&s0);
+        prod_frame(0, 1);
+        interp_producer_stats(&s1);
+        CHECK(s1.perf_replays == s0.perf_replays + (uint64_t)env[k].expect);
+        render_frame_end();
+    }
+    /* the probe replays at ITS alpha (review F11): a moving camera at 0.25 and at 0.75, each against canonical frames
+       drawn with that alpha's view */
+    tc_fixtures();
+    interp_debug_set_present_alpha(0.0f);
+    interp_debug_set_producer_modes(0, 0, NULL);
+    for (int k = 0; k < 2; k++) {
+        const float a = k ? 0.75f : 0.25f;
+        float wv[28];
+        memcpy(wv, g_ca1, 16 * sizeof(float));
+        CHECK(interp_view(g_va0, g_va1, a, wv + 16) == 0);
+        const TStep p[] = {S_NOLIGHT, S_NONRM, S_CAM(g_ca0), S_DRAW, S_END};
+        const TStep c[] = {S_NOLIGHT, S_NONRM, S_CAM(g_ca1), S_DRAW, S_END};
+        const TStep w[] = {S_NOLIGHT, S_NONRM, S_CAM(wv), S_DRAW, S_END};
+        interp_debug_set_perf_alpha(0.0f);
+        prod_steps(w);
+        uint64_t want = tex_content(g_scr_tex[0]);
+        render_frame_end();
+        interp_debug_set_perf_alpha(a);
+        prod_steps(p);
+        render_frame_end();
+        interp_producer_stats(&s0);
+        prod_steps(c);
+        interp_producer_stats(&s1);
+        unsigned t = interp_replay_output_tex();
+        CHECK(s1.perf_replayed == s0.perf_replayed + 1 && interp_last_admit() == INTERP_ADMIT_PAIRED);
+        if (!(t != 0 && t < MAXN && tex_content(t) == want))
+            fprintf(stderr, "FAIL perf-alpha probe at %.2f: not the frame drawn at that alpha\n", (double)a);
+        CHECK(t != 0 && t < MAXN && tex_content(t) == want);
+        render_frame_end();
+    }
+    interp_debug_set_perf_alpha(0.0f);
+    unsetenv("ALBW_INTERP_PERF_ALPHA");
+}
+static void test_perf_alpha(void) { run_child(perf_alpha_child); }
+
 static char g_cache_paths[2][128];
 static void ps_case(void (*fn)(void), const char *name);
 static void oversized_index_case(void);
@@ -5425,6 +7263,18 @@ static int run_suite(void) {
     test_final_abandon_hash_line();
     test_final_s2_geom();
     test_final_first_frame_verify();
+    test_model_scope();
+    test_model_scope_seam();
+    test_model_scope_c();   /* forks */
+    test_model_tags();      /* forks */
+    test_cam_scope();
+    test_nrm_scope();
+    test_eft_scope();
+    test_light_scope();
+    test_patch_refused();
+    test_cam_scope_c();     /* forks */
+    test_scope_review();
+    test_perf_alpha();      /* forks */
     test_perf();
     ps_case(oversized_index_case, "oversized indexed draw");   /* forks */
     ps_case(midraw_wrap_case, "stream wrap inside a draw");

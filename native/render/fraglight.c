@@ -529,7 +529,7 @@ __attribute__((noinline)) void fraglight_replay_begin(void) {
     memset(S.replay_rows, 0, sizeof S.replay_rows);
     memset(S.replay_tex_src, 0, sizeof S.replay_tex_src);
 }
-__attribute__((noinline)) int fraglight_replay_apply(const void *snap, const uint8_t *arena) {
+__attribute__((noinline)) int fraglight_replay_apply(const void *snap, const uint8_t *arena, const InterpFlLight *ov, int nov) {
     FLSnap s;
     if (snap) {
         memcpy(&s, snap, sizeof s);
@@ -541,8 +541,30 @@ __attribute__((noinline)) int fraglight_replay_apply(const void *snap, const uin
         if (s.row_off[i] && !arena) return 0;
         S.replay_rows[i] = s.row_off[i] ? arena + s.row_off[i] : NULL;
     }
+    /* frame interpolation's light overrides (interp.c light scope): on the local copy, before it becomes the state */
+    for (int k = 0; ov && k < nov; k++) {
+        LightState *l = &s.light[ov[k].id & 7];
+        if (ov[k].fields & INTERP_FL_POS) memcpy(l->pos, ov[k].pos, sizeof l->pos);
+        if (ov[k].fields & INTERP_FL_SPOT) memcpy(l->spot, ov[k].spot, sizeof l->spot);
+    }
     fl_state_set(&s);
     return 1;
+}
+int fraglight_snap_lights(const void *snap, FLSnapLights *out) {
+    FLSnap s;
+    memset(out, 0, sizeof *out);
+    if (!snap) return 0;
+    memcpy(&s, snap, sizeof s);
+    int n = s.env.enable ? (s.env.nlights ? s.env.nlights : 1) : 0;   /* as fraglight_config */
+    if (n > 8) n = 8;
+    out->n = (uint8_t)n;
+    for (int k = 0; k < n; k++) out->id[k] = s.env.perm[k] & 7;
+    for (int i = 0; i < 8; i++) {
+        out->directional[i] = s.light[i].directional;
+        memcpy(out->pos[i], s.light[i].pos, sizeof out->pos[i]);
+        memcpy(out->spot[i], s.light[i].spot, sizeof out->spot[i]);
+    }
+    return n;
 }
 __attribute__((noinline)) int fraglight_replay_end(void) {
     if (!S.replaying) return 1;

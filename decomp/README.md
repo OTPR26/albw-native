@@ -26,9 +26,9 @@ callers), `tools/pmf_call_fix.py` and `tools/tests/stack_arg_hazard.py`, adds no
 keeps no game global in private native storage, defines no other global function that has an
 object of its own, and is not shadowed by an earlier decomp object. `native/` strong definitions
 continue to override weak matched symbols (`func_<ADDR>`) or `returns_this` (`func_<ADDR>__impl`)
-thunks: of the 1,835 accepted `10a229df` matches, 1,752 are selected in the final 32-bit link and
-83 (76 weak `func_<ADDR>` and 7 `returns_this` `__impl` definitions, including 27 in
-`native/compilefix/` and 9 in `native/game/`) are overridden by `native/`, just as 165 of the
+thunks: of the 1,835 accepted `10a229df` matches, 1,750 are selected in the final 32-bit link and
+85 (78 weak `func_<ADDR>` and 7 `returns_this` `__impl` definitions, including 28 in
+`native/compilefix/` and 10 in `native/game/`) are overridden by `native/`, just as 166 of the
 6,663 kept `9b615ded` matches are. 1,859 of 3,474 candidates passed (892 newer paths of a matched
 function, 10 `hack` matches made `honest`, 957 functions that were Ghidra versions); every other
 function keeps its previous source. 24 of the 957 were later returned to their Ghidra versions:
@@ -81,6 +81,39 @@ Also from `10a229df`:
   `native/compilefix/`); the other 10 keep their previous matched source until a Ghidra version of
   them can be converted;
 - `eu_usa_map.json` is kept as it was: upstream no longer publishes the map.
+
+Checked against upstream `c84a86aa` (2026-12-13). It withdrew 13 matches that never really matched:
+armlink had replaced a `bl` with the callee's single instruction, and upstream's byte comparison
+masks `bl` words. Three of them still ship here, and each behaves like the EU ARM on i386:
+- `001064D0`: its `set()` (weak in the source; `tools/build_decomp.py` makes every non-primary
+  symbol local to its object) is exactly the `str r1, [r0, #0x18]` that the ARM has in place of the
+  call;
+- `0054F3AC`: its getter (made local the same way) is the inlined `ldr r0, [r0, #0x51C]`, and its
+  `s8` result is sign-extended by its `boolret.txt` adapter, as the ARM's `ldrsb` does;
+- `0046420C`: its `func_getInfo51C` call is `native/game/func_getInfo51C.c`, the same inlined load.
+
+The other 10 are built from their Ghidra versions (`00104418` is also overridden in `native/sdk`),
+and no other row includes their sources.
+
+Upstream also replaced the sources of 90 of our matched rows. Compared with the EU ARM, one of them
+behaves differently. `00161178` falls off the end of a non-void function when the low byte of the u16
+at +0x2E is 0. There armcc left r0 = `this`, but i386 returned the caller's `%esi`.
+`native/compilefix/func_00161178.c` replaces it. None of the replacements is taken. 86 of them move
+the RTTI casts to `sead` function-local statics, which on i386 would be private objects rather than
+the game's `data_` typeinfo objects. Of the other four, `001683EC` and `004788FC` only change
+spelling, `00261694` moves the game's guard and buffer into a function-local static, and
+`002D455C` narrows a word argument to `s8`.
+
+`boolret.txt` also lists two matched C++ `bool` functions whose adapters the i386 link does not
+generate by itself: `0058A8F0` and its twin `0052F7F4` (the same code, reading `+0x48C` instead of
+`+0x410`). On their `m10 < 0` path the i386 code returns `setae %al` with a game pointer in the
+upper bits of `%eax`, and their last path ends `andl $0x1, %eax`, which the machine-code check does
+not accept. The ARM returns 0 or 1. The Ghidra texts and `native/compilefix` rewrites that call
+`0058A8F0` declare it `int`, and `0052F7F4`'s result is tested as a whole register by two Ghidra
+texts (`00302CC0`, `003320F4`) and four matched sources (`00137394`, `003043B4`, `003323DC`,
+`0030585C`). The list is read on i386 only (`tools/boolret.py`). On x86-64 both sources are compiled
+as written, with no `ghidra_alt/` text (the gap described below), so they read their pointer fields
+at widened offsets.
 
 ## 64-bit layout (`ghidra_alt/`, GitHub #64)
 

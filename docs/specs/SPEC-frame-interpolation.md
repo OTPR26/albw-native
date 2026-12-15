@@ -667,6 +667,86 @@ cross-build save states are best-effort, AGENTS.md section 2.)
      camera, enemies, shadows, water, speculars, camera-locked particles, wall-merge; bounded
      `ops_pooled`. The visual check also looks for camera cuts that get through the geometric guards
      and `INTERP_CUT_NONCONSEC`: one that does is the trigger for a pending-cut game hook (D7).
+   - **Model scope and the scopes' seam (Wave 2D, 2026-12-14):** `sdk/h3d.c` records an `H3D_INTERP_TAG` (`render/h3d.h`;
+     2 command words of a static identity - matrix owner, ResModel, register - so one op-pool entry per identity) right
+     before each unskinned world-matrix write: `00170558` (not on its skip of a repeated model), `00387E58`, `002C3870`;
+     only while `interp_tags_wanted()` (`ALBW_INTERP=1`): off, the command stream is unchanged. `00171510`'s wall strip
+     stays untagged and replays the current frame (6.2.7). At the first paired replay that needs a frame, the ownership
+     walk over its captured ops (pre-write tags; post-write tags for later scopes; per-register ownership ended by any
+     other float write) gives each `RPROG_H3D_DEFAULT` draw its model when its captured registers still equal the tagged
+     write; a paired replay matches (model, register) with the previous frame, pairs its distinct matrices (bit-identical
+     ones, then the one left on each side; several left are ambiguous and snap) and patches
+     `interp_rigid(prev, curr, alpha)` into the draw's registers before the uniform upload (`InterpPatch`; the replay's
+     block caches key on (block, patch key)). Mismatches show the current matrix and are counted: unmatched, count,
+     collision (the identity names another resource), cut (interp_rigid's guards), ambiguous. No pose data is copied. The seam
+     (`InterpPatch` spans + fragment-light overrides, lazy per-frame scope tables, post-write tags) is the one the camera /
+     NormMtx / light (2E) and palette (2F) scopes plug into; fragment-light overrides are refused until 2E adds the
+     `fraglight_replay_apply` hook. Real game (route to frame 7000, `ALBW_INTERP_ALPHA=0.5`, d766b84d): 6597 paired /
+     3 snapped (no-prev 1, prev-gens 2); 172,996 tags, 0 orphans, 0 stale; paired replays' model draws 154,455: 11,667
+     interpolated, 142,393 bit-identical, 393 unmatched, 2 cut, 0 count, 0 collision (match 99.74 %); scope walk p50 /
+     p99 0.068 / 0.201 ms per frame, evaluation 0.004 / 0.031 ms per replay. Canonical output is unchanged: the
+     interpolated run's 7001 hash lines and 28 `ALBW_SHOT` files equal an interpolation-off run's of the same build,
+     and an off run of master equals one of this branch at 4321b1c8 (the later commits change only interpolation-on
+     code). This route has several timing-dependent outcome
+     classes (they branch from submission 2668 onwards, off runs of master and of this build included), so off / on
+     pairs are compared within a class. Busy-3D save / load: same-process (save 5600, load 6000) off and on; fresh-process
+     load of that state, off vs `ALBW_INTERP_ALPHA=0.5`: 1000 hash lines and 21 shots identical, `ALBW_INTERP_VERIFY` 1000 /
+     1000. Visual check: only an attached rigid prop (Link's shield in the intro) moves,
+     half a frame behind the skinned hand holding it - expected until the palette scope (2F) lands; 2D alone is not the
+     Phase 1 visual gate (no camera or skinning interpolation yet).
+   - **Camera, NormMtx, effects-camera and fragment-light scopes (Wave 2E, 2026-12-15):** value-claimed from what every
+     kept draw captured (its VSF and FL blocks): no tag, no `sdk/` change, no save-state impact. Camera instances are the
+     distinct `c86..c92` values of the kept `RPROG_H3D_DEFAULT` draws per colour target, in order of first appearance; a
+     paired replay pairs them by ordinal when a target has as many in both frames (another count, or a target new in the
+     frame, keeps the current view: E1, E2) and cuts a pair by `interp_view_cut` with both projections (a projection-only cut
+     under a still view included). A paired, uncut view is drawn as `interp_view(prev, curr, alpha)` in `c90..c92`; the
+     projection stays the current one (E3). A cut of the main instance (ordinal 0 of the target with the most H3D draws) leaves
+     the whole replay canonical (E13); another instance's cut only its own draws (a still view's projection is judged on its
+     own). NormMtx takes the interpolated rotation of the camera whose view rotation it is within 1e-4 (its own, else another
+     instance's; ambiguous, more than 8 candidates or unmatched: current; E4). Effects draws whose `c86..c92` equal an
+     instance of their target bit for bit take its view, and `c85` moves by the eye delta of the instance whose current eye it
+     is (camera 0's, also in pass 1; E9); others (the UI camera of passes 2 / 3) stay verbatim. A draw whose own camera is cut
+     or unpaired is drawn as the current frame: its NormMtx and effects eye too, also when they follow another camera. Two
+     scopes that would patch the same registers refuse the replay (`INTERP_FB_PATCH`). Fragment lights follow D6 render-side (E14): the pass is the draw's camera instance, the ordinal the order
+     of first appearance of a `(directional, position, spot)` value per (pass, light id); a paired changed value is recovered
+     in world space through its pass's views and taken back by the replay's (the spot direction always, E8; `interp_light_pos`
+     cuts a world-space jump over 4 units, E6); bit-identical values, and unpaired ones the previous group had, stay verbatim;
+     any other unpaired or cut value, and a vector zero at either end, is held at its current world position under the
+     replay's view (E5), never a view-space value riding the interpolated camera; a cut pass keeps its lights. `fraglight_replay_apply` takes the overrides (S3);
+     `render_replay_draw` refuses a malformed patch as `INTERP_FB_PATCH`. `ALBW_INTERP_PERF_ALPHA=<a>` replays at `a` without
+     compositing (the low-end probe; Android too). Camera-derived TexMtx (E10) and vertex lights stay current, counted.
+     Real game (route to frame 7000, `ALBW_INTERP_ALPHA=0.5` + `ALBW_INTERP_VERIFY=1`, the alpha 1 compare running after each
+     patched replay): `verified=7001 mismatched=0`; 6597 paired / 3 snapped. Main camera: 3218 interpolated, 2455 still, 4 no
+     previous, 2 cut (a projection switch, a 7.7-unit / 108 degree shot change: both whole-frame canonical); continuous motion
+     per tick p50 / p99 / p99.9 at most 0.04 / 0.14 / 0.16 units of eye travel and 0.25 / 0.75 / 1.25 degrees of forward turn
+     (max 0.16 / 1.27; D7's 3.5 / 0.82 kept, E11). NormMtx: every H3D draw its own camera's rotation (not bit for bit, max
+     deviation 7.1e-6), none unmatched. Effects draws: 99.94 % matched (47,961; 29 unmatched, 1,945 UI static). Lights
+     (distinct values per paired replay): 2,921 interpolated, 14,743 bit-identical, 39 unpaired same value, 32 world-held, 0
+     ordinal swaps. Scope cost on the same route against 2D's run with VERIFY: scope walk p50 / p95 0.077 / 0.171 ms per frame
+     (2D 0.074 / 0.145), evaluation 0.006 / 0.012 ms per paired replay (2D 0.004 / 0.008), on a host at load average 70 to
+     105. Canonical output is unchanged: the off run and the same-process save / load runs (save 5600, load 6000; off and
+     alpha) each equal a stored #147 run of their outcome class (B, A, B); the alpha + VERIFY run is a fourth timing class
+     (it branches at submission 2670, in the known 2668-2670 window); the fresh-process load of that state at 300, to 1000, is
+     identical off, with `ALBW_INTERP_ALPHA=0.5` + VERIFY and with `ALBW_INTERP_PERF_ALPHA=0.5` + VERIFY (1000 hash lines, equal
+     to #147's, 33 shots; VERIFY 1000 / 1000 each). Visual check of the debug present's window shots: no offset or lighting
+     break between the interpolated frame and its endpoints (title fly-over, castle town, the house interior); a full
+     registration check waits for skinning (2F) with the Phase 1 visual gate.
+   - *Status (Wave 2F.1, math only, no runtime caller yet):* `interp_math` gains
+     `interp_skel_prepare_ex` / `_eval_ex`. H3D scale mode 1 (Maya SSC, `func_006772EC`) is exact from the
+     runtime bone records (the 0x40-byte array `*(skel + 0x0C)` points to): an SSC child decomposes against
+     its parent's unscaled frame. A zero-scale bone and its non-SSC subtree keep their curr pose, carried by
+     the motion of the frame they hang off (no detaching part; a part visible at curr whose moving frame cannot
+     carry it cuts); an SSC child of a zero-scale parent stays exact through the
+     parent's unscaled frame rebuilt from its record. A zero-scale parent that appears is shown at curr
+     for the whole tick, so its SSC children are carried with it and its joints stay closed; under one
+     that vanishes (hidden for the tick) they keep interpolating. The model matrix (`model + 0x104`)
+     is a virtual root with a per-root world fallback. A root with the callback flag 0x10 (the model's
+     callback may overwrite its world matrix) never takes the model: it interpolates its world TRS,
+     and under a non-uniform model scale it can cut as before. `interp_light_pos` cuts a world-space jump over 4.0
+     units (`INTERP_CUT_TELEPORT`). The merged `interp_skel_prepare` / `_eval` remain as the plain path;
+     mode 2 stays cut and counted (no model uses it). Census of the EU RomFS (3.72 M sampled animation
+     frames): a zero bone scale in 0.31 %, a visible SSC child of a zero-scale parent in 0.086 % (mostly
+     `Link_MMabsorb`, the wall merge).
 4. **Phase 2 PR — Independent Guest/Display Scheduling (Locked 120 Hz) & Menu UI:**
    - Deliverables (D8): decoupled 60 Hz guest clock + Locked 120 Hz (`2:1`) scheduler in
      `pacing.h` + `pacing_test.c`, resumable maintenance with guaranteed progress, top-window-only
