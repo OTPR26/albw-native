@@ -79,7 +79,9 @@ int main(int argc, char **argv) {
       if (g.getName().starts_with("llvm."))
         continue;
       auto *n = new GlobalVariable(
-          *out, tm.remapType(g.getValueType()), g.isConstant(), g.getLinkage(),
+          *out, g.isDeclaration() && g.getName() == "stderr" ? PointerType::get(c, 0)
+                                                              : tm.remapType(g.getValueType()),
+          g.isConstant(), g.getLinkage(),
           nullptr, g.getName(), nullptr, g.getThreadLocalMode());
       n->copyAttributesFrom(&g);
       vm[&g] = ConstantExpr::getAddrSpaceCast(n, gp);
@@ -135,6 +137,37 @@ int main(int argc, char **argv) {
       }
     }
 
+    // Bionic owns stderr. Its FILE * can be above 4 GiB even when every
+    // game object is low. Preserve the full pointer through the call, including
+    // fprintf calls that Clang has folded to fwrite or fputs.
+    if (auto *stream = out->getNamedGlobal("stderr"); stream && stream->isDeclaration()) {
+      SmallVector<LoadInst *> loads;
+      for (auto &f : *out) for (auto &i : instructions(f))
+        if (auto *ld = dyn_cast<LoadInst>(&i);
+            ld && ld->getPointerOperand()->stripPointerCasts() == stream)
+          loads.push_back(ld);
+      for (auto *ld : loads) {
+        IRBuilder<> b(ld);
+        auto *wide = b.CreateLoad(stream->getValueType(), stream);
+        while (!ld->use_empty()) {
+          Use &use = *ld->use_begin();
+          auto *call = dyn_cast<CallBase>(use.getUser());
+          if (!call || !call->isArgOperand(&use)) {
+            errs() << "unsupported use of native stderr in " << ld->getFunction()->getName() << "\n";
+            return 1;
+          }
+          auto *ft = call->getFunctionType();
+          unsigned arg = call->getArgOperandNo(&use);
+          if (arg < ft->getNumParams()) {
+            SmallVector<Type *> params(ft->params());
+            params[arg] = wide->getType();
+            call->mutateFunctionType(FunctionType::get(ft->getReturnType(), params, ft->isVarArg()));
+          }
+          use.set(wide);
+        }
+        ld->eraseFromParent();
+      }
+    }
   } // ARM32-layout module conversion
 
   // inttoptr on the original machine discards the upper word of a packed
