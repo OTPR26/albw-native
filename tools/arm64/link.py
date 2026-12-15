@@ -45,6 +45,7 @@ def main():
     run([sys.executable, 'tools/check_arm_ptrs.py', '-q'])
     bridge = build_bridge(LLVM, ROOT / 'build/arm64-tools')
     sources = [ROOT / p for p in (
+        'native/arabic/archive.c', 'native/arabic/hooks.cpp',
         'native/platform/platform.c', 'native/platform/android.c',
         'native/audio/mixer.c', 'native/audio/fx.c', 'native/audio/output.c',
         'native/assets/romfs.c', 'native/assets/yaz0.c', 'native/assets/sarc.c',
@@ -60,6 +61,9 @@ def main():
     def one(source):
         rel = source.relative_to(ROOT)
         obj = B / 'nobj' / rel.with_suffix('.o')
+        # Keep the text hook caches excluded by gen_ssmap, as in tools/link.sh.
+        if rel.parent == Path('native/arabic'):
+            obj = B / 'nobj/native' / ('arabic.o' if source.suffix == '.cpp' else 'arabic_archive.o')
         obj.parent.mkdir(parents=True, exist_ok=True)
         if os.environ.get('ALBW_ARM64_RETRY') == '1' and obj.exists():
             return obj
@@ -79,11 +83,15 @@ def main():
                     more += ['-DALBW_REAL_SND']
                 if source.name == 'layout_init.c':
                     more += ['-DALBW_ARM64_GAME']
+                flags = FLAGS
+                if source.suffix == '.cpp':
+                    flags = [f for f in FLAGS if not f.startswith('-std=')]
+                    more += ['-std=c++17', '-fno-exceptions', '-fno-rtti']
                 ir = obj.with_suffix('.native.ll')
                 fixed = obj.with_suffix('.fixed.ll')
                 try:
                     # Use the same LLVM major for the frontend and layout tool.
-                    run([str(LLVM / 'clang'), '--target=aarch64-linux-android24', '--sysroot=' + str(TC / 'sysroot'), *FLAGS, *more, '-w', '-S', '-emit-llvm', '-g0', source, '-o', ir], capture_output=True, text=True)
+                    run([str(LLVM / 'clang'), '--target=aarch64-linux-android24', '--sysroot=' + str(TC / 'sysroot'), *flags, *more, '-w', '-S', '-emit-llvm', '-g0', source, '-o', ir], capture_output=True, text=True)
                     run([bridge, ir, fixed, '--native'], capture_output=True, text=True)
                     run([LLVM / 'llc', '-relocation-model=pic', '-filetype=obj', '--function-sections', '--data-sections', '--emulated-tls', fixed, '-o', obj], capture_output=True, text=True)
                 finally:
@@ -190,7 +198,7 @@ def main():
         stubs.write_text(output([sys.executable, 'tools/gen_stubs.py', gameobj, *native]))
     stubs.write_text(stubs.read_text().replace('"../native/runtime/runtime.h"',
                                                '"../../native/runtime/runtime.h"'))
-    if re.search(r'__asm__\("(?:(?:ALBW|albw|interp|rumble)_|__start_albw_|__stop_albw_)', stubs.read_text()):
+    if re.search(r'__asm__\("(?:(?:ALBW|albw|interp|rumble|arabic|rtl)_|__start_albw_|__stop_albw_)', stubs.read_text()):
         raise SystemExit('Undefined native helper in stubs.c; refusing link')
     stubobj = B / 'stubs.o'; run([CC, *FLAGS, '-w', '-c', stubs, '-o', stubobj])
     defined = B / 'defined.txt'
