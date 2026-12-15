@@ -520,6 +520,14 @@ suite_render_standalone() {
     local m
     local -a SDL_CFLAGS=()
     for m in "${ARCHES[@]}"; do
+        if [[ "$m" == 64 ]]; then
+            clang -m64 -std=gnu11 -O1 -Wall -Wextra -Werror native/render/test/arm64_memory_test.c \
+                -o "$TMP/arm64_memory_test" || return 1
+            "$TMP/arm64_memory_test" || return 1
+            clang -m64 -std=gnu11 -O1 -Wall -Wextra -Werror native/runtime/test/field_scroll_test.c \
+                -lm -o "$TMP/field_scroll_test" || return 1
+            "$TMP/field_scroll_test" || return 1
+        fi
         clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror -fno-strict-aliasing \
             native/render/spec_key.c native/render/test/spec_key_test.c -lm -o "$TMP/spec_key_test$m" || return 1
         "$TMP/spec_key_test$m" || return 1
