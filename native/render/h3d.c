@@ -758,10 +758,15 @@ static int vtx_upload(H3dVtx *v, uint32_t verts) {
  * mesh's vertex buffer (same file, same heap block; its address register 0x203 is a full word).
  * Pure address arithmetic, decided once per draw op. */
 uint32_t albw_vram_base(void);   /* sdk/gfx.c: 0x1F000000, or elsewhere when that range was taken */
+#ifdef ALBW_ARM64_LAYOUT
+#include "arm64_memory.h"
+static int index_region_ok(uint32_t a) { return gfx_index_span(a, 1); }
+#else
 static int index_region_ok(uint32_t a) {
     /* VRAM, or the fixed game memory areas (runtime/pmem.c: heap, device, arena 0x40000000..) */
     return a - albw_vram_base() < 0x600000u || (a >= 0x40000000u && a < 0x58000000u);
 }
+#endif
 static uintptr_t index_addr(const H3dVtx *v, uint32_t word) {
     /* the game memory areas now sit at fixed addresses below 0x5C000000, so the whole 31-bit
      * offset is right: vertices copied to VRAM, indices left in device memory (Hyrule Castle
@@ -783,6 +788,10 @@ static uintptr_t index_addr(const H3dVtx *v, uint32_t word) {
     }
     /* an offset of 2 GiB or more lost its bit 31 to the flag (VRAM relocated high, GitHub #31) */
     if (index_region_ok(full + 0x80000000u)) return (uintptr_t)(full + 0x80000000u);
+#ifdef ALBW_ARM64_LAYOUT
+    /* Do not guess from the vertex address when neither candidate is live. */
+    return 0;
+#else
     uint32_t low = (v->base + (word & 0x0FFFFFFFu)) & 0x0FFFFFFFu;
     uint32_t best = (v->addr & 0xF0000000u) | low;
     int64_t bd = (int64_t)best - (int64_t)v->addr;
@@ -792,6 +801,7 @@ static uintptr_t index_addr(const H3dVtx *v, uint32_t word) {
         if ((d < 0 ? -d : d) < (bd < 0 ? -bd : bd)) { best = c; bd = d; }
     }
     return (uintptr_t)best;
+#endif
 }
 
 /* ALBW_H3D_DUMP=<n>: log the first n draws of frame ALBW_H3D_DUMP_AT (default: any) with the
@@ -1061,8 +1071,15 @@ static void draw(const ROp *op) {
     int u16 = op->flags & 1 ? op->unit : (int)(op->u.ext.a >> 31);
     /* an index buffer outside VRAM and the game memory areas is a bad address: drop the draw,
      * never read it (was a SIGSEGV in ibuf_upload, Hyrule Castle entrance) */
+#ifdef ALBW_ARM64_LAYOUT
+    /* Live effects (flag 2) can supply absolute addresses as well. Leave
+     * loader-resolved absolute references to the BCH relocation path. */
+    if (!(op->flags & 1) || (op->flags & 2)) {
+        if (!gfx_index_span((uint32_t)ia, (uint64_t)op->u.ext.b << !!u16)) {
+#else
     if (!(op->flags & 1)) {
         if (!index_region_ok((uint32_t)ia)) {
+#endif
             static unsigned told;
             if (told++ < 5)
                 fprintf(stderr, "h3d: draw dropped: index buffer %#lx outside game memory (vertices %#lx, index word %#x)\n",
@@ -1141,7 +1158,11 @@ static void draw(const ROp *op) {
         static float units = -1;   /* ALBW_NEIGHBOUR_DEPTH: polygon offset units (0: off) */
         if (units < 0) { const char *e = getenv("ALBW_NEIGHBOUR_DEPTH"); units = e && *e ? (float)atof(e) : 20000.f; }
         uint32_t va = h3d_vtx_ext(v) && v->nbuffers ? v->baddr[0] : v->addr;
-        if (units > 0 && albw_neighbour_draw(va)) render_draw_behind(units);
+        /* Fog uses window depth. The large zoom-out bias washes out a scrolling
+         * tile. Only separate coincident surfaces during a normal camera pan. */
+        int layer = units > 0 ? albw_neighbour_draw(va) : 0;
+        if (layer) render_draw_behind(layer == 2 ? 24.f : units);
+        if (layer == 2) render_draw_scroll_land();
     }
     glBindVertexArray(v->vao);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib->ibo);

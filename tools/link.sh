@@ -3,6 +3,9 @@
 #   tools/link.sh            (after tools/build_decomp.py and tools/gen_data.py)
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ ${ALBW_ARCH:-} == android-arm64 ]]; then
+    exec python3 tools/arm64/link.py
+fi
 B=build
 # float model = the 3DS VFP: IEEE single precision in SSE registers (no x87 excess precision),
 # no FMA contraction (VFPv2 vmla rounds the product), see native/gameplay/AUDIT.md

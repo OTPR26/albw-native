@@ -80,6 +80,9 @@ static void ss_free(void *p) { if (pmem_free) pmem_free(p); else free(p); }
 #include "../render/fogcmd.h"
 #include "../render/fraglight.h"
 #include "../render/h3d.h"
+#ifdef ALBW_ARM64_LAYOUT
+#include "../render/arm64_memory.h"
+#endif
 #include "../render/render.h"
 #include "../render/texdecode.h"
 
@@ -1111,7 +1114,11 @@ int h3d_translate_call(uint32_t addr, uint32_t bytes, ROp **out) {
     if (tr < 0) tr = getenv("ALBW_CALLX_TRACE") != NULL;
 #define CALLX_NO(why) do { if (tr) fprintf(stderr, "h3d-callx: block %#x (%u words): %s\n", (unsigned)addr, (unsigned)words, why); return 0; } while (0)
     if (words < 4 || words > 4096) CALLX_NO("size");
+#ifdef ALBW_ARM64_LAYOUT
+    if (!gfx_call_span(addr, bytes)) CALLX_NO("outside committed game memory");
+#else
     if (addr < 0x40000000u || addr >= 0x58000000u) CALLX_NO("not heap");   /* heap blocks only (not VRAM / files) */
+#endif
     const uint32_t *w = (const uint32_t *)GA(addr);
     int kick = 0, arrays = 0;
     for (uint32_t i = 0; i + 1 < words;) {   /* first look: a self-contained draw? */

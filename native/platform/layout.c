@@ -161,6 +161,19 @@ static LayoutRect pixel_align(LayoutRect r) {
     return (LayoutRect){x0, y0, x1 - x0, y1 - y0};
 }
 
+void layout_file_select(Layout *l) {
+    if (!l->visible[LAYOUT_SCREEN_TOP] || !l->visible[LAYOUT_SCREEN_BOTTOM]) return;
+    /* Anchor the list to the file bar at row 179 of the 240-row preview.
+     * Start just beyond its rounded left corner. Scale from the top screen
+     * so the seam stays put across window sizes and letterboxing. */
+    const LayoutRect *t = &l->r[LAYOUT_SCREEN_TOP];
+    float unit = t->h / 240.0f;
+    float bottom = t->y + 179.0f * unit;
+    float h = 120.0f * unit;
+    l->r[LAYOUT_SCREEN_BOTTOM] = pixel_align((LayoutRect){
+        t->x + 12.0f * unit, bottom - h, 160.0f * unit, h});
+}
+
 void layout_compute(const LayoutConfig *c, int ww, int wh, Layout *l) {
     if (c->single_screen) {
         /* the top screen fills the window; the bottom one, when up, is laid over its middle (85% of

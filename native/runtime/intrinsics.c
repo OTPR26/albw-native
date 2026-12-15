@@ -90,7 +90,7 @@ void coprocessor_moveto(uint32_t cp, uint32_t op1, uint32_t op2, uint32_t rt, ui
  * words). */
 static _Thread_local uint8_t *tls_slot;
 void albw_tls_set(void *block) { tls_slot = block; }
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(ALBW_ARM64_LAYOUT)
 #include <sys/mman.h>
 static _Thread_local uint8_t *tls_low;
 

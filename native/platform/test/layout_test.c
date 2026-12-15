@@ -184,7 +184,36 @@ static void test_old_file(const char *dir) {
     CHECK(layout_window_geom_tracked(&c, 0, LAYOUT_SCREEN_TOP));
 }
 
+static void test_file_select(void) {
+    LayoutConfig c = {0};
+    int original_width = layout_top_w();
+    layout_set_top_w(LAYOUT_WIDE_TOP_W);
+    c.single_screen = c.show_bottom = c.widescreen = 1;
+    Layout l;
+    layout_compute(&c, 1920, 1080, &l);
+    LayoutRect normal = l.r[LAYOUT_SCREEN_BOTTOM];
+    layout_file_select(&l);
+    LayoutRect t = l.r[LAYOUT_SCREEN_TOP], b = l.r[LAYOUT_SCREEN_BOTTOM];
+    CHECK(b.x == t.x + 54 && b.y > t.y);
+    CHECK(b.y + b.h == t.y + 806);
+    CHECK(b.x + b.w < t.x + t.w / 2);
+    CHECK(b.w == 720 && b.h == 540);
+    int x, y;
+    CHECK(layout_to_screen(&l, LAYOUT_SCREEN_BOTTOM, b.x + b.w / 2, b.y + b.h / 2, &x, &y));
+    CHECK(x == 160 && y == 120);
+    CHECK(!layout_to_screen(&l, LAYOUT_SCREEN_BOTTOM, 960, 920, &x, &y));
+    layout_compute(&c, 1920, 1080, &l);
+    CHECK(l.r[LAYOUT_SCREEN_BOTTOM].h == normal.h && normal.h > b.h);
+    layout_set_top_w(400);
+    layout_compute(&c, 1000, 800, &l);
+    layout_file_select(&l);
+    CHECK(l.r[LAYOUT_SCREEN_BOTTOM].x == 30);
+    CHECK(l.r[LAYOUT_SCREEN_BOTTOM].y + l.r[LAYOUT_SCREEN_BOTTOM].h == 548);
+    layout_set_top_w(original_width);
+}
+
 int main(void) {
+    test_file_select();
     char dir[] = "/tmp/albw_layout_test.XXXXXX";
     if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
     test_geom_tracked();

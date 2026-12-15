@@ -47,7 +47,8 @@
  *   <ACTION> = <binding>                see "actions" and "bindings"
  *
  *   [gamepad]                           defaults for every controller
- *   layout = positional | labels        what "auto" means for A/B/X/Y:
+ *   layout = positional | labels | xbox        what "auto" means for A/B/X/Y:
+ *                                         xbox: south = A, east = B, west = X, north = Y
  *                                         positional (default): Nintendo positions, east = A,
  *                                           south = B, north = X, west = Y on every controller
  *                                         labels: the button printed A/B/X/Y is the 3DS A/B/X/Y
@@ -127,7 +128,7 @@ typedef enum InAction {
 } InAction;
 
 enum { IN_UNSET = -1 };                                      /* per-controller: inherit */
-enum { IN_LAYOUT_POSITIONAL = 0, IN_LAYOUT_LABELS = 1 };
+enum { IN_LAYOUT_POSITIONAL = 0, IN_LAYOUT_LABELS = 1, IN_LAYOUT_XBOX = 2 };
 enum { IN_STICK_NONE = 0, IN_STICK_LEFT = 1, IN_STICK_RIGHT = 2 };
 enum { IN_MULTI_ACTIVE = 0, IN_MULTI_ANY = 1 };
 
@@ -180,6 +181,10 @@ union SDL_Event;
 int input_init(void);                                   /* after SDL_Init(SDL_INIT_GAMEPAD) */
 void input_shutdown(void);
 void input_handle_event(const union SDL_Event *e);      /* every event plat_poll() receives */
+/* Convert physical face buttons to menu actions (south confirms, east cancels).
+ * Leave capture events in their original physical coordinates. */
+int input_menu_button(uint32_t id, int button);
+uint32_t input_active_pad(char *name, size_t size);
 int input_pad_count(void);                              /* controllers connected now */
 /* Once per frame: fills in->cpad_*, cstick_*, menu, motion, accel, gyro, controllers and
  * returns the 3DS button bits from the keyboard (*kb), controllers (*gp) and the circle-pad

@@ -168,6 +168,11 @@ static void gfx_log(const char *fmt, ...) {
 
 /* Host memory the game may keep in a 32-bit int: below 2 GiB on x86-64, anywhere on i386. */
 static void *low_map(size_t size) {
+#ifdef ALBW_ARM64_LAYOUT
+    void *low = albw_low_map(size, PROT_READ | PROT_WRITE, 0);
+    if (!low) runtime_fatal("gfx: no low ARM64 mapping for %zu bytes", size);
+    return low;
+#else
     int flags = MAP_PRIVATE | MAP_ANONYMOUS;
 #if defined(__x86_64__)
     flags |= MAP_32BIT;
@@ -175,6 +180,7 @@ static void *low_map(size_t size) {
     void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, flags, -1, 0);
     if (p == MAP_FAILED) runtime_fatal("gfx: mmap of %zu bytes failed (%s)", size, strerror(errno));
     return p;
+#endif
 }
 
 static size_t page_round(size_t n) {

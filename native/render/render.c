@@ -19,6 +19,9 @@
  */
 #define _GNU_SOURCE
 #include "render.h"
+#ifdef ALBW_ARM64_LAYOUT
+#include "arm64_memory.h"
+#endif
 
 #include <pthread.h>
 #include <stdarg.h>
@@ -528,7 +531,7 @@ typedef struct {
     GLuint prog;
     GLint c, b, tev_src, tev_cmb, tev_const, tev_buf, tev_bufcol, alpha, texcfg, tex[3], texcube, scale;
     GLint ws;   /* u_ws: widescreen stretch of the current viewport (layout shader keeps HUD 1:1) */
-    GLint fog, fog_color, fog_lut;
+    GLint fog, fog_color, fog_lut, land;
     bool fl;           /* fragment lighting compiled in */
     FLLoc fll;
 } Program;
@@ -646,7 +649,7 @@ static const char FS_HEAD[] =
     "#ifndef SPEC\n"   /* a specialised program (spec_program) has these as constants */
     "uniform ivec4 tev_src[6]; uniform ivec4 tev_cmb[6]; uniform ivec2 tev_buf; uniform ivec4 texcfg;\n"
     "#endif\n"
-    "uniform ivec2 fog; uniform vec3 fog_color; uniform sampler2D fog_lut;\n";
+    "uniform int scroll_land; uniform ivec2 fog; uniform vec3 fog_color; uniform sampler2D fog_lut;\n";
 static const char FS_TEV[] =
     "vec4 t0 = vec4(0.0), t1 = vec4(0.0), t2 = vec4(0.0), prev = vec4(0.0), buf = vec4(0.0), k = vec4(0.0);\n"
     "vec4 fprim = vec4(0.0), fsec = vec4(0.0);\n"
@@ -721,6 +724,13 @@ static const char FS_TEV[] =
     "    float zi = min(floor(z), 127.0);\n"
     "    vec2 e = texelFetch(fog_lut, ivec2(int(zi), 0), 0).rg;\n"
     "    prev.rgb = mix(fog_color, prev.rgb, clamp(e.x + e.y * (z - zi), 0.0, 1.0));\n"
+    "  }\n"
+    /* Approximate the daylight material on standalone terrain. Leave blue water alone. */
+    "  if (scroll_land != 0) {\n"
+    "    float land = smoothstep(0.01,0.16,prev.g-prev.b);\n"
+    "    float light = smoothstep(0.20,0.50,prev.b);\n"
+    "    vec3 tint = mix(vec3(1.0,0.98,0.95),vec3(1.025,0.94,0.765),light);\n"
+    "    prev.rgb *= mix(vec3(1.0),tint,land);\n"
     "  }\n"
     "  o_color = prev;\n"
     /* debug (ALBW_FS_DEBUG): 1 texture 0, 2 vertex colour, 3 fragment-lighting diffuse */
@@ -833,6 +843,7 @@ static void program_init_locs(Program *p, GLuint prog, bool fl) {
     p->scale = glGetUniformLocation(g, "res_scale");
     p->ws = glGetUniformLocation(g, "u_ws");
     p->fog = glGetUniformLocation(g, "fog");
+    p->land = glGetUniformLocation(g, "scroll_land");
     p->fog_color = glGetUniformLocation(g, "fog_color");
     p->fog_lut = glGetUniformLocation(g, "fog_lut");
     if (p->fog_lut >= 0) glUniform1i(p->fog_lut, FOG_LUT_UNIT);
@@ -4243,6 +4254,7 @@ static bool dumping(void);
 static void dump_read(uint8_t **buf);
 static void dump_draw_after(const uint8_t *before, const char *kind, uint32_t count);
 static uint8_t *g_ext_before;
+static GLint scroll_loc = -1, scroll_active = -1;
 
 int render_draw_bind(void) {
     /* External callers (h3d.c ibuf_upload/vtx_upload) may have already changed the bound VAO
@@ -4308,6 +4320,7 @@ int render_draw_bind(void) {
     g_cap_units_on = false;
     if (cap) rcap_draw_state(p, INTERP_DRAW_EXT);   /* completed by render_cap_ext_draw */
     if (dumping()) { g_ext_before = NULL; dump_read(&g_ext_before); }
+    scroll_loc = p->land;
     g_in_ext_draw = true;
     /* External drawer (h3d.c) binds its own VAO and writes global generic vertex attributes 0..11. */
     g_gl_vao_valid = false;
@@ -4336,7 +4349,19 @@ void render_draw_behind(float units) {
     R.frag_dirty = true;
 }
 
+void render_draw_scroll_land(void) {
+    if (g_cap_pending) g_cap_d.behind = 2;
+    if (scroll_loc >= 0) {
+        glUniform1i(scroll_loc, 1);
+        scroll_active = scroll_loc;
+    }
+}
+
 void render_draw_done(void) {
+    if (scroll_active >= 0) {
+        glUniform1i(scroll_active, 0);
+        scroll_active = -1;
+    }
     if (dumping()) {
         dump_draw_after(g_ext_before, "extdraw", 0);
         if (R.prog_id == RPROG_EFT) {   /* particle uniforms: colour c82, texture repeat c83, block 0 scale / tex params */
@@ -5901,6 +5926,12 @@ void render_exec_op(const ROp *op) {
                     ia = best;
                     break;
                 }
+#ifdef ALBW_ARM64_LAYOUT
+            /* A candidate inferred from the vertex arrays may straddle
+             * a mapping boundary. Never scan those indices. */
+            if (ia > UINT32_MAX || !gfx_index_span((uint32_t)ia,
+                    (uint64_t)op->u.draw.count << !!op->u.draw.index_u16)) break;
+#endif
             if (ia != low) render_draw_indexed(op->u.draw.prim, (const void *)ia, op->u.draw.index_u16, op->u.draw.count);
         } else if (op->u.draw.indexed)
             render_draw_indexed(op->u.draw.prim, (const void *)op->u.draw.indices, op->u.draw.index_u16, op->u.draw.count);
@@ -7138,6 +7169,8 @@ __attribute__((noinline)) int render_replay_draw(const InterpDraw *d, const uint
         }
     }
     GLenum type = d->index_type == 2 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE;
+    int scroll = d->behind == 2 && p->land >= 0;
+    if (scroll) glUniform1i(p->land, 1);
     switch (d->kind) {
     case INTERP_DRAW_ARRAYS:
         glDrawArrays(PRIM_GL[d->prim % 3], 0, (GLsizei)d->count);
@@ -7151,8 +7184,10 @@ __attribute__((noinline)) int render_replay_draw(const InterpDraw *d, const uint
         rglDrawElementsBaseVertex((GLenum)d->prim, (GLsizei)d->count, type, (const void *)(uintptr_t)d->ioff, d->basevertex);
         break;
     default:
+        if (scroll) glUniform1i(p->land, 0);
         return 0;
     }
+    if (scroll) glUniform1i(p->land, 0);
     R.frag_dirty = true;   /* render_draw_behind / EFT overrides */
     return 1;
 }

@@ -301,6 +301,11 @@ static void test_defaults_and_migration(void) {
     input_get_config(&c);
     CHECK(!strcmp(c.key[IN_ZL], "E") && !strcmp(c.key[IN_ZR], "R"));
 
+    c.pad.layout = IN_LAYOUT_XBOX;
+    CHECK(input_set_config(&c) == 0);
+    CHECK(input_save(cfg_path) == 0 && input_load(cfg_path) == 0);
+    input_get_config(&c);
+    CHECK(c.pad.layout == IN_LAYOUT_XBOX);
     remove(cfg_path);
     rmdir(dir);
 }
@@ -529,11 +534,53 @@ static void test_boot_held_l3(void) {
     input_shutdown();
 }
 
+static void test_face_layouts(void) {
+    InputConfig cfg;
+    input_defaults(&cfg);
+    CHECK(input_set_config(&cfg) == 0);
+    SDL_Event ev = {0};
+    ev.type = SDL_EVENT_GAMEPAD_ADDED;
+    ev.gdevice.which = MOCK_PAD_ID;
+    input_handle_event(&ev);
+    char name[64];
+    CHECK(input_active_pad(name, sizeof name) == MOCK_PAD_ID && !strcmp(name, "Mock Pad"));
+    const int face[] = {SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_SOUTH,
+                        SDL_GAMEPAD_BUTTON_NORTH, SDL_GAMEPAD_BUTTON_WEST};
+    const unsigned keys[] = {KEY_A, KEY_B, KEY_X, KEY_Y};
+    for (int layout = 0; layout <= IN_LAYOUT_XBOX; ++layout) {
+        cfg.pad.layout = layout;
+        CHECK(input_set_config(&cfg) == 0);
+        for (int a = 0; a < 4; ++a) {
+            int button = face[layout == IN_LAYOUT_POSITIONAL ? a : (a ^ 1)];
+            CHECK(input_menu_button(MOCK_PAD_ID, button) == face[a ^ 1]);
+            ev.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+            ev.gbutton.which = MOCK_PAD_ID;
+            ev.gbutton.button = button;
+            input_handle_event(&ev);
+            uint32_t id = 0, kb, gp, cp;
+            CHECK(input_capture(name, sizeof name, &id) && id == MOCK_PAD_ID);
+            CHECK(!strcmp(name, in_button_name(button)));
+            PlatInput pi = {0};
+            g_pad_btn[button] = true;
+            input_update(&pi, &kb, &gp, &cp);
+            CHECK(gp == keys[a]);
+            g_pad_btn[button] = false;
+            step_frame(&pi);
+        }
+    }
+    ev.type = SDL_EVENT_GAMEPAD_REMOVED;
+    ev.gdevice.which = MOCK_PAD_ID;
+    input_handle_event(&ev);
+    CHECK(input_active_pad(NULL, 0) == 0);
+    input_shutdown();
+}
+
 int main(void) {
     test_boot_held_l3();   /* first: needs the process-start edge state */
     test_defaults_and_migration();
     test_l3_r3_and_suppression();
     test_screen_in_quit_chord();
+    test_face_layouts();
     printf("input: %d checks, %d failed (%d-bit)\n", g_checks, g_fail, (int)(sizeof(void *) * 8));
     return g_fail != 0;
 }

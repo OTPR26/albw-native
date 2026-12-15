@@ -104,7 +104,7 @@ skips), so two copies never z-fight.
 called by `render.c render_frame_end` after the present). That is between two game frames, the
 point where save states are taken, and nothing of the game runs there.
 
-It is active only with zoom > 100 %, on course 0 or 1, with the scene manager present
+The zoom-out path runs at zoom > 100 %, on course 0 or 1, with the scene manager present
 (`*data_00709DF8`) and no scene change pending (scene manager +0x48 = -1; set by 004EF418 /
 004EF3F0 for every warp, door and cave entrance). Otherwise every slot is removed at once, before
 the game starts taking the area down.
@@ -112,6 +112,24 @@ the game starts taking the area down.
 Wanted areas: the other areas of the course whose square reaches into a square of half size
 16 x zoom world units around Link, nearest first, at most 8. At most one area is loaded per frame,
 nearest first.
+
+### ARM64 field scrolling at normal zoom
+
+The Odin capture of FieldLight18 to FieldLight21 shows the original terrain disappearing
+at the start of the pan while actors remain visible. At 100% zoom the ARM64 build primes
+a depth-offset terrain copy five units before the edge. It keeps the previous area for up to
+72 frames after the scene changes and releases the copies when Link moves more than ten
+units from the seam or a scene teardown begins. At most two terrain copies are requested.
+At normal zoom the model retains its overlap strip so water can extend across the
+boundary. The daylight field uses a smaller depth offset and a color adjustment on
+standalone land draws, calibrated against consecutive Odin frames. It excludes blue
+water, the regular scene, UI, zoom-out terrain and Lorule. The area table and model
+limitations below apply. A fallback may add a brief load or
+show stationary water when the main model drops out.
+
+Set `ALBW_FIELD_SCROLL=0` to disable the normal-zoom fallback for comparison.
+The selection test in `native/runtime/test/field_scroll_test.c` covers shared edges in
+both directions and rapid reversals. Visual verification requires an in-game crossing.
 
 ### Cost
 

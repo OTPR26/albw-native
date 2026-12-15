@@ -21,7 +21,7 @@
 #include <stdint.h>
 
 #ifndef ALBW_GP
-#if defined(__x86_64__) && defined(__clang__)
+#if (defined(__x86_64__) || defined(ALBW_ARM64_LAYOUT)) && defined(__clang__)
 #define ALBW_GP __ptr32 __uptr
 #else
 #define ALBW_GP
@@ -44,7 +44,7 @@ typedef uint32_t gptr_t;
 
 /* an opaque copy of an address: LLVM cannot fold a symbol's address into a 4-byte pointer
  * constant (addrspacecast), so such stores go through this (tools/ptr32.py launder_symbol) */
-#if defined(__x86_64__) && defined(__clang__)
+#if (defined(__x86_64__) || defined(ALBW_ARM64_LAYOUT)) && defined(__clang__)
 static inline void *albw_launder_(void *p) { __asm__("" : "+r"(p)); return p; }
 #define ALBW_LAUNDER(p) albw_launder_((void *)(p))
 #else

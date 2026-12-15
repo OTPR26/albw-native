@@ -42,7 +42,7 @@ enum {
     MI_RUMBLE, MI_RUMBLE_SUSTAIN, MI_RUMBLE_LOW_HP, MI_UI_SCALE,
     MI_CVD, MI_VOLUME, MI_AUDIO_DEV, MI_WALK_SPEED, MI_LED,
     MI_BG_PAUSE, MI_BG_MUTE, MI_BG_INPUT,
-    MI_UPD_GET, MI_UPD_LATER, MI_UPD_SKIP,
+    MI_UPD_GET, MI_UPD_LATER, MI_UPD_SKIP, MI_PAD_LAYOUT, MI_TEXTURE_FOLDER,
     MI_COUNT
 };
 
@@ -815,6 +815,7 @@ static MENU_NOINLINE const char *menu_help(int i) {
     case MI_CONTROLS: return "Reload input.cfg from disk after manual edits.";
     case MI_RESET: return "Restart the game cleanly from boot. Unsaved game progress is lost.";
     case MI_QUIT: return "Close the application safely.";
+    case MI_PAD_LAYOUT: return "Nintendo uses A on the right. Xbox uses A below. Labels follows the controller. Custom bindings stay in place.";
     case MI_BIND_DEV: return "Switch between keyboard keys and controller buttons.";
     case MI_RUMBLE: return "Controller vibration intensity preset (Off, Low, Medium, High).";
     case MI_RUMBLE_SUSTAIN: return "Continuous tremor and ambient rumble scaling (0% to 100%).";
@@ -824,6 +825,7 @@ static MENU_NOINLINE const char *menu_help(int i) {
     case MI_SCREEN2: return "Display the 3DS bottom screen on a connected external display.";
     case MI_WINDOWS: return "Use separate OS windows per 3DS screen or one joined window (shortcut F5).";
     case MI_FULLSCREEN: return "Toggle fullscreen mode on the primary display (F11 or Alt+Enter).";
+    case MI_TEXTURE_FOLDER: return "Read replacement PNGs from your Azahar texture folder after restarting the game.";
     case MI_RES: return "Internal 3D rendering scale (1x = 400x240 native). Higher values sharpen 3D geometry.";
     case MI_SINGLE: return "Focus on one 3DS screen (F9). Tab / Right-Stick opens the bottom menu.";
     case MI_SS_ITEMS: return "Draw X / Y / B equipped item buttons cleanly in the top screen corner in single-screen mode.";
@@ -892,6 +894,11 @@ static MENU_NOINLINE void menu_describe_row(int i, char *lbl, size_t ln, char *v
             InputConfig c;
             input_get_config(&c);
             const char *b = g_bind_pad ? c.pad.bind[a] : c.key[a];
+            char resolved[IN_BIND_LEN];
+            if (g_bind_pad && !strcmp(b, "auto")) {
+                uint32_t id = input_active_pad(NULL, 0);
+                if (id && !input_effective_binding(id, (InAction)a, resolved, sizeof resolved)) b = resolved;
+            }
             snprintf(val, vn, "%s%s", bind_is_empty(b) ? "Unbound" : b,
                      (c.toggle >> a) & 1 ? " (toggle)" : "");
         }
@@ -973,9 +980,20 @@ static MENU_NOINLINE void menu_describe_row(int i, char *lbl, size_t ln, char *v
         spec->kind = UI_ROW_CONFIRM;
         spec->armed = (g_confirm_mi == i);
         break;
+    case MI_PAD_LAYOUT: {
+        InputConfig cfg;
+        input_get_config(&cfg);
+        snprintf(lbl, ln, "Button layout");
+        snprintf(val, vn, "%s", cfg.pad.layout == IN_LAYOUT_XBOX ? "Xbox" :
+                 cfg.pad.layout == IN_LAYOUT_LABELS ? "Labels" : "Nintendo");
+        spec->kind = UI_ROW_CYCLE;
+        spec->has_stepper = 1;
+        break;
+    }
     case MI_BIND_DEV:
         snprintf(lbl, ln, "Target device");
-        snprintf(val, vn, "%s", g_bind_pad ? "Controller" : "Keyboard");
+        if (!g_bind_pad) snprintf(val, vn, "Keyboard");
+        else if (!input_active_pad(val, vn)) snprintf(val, vn, "No controller");
         spec->kind = UI_ROW_CYCLE;
         spec->has_stepper = 1;
         break;
@@ -1037,6 +1055,10 @@ static MENU_NOINLINE void menu_describe_row(int i, char *lbl, size_t ln, char *v
         snprintf(lbl, ln, "Fullscreen (F11)");
         snprintf(val, vn, "%s", menu_fullscreen() ? "On" : "Off");
         spec->kind = UI_ROW_TOGGLE;
+        break;
+    case MI_TEXTURE_FOLDER:
+        snprintf(lbl, ln, "Azahar textures");
+        snprintf(val, vn, "Choose folder");
         break;
     case MI_RES:
         snprintf(lbl, ln, "Internal 3D scale");
@@ -1339,7 +1361,11 @@ static MENU_NOINLINE int menu_collect_section(int sec, int *out, int max_n) {
 #ifndef ALBW_ANDROID
         if (!g_gamescope) ADD(MI_FULLSCREEN);
 #endif
-        ADD(MI_RES); ADD(MI_WIDE); ADD(MI_ZOOM); ADD(MI_ZOOM_PREVIEW); ADD(MI_BRIGHT); ADD(MI_CONTRAST); ADD(MI_CVD);
+        ADD(MI_RES);
+#ifdef ALBW_ANDROID
+        ADD(MI_TEXTURE_FOLDER);
+#endif
+        ADD(MI_WIDE); ADD(MI_ZOOM); ADD(MI_ZOOM_PREVIEW); ADD(MI_BRIGHT); ADD(MI_CONTRAST); ADD(MI_CVD);
         ADD(MI_FILTER); ADD(MI_INTEGER); ADD(MI_VSYNC); ADD(MI_UI_SCALE); ADD(MI_STYLE);
         break;
     case UI_SEC_SCREENS:
@@ -1360,7 +1386,7 @@ static MENU_NOINLINE int menu_collect_section(int sec, int *out, int max_n) {
 #ifndef ALBW_ANDROID
         ADD(MI_AUDIO_DEV);
 #endif
-        ADD(MI_BIND_DEV); ADD(MI_CONTROLS); ADD(MI_RUMBLE); ADD(MI_RUMBLE_SUSTAIN);
+        ADD(MI_BIND_DEV); if (g_bind_pad) ADD(MI_PAD_LAYOUT); ADD(MI_CONTROLS); ADD(MI_RUMBLE); ADD(MI_RUMBLE_SUSTAIN);
         ADD(MI_RUMBLE_LOW_HP); ADD(MI_LED); ADD(MI_WALK_SPEED); ADD(MI_BIND_RESET);
         for (int a = 0; a < IN_ACTION_COUNT; a++) ADD(MI_BIND_BASE + a);
         break;
@@ -1480,7 +1506,24 @@ static MENU_NOINLINE void menu_activate(int i, int dir) {
     case MI_UPD_INSTALL:
         menu_upd_install_press();
         break;
+#ifdef ALBW_ANDROID
+    case MI_TEXTURE_FOLDER: {
+        extern int albw_choose_textures(void);
+        if (albw_choose_textures()) menu_set_note("Cannot open the Android folder picker");
+        break;
+    }
+#endif
     case MI_BIND_DEV: g_bind_pad ^= 1; break;
+    case MI_PAD_LAYOUT: {
+        InputConfig cfg;
+        input_get_config(&cfg);
+        static const int layouts[] = { IN_LAYOUT_POSITIONAL, IN_LAYOUT_XBOX, IN_LAYOUT_LABELS };
+        int pos = cfg.pad.layout == IN_LAYOUT_XBOX ? 1 : cfg.pad.layout == IN_LAYOUT_LABELS ? 2 : 0;
+        cfg.pad.layout = layouts[(pos + (dir < 0 ? 2 : 1)) % 3];
+        if (input_set_config(&cfg) || input_save(NULL)) menu_set_note("Cannot save: %s", input_last_error());
+        else menu_set_note("Layout saved. Custom button bindings take priority.");
+        break;
+    }
     case MI_RUMBLE:
         g_layout_cfg.rumble = (g_layout_cfg.rumble + (dir < 0 ? 3 : 1)) % 4;
         rumble_set_level(g_layout_cfg.rumble);
@@ -1968,7 +2011,7 @@ static MENU_NOINLINE int menu_search_event(const SDL_Event *e, const int *items,
     }
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
         g_input_hint_kind = 1;
-        switch (e->gbutton.button) {
+        switch (input_menu_button(e->gbutton.which, e->gbutton.button)) {
         case SDL_GAMEPAD_BUTTON_SOUTH:
             if (g_menu_sel >= 0 && g_menu_sel < n) menu_search_jump(items[g_menu_sel]);
             return 1;
@@ -2010,6 +2053,10 @@ static MENU_NOINLINE int menu_search_event(const SDL_Event *e, const int *items,
 
 static MENU_NOINLINE void menu_event(const SDL_Event *e) {
 #ifdef ALBW_ANDROID
+    if (e->type == SDL_EVENT_KEY_DOWN && e->key.key == SDLK_AC_BACK && g_bind_wait >= 0) {
+        g_bind_wait = -1;
+        return;
+    }
     if (vpad_menu_event(e)) { g_input_hint_kind = 2; return; }
     if (e->type == SDL_EVENT_KEY_DOWN && e->key.key == SDLK_AC_BACK) {
         if (g_confirm_mi >= 0) { menu_disarm_confirm(); return; }
@@ -2047,6 +2094,10 @@ static MENU_NOINLINE void menu_event(const SDL_Event *e) {
         char nm[48];
         uint32_t id;
         if (input_capture(nm, sizeof nm, &id)) {
+            /* A physical button is unambiguous even when the keyboard was selected.
+             * Never let a keyboard event silently become a controller binding. */
+            if (id) g_bind_pad = 1;
+            else if (g_bind_pad) { menu_set_note("Press a controller button or cancel with Back"); return; }
             char err[160];
             if (input_check_binding(nm, !g_bind_pad, (InAction)g_bind_wait, err, sizeof err) == 0) {
                 bind_set(g_bind_wait, nm);
@@ -2056,6 +2107,9 @@ static MENU_NOINLINE void menu_event(const SDL_Event *e) {
         return;
     }
 
+    /* Keep the active controller and axis threshold state current during navigation. */
+    if (e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e->type == SDL_EVENT_GAMEPAD_AXIS_MOTION)
+        input_handle_event(e);
     int items[UI_MAX_VISIBLE_ROWS];
     int n = menu_collect_items(g_menu_cur, items, UI_MAX_VISIBLE_ROWS);
     SDL_Window *mw = menu_window();
@@ -2143,7 +2197,7 @@ static MENU_NOINLINE void menu_event(const SDL_Event *e) {
     }
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
         g_input_hint_kind = 1;
-        switch (e->gbutton.button) {
+        switch (input_menu_button(e->gbutton.which, e->gbutton.button)) {
         case SDL_GAMEPAD_BUTTON_DPAD_UP: menu_move(-1); break;
         case SDL_GAMEPAD_BUTTON_DPAD_DOWN: menu_move(1); break;
         case SDL_GAMEPAD_BUTTON_DPAD_LEFT: menu_adjust(-1); break;
@@ -2644,6 +2698,9 @@ static MENU_NOINLINE void menu_draw(int ww, int wh) {
 
 /* menu_run is inlined into plat_end_frame (a fixed stack frame): its entry / exit work stays out of line */
 static MENU_NOINLINE void menu_run_begin(void) {
+#ifdef ALBW_ANDROID
+    g_bind_pad = input_pad_count() > 0;
+#endif
     g_menu_opened_ns = plat_ticks_ns();
     interp_note_cfg_event(INTERP_CFG_PAUSE);   /* paused: a retained frame is not interpolated across the menu */
 }
@@ -2955,7 +3012,7 @@ static MENU_NOINLINE void ne_event(const SDL_Event *e) {
         return;
     }
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
-        switch (e->gbutton.button) {
+        switch (input_menu_button(e->gbutton.which, e->gbutton.button)) {
         case SDL_GAMEPAD_BUTTON_DPAD_UP: ne_cycle(-1); break;
         case SDL_GAMEPAD_BUTTON_DPAD_DOWN: ne_cycle(1); break;
         case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: case SDL_GAMEPAD_BUTTON_SOUTH: ne_add('A'); break;

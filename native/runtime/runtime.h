@@ -29,7 +29,9 @@ int albw_run_on_low_stack(int (*fn)(void *), void *arg, size_t stack_size);
 
 /* save states (savestate.c, ss_ctx.c; native/SAVESTATES.md) */
 #include <stdint.h>
-#if defined(__arm__)
+#if defined(__aarch64__)
+typedef struct { uintptr_t r[22]; } AlbwCtx; /* x19-x30, sp, fpcr, d8-d15 */
+#elif defined(__arm__)
 typedef struct { uintptr_t r[26]; } AlbwCtx;   /* r4-r11, sp, lr, d8-d15 (runtime/ss_ctx.c) */
 #else
 typedef struct { uintptr_t r[8]; } AlbwCtx;   /* callee-saved registers, sp, return address */

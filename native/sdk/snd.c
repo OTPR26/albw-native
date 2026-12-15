@@ -34,6 +34,9 @@
 #include <time.h>
 
 #include "../audio/audio.h"
+#ifdef ALBW_ARM64_LAYOUT
+#include "../runtime/runtime.h"
+#endif
 
 #define GPTR(x) ((void *)(uintptr_t)(x))
 #define GADDR(p) ((uint32_t)(uintptr_t)(p))
@@ -1010,7 +1013,12 @@ uint32_t func_003DDB68(const uint32_t *cfg, SndThreadFn cb, void *arg, const uin
     g_thr.mode = mode;
     aud_out_open();
     atomic_store(&g_thr.running, true);
+#ifdef ALBW_ARM64_LAYOUT
+    /* The frame callback passes stack-local game objects through 32-bit pointers. */
+    if (albw_thread_create_low(&g_thr.thread, NULL, sound_thread_main, NULL, 1u << 20) != 0) {
+#else
     if (pthread_create(&g_thr.thread, NULL, sound_thread_main, NULL) != 0) {
+#endif
         atomic_store(&g_thr.running, false);
         fprintf(stderr, "snd: cannot create the sound thread\n");
         return 0xC8A0A7FCu;

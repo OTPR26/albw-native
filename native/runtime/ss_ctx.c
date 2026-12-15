@@ -44,6 +44,28 @@ __asm__(
     "  movq 48(%rdi), %rsp\n  jmp *56(%rdi)\n"
     ".globl albw_ctx_run_on\n.type albw_ctx_run_on,@function\nalbw_ctx_run_on:\n"
     "  movq %rdi, %rsp\n  andq $-16, %rsp\n  movq %rdx, %rdi\n  call *%rsi\n  ud2\n");
+#elif defined(__aarch64__)
+/* AAPCS64: x19-x29, sp, return address and the low 64 bits of v8-v15. */
+__asm__(
+    ".text\n"
+    ".globl albw_ctx_save\n.type albw_ctx_save,%function\nalbw_ctx_save:\n"
+    "  stp x19, x20, [x0, #0]\n  stp x21, x22, [x0, #16]\n"
+    "  stp x23, x24, [x0, #32]\n  stp x25, x26, [x0, #48]\n"
+    "  stp x27, x28, [x0, #64]\n  stp x29, x30, [x0, #80]\n"
+    "  mov x9, sp\n  mrs x10, fpcr\n  stp x9, x10, [x0, #96]\n"
+    "  stp d8, d9, [x0, #112]\n  stp d10, d11, [x0, #128]\n"
+    "  stp d12, d13, [x0, #144]\n  stp d14, d15, [x0, #160]\n"
+    "  mov w0, #0\n  ret\n"
+    ".globl albw_ctx_jump\n.type albw_ctx_jump,%function\nalbw_ctx_jump:\n"
+    "  ldp x19, x20, [x0, #0]\n  ldp x21, x22, [x0, #16]\n"
+    "  ldp x23, x24, [x0, #32]\n  ldp x25, x26, [x0, #48]\n"
+    "  ldp x27, x28, [x0, #64]\n  ldp x29, x30, [x0, #80]\n"
+    "  ldp x9, x10, [x0, #96]\n  mov sp, x9\n  msr fpcr, x10\n"
+    "  ldp d8, d9, [x0, #112]\n  ldp d10, d11, [x0, #128]\n"
+    "  ldp d12, d13, [x0, #144]\n  ldp d14, d15, [x0, #160]\n"
+    "  mov w0, w1\n  ret\n"
+    ".globl albw_ctx_run_on\n.type albw_ctx_run_on,%function\nalbw_ctx_run_on:\n"
+    "  and x9, x0, #-16\n  mov sp, x9\n  mov x0, x2\n  blr x1\n  brk #0\n");
 #elif defined(__arm__)
 /* AAPCS: r4-r11, sp, lr and the VFP registers d8-d15 are callee-saved. r[0..7] = r4-r11, r[8] = sp,
  * r[9] = lr (the return address), r[10..25] = d8-d15. */
@@ -69,6 +91,8 @@ uintptr_t albw_ctx_sp(const AlbwCtx *c) {
     return c->r[4];
 #elif defined(__arm__)
     return c->r[8];
+#elif defined(__aarch64__)
+    return c->r[12];
 #else
     return c->r[6];
 #endif
@@ -78,7 +102,7 @@ uintptr_t albw_ctx_sp(const AlbwCtx *c) {
  * one process-wide __stack_chk_guard in ld.so's read-only-after-relocation data). Every run
  * picks a random one; frames restored from a state carry the saving run's, so a loading thread takes
  * the saved value (threads created later copy it from their creator). */
-#if defined(__arm__)
+#if defined(__arm__) || defined(__aarch64__)
 #include <sys/mman.h>
 #include <unistd.h>
 extern uintptr_t __stack_chk_guard;

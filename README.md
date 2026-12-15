@@ -109,9 +109,11 @@ Prebuilt Android APKs are not included in v0.3.0–v0.4.1 releases (the last pre
 current APK from source, run `packaging/android/build_apk.sh` after
 `python3 tools/build_decomp.py --snapshot decomp --arch android` (needs the Android SDK and NDK).
 
-On first start, choose your decrypted `.3ds`; it is copied into the app once (about a minute). It is
-a 32-bit app: the phone must still run 32-bit apps (Pixel 6 and older, many other phones;
-GrapheneOS shows a warning, tap OK). On-screen buttons sit below the screens (configurable under
+The default APK requires 32-bit app support. For ARM64-only devices such as the Odin 3 Portal,
+follow the [experimental ARM64 build instructions](tools/arm64/README.md). The ARM64 build
+uses a separate compiler target and produces `build/ALBW-native-arm64-v8a.apk`.
+
+On first start, choose your decrypted European `.3ds`. It is copied into the app once. On-screen buttons sit below the screens (configurable under
 `Esc > Screens > On-screen controls`: On / Auto / Off, plus `Second display` for dual-display
 handhelds such as the AYN Thor); MENU opens the same menu as Esc on PC. In single-screen mode in
 landscape, the SCREEN button under R does what Tab does on PC (see Single-screen mode below), so the
@@ -119,6 +121,12 @@ bottom screen stays in reach without a controller. In-game saves carry over
 between versions; save states do not.
 
 ## Controls & pause menu
+
+In the Android pause menu, open **Controls → Target device**. A connected controller
+is selected automatically. **Button layout** switches between Nintendo (A right),
+Xbox (A below), and Labels (as reported by the controller). The menu follows that
+layout. Select an action and press a physical button to rebind it. Manual bindings
+take priority over layout presets. Android Back cancels a pending rebind.
 
 Keyboard (rebind anything in `Esc > Controls`); controllers work too, with the buttons where they
 are on a 3DS, plus dual-motor rumble (20 cues, strength / sustain / opt-in low-HP heartbeat in
@@ -251,6 +259,12 @@ waits, swap, pacing). While either is on, each area change prints a
 `ALBW_GPU=integrated` keeps the built-in GPU.
 
 ## Texture packs
+
+On Android, open **Menu → Display → Azahar textures → Choose folder**. Select the shared
+Azahar `load/textures` folder, its ALBW title-ID subfolder, or the directory with the
+`tex1_..._mip0.png` files. Grant read access and restart the game. The app reads the
+original files in place and remembers the folder. Select **Use default** to switch back
+on the next launch. If you set `ALBW_TEXTURE_PACK` manually, that path takes precedence.
 
 Replacement textures in the Citra / Azahar format work, for example
 [Henriko Magnifico's 4K pack](https://www.henrikomagnifico.com/zelda-a-link-between-worlds-4k). Put

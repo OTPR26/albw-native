@@ -8,6 +8,7 @@ game reports exactly which missing piece is needed next. Unresolved data gets a 
 block (also listed in the output). Generated into build/: the list changes as work lands.
 """
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -43,10 +44,14 @@ if os.environ.get("ALBW_ARCH") == "x86_64":
     _DIRS = ["/usr/lib", "/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu", "/usr/lib64", "/lib64"]
 elif os.environ.get("ALBW_ARCH") == "armhf":   # built on a 32-bit ARM system (tools/link.sh ALBW_ARCH=armhf)
     _DIRS = ["/usr/lib", "/usr/lib/arm-linux-gnueabihf", "/lib/arm-linux-gnueabihf"]
-elif os.environ.get("ALBW_ARCH") == "android":   # NDK sysroot (API 24) + build/deps/sdl3-android-armeabi-v7a
+elif os.environ.get("ALBW_ARCH") in ("android", "android-arm64"):   # NDK sysroot (API 24) + build/deps/sdl3-android-armeabi-v7a
     _NDK = os.environ.get("ANDROID_NDK_HOME") or os.path.join(os.path.expanduser("~"), "Android", "Sdk", "ndk", "30.0.14904198")
-    _DIRS = [os.path.join(_NDK, "toolchains", "llvm", "prebuilt", "linux-x86_64", "sysroot", "usr", "lib", "arm-linux-androideabi", "24"),
-             os.path.join(_ROOT, "build", "deps", "sdl3-android-armeabi-v7a", "lib")]
+    _NDK_HOST = "darwin-x86_64" if platform.system() == "Darwin" else "linux-x86_64"
+    _ARM64 = os.environ.get("ALBW_ARCH") == "android-arm64"
+    _TRIPLE = "aarch64-linux-android" if _ARM64 else "arm-linux-androideabi"
+    _ABI = "arm64-v8a" if _ARM64 else "armeabi-v7a"
+    _DIRS = [os.path.join(_NDK, "toolchains", "llvm", "prebuilt", _NDK_HOST, "sysroot", "usr", "lib", _TRIPLE, "24"),
+             os.path.join(_ROOT, "build", "deps", "sdl3-android-" + _ABI, "lib")]
 else:
     _DIRS = [os.path.join(_ROOT, "build", "deps", "sdl3-i686", "lib"), "/usr/lib32",
              "/usr/lib/i386-linux-gnu", "/lib/i386-linux-gnu"]
@@ -63,7 +68,7 @@ def _find(name):
 
 
 def _system_libs():
-    if os.environ.get("ALBW_ARCH") == "android":
+    if os.environ.get("ALBW_ARCH") in ("android", "android-arm64"):
         names = ("libc.so", "libm.so", "libdl.so", "libSDL3.so", "libz.so", "liblog.so", "libandroid.so", "libEGL.so")
     else:
         names = ("libc.so.6", "libm.so.6", "libSDL3.so.0", "libz.so.1")  # libz: save states
@@ -73,16 +78,20 @@ def _system_libs():
 def system_symbols():
     """Names the system libraries provide: never stub those (a stub would shadow libc)."""
     out = set()
+    if os.environ.get("ALBW_ARCH") == "android-arm64":
+        # ELF section boundaries are supplied by lld at the final shared-library link.
+        out.update({"__start_albw_layout_fixups", "__stop_albw_layout_fixups",
+                    "__start_albw_data_fixups", "__stop_albw_data_fixups"})
     for lib in _system_libs():
         r = subprocess.run([_NM, "-D", "--defined-only", "--format=just-symbols", lib], capture_output=True, text=True)
         out |= {x.split("@")[0] for x in r.stdout.split()}
     # Android: what every NDK library links statically (atexit in crtbegin_so.o, __emutls_get_address
     # for thread-locals below API 29, the ARM EABI helpers, the unwinder)
-    if os.environ.get("ALBW_ARCH") == "android":
+    if os.environ.get("ALBW_ARCH") in ("android", "android-arm64"):
         import glob
-        tc = os.path.join(_NDK, "toolchains", "llvm", "prebuilt", "linux-x86_64")
-        for a in (glob.glob(os.path.join(tc, "lib", "clang", "*", "lib", "linux", "libclang_rt.builtins-arm-android.a"))
-                  + glob.glob(os.path.join(tc, "lib", "clang", "*", "lib", "linux", "arm", "libunwind.a"))
+        tc = os.path.join(_NDK, "toolchains", "llvm", "prebuilt", _NDK_HOST)
+        for a in (glob.glob(os.path.join(tc, "lib", "clang", "*", "lib", "linux", "libclang_rt.builtins-" + ("aarch64" if _ARM64 else "arm") + "-android.a"))
+                  + glob.glob(os.path.join(tc, "lib", "clang", "*", "lib", "linux", "aarch64" if _ARM64 else "arm", "libunwind.a"))
                   + [os.path.join(_DIRS[0], "crtbegin_so.o")]):
             r = subprocess.run([_NM, "--defined-only", "--format=just-symbols", a], capture_output=True, text=True)
             out |= set(r.stdout.split())

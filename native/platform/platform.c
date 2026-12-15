@@ -1578,11 +1578,19 @@ static void plat_separate_cycle(int back) {
 
 #define LAYOUT_HANDLE 10.0f      /* corner handle size, window points */
 
+/* Bottom screen brought up for the title's file select (see plat_poll): while set, the game keeps
+ * Start and the D-pad (its own file cursor), the bottom-screen selector stays off, and the top
+ * screen comes back by itself when the opening demo or field starts. */
+static int g_ss_front;
+static int plat_single_screen_active(void);
+
 static void plat_layout_update(void) {
     int ww, wh;
     SDL_GetWindowSizeInPixels(win, &ww, &wh);
     if (g_menu_overlay) overlay_layout(ww, wh, &g_layout);
     else layout_compute(&g_layout_cfg, ww, wh, &g_layout);
+    if (!g_menu_overlay && g_ss_front && g_layout_cfg.show_bottom && plat_single_screen_active())
+        layout_file_select(&g_layout);
 #ifdef ALBW_ANDROID
     if (s2_active()) layout_compute_single(&g_layout_cfg, SCREEN_TOP, ww, wh, &g_layout);   /* bottom: second display */
     vpad_layout(ww, wh, &g_layout);   /* portrait: screens at the top, controls below */
@@ -1618,10 +1626,11 @@ static void plat_layout_changed(void) {
  * back. Touch follows the screen that is shown (layout_hit). */
 /* At the title or the file select: no player, or the title's hidden player, which the game parks at
  * (1000, 1000, 1000). Used by the single-screen file-select switch (plat_poll). */
+static int opening_demo_active(void);
 static int player_missing(void) {
     const float *albw_debug_player_pos(void);
     const float *p = albw_debug_player_pos();
-    return !p || (p[0] == 1000.0f && p[1] == 1000.0f && p[2] == 1000.0f);
+    return (!p || (p[0] == 1000.0f && p[1] == 1000.0f && p[2] == 1000.0f)) && !opening_demo_active();
 }
 
 /* Standalone builds retain the original title heuristic. */
@@ -1660,11 +1669,6 @@ static int game_pause_open(void) {
     const uint8_t *p = (const uint8_t *)(uintptr_t)pause;
     return p[0xD] != 0 || p[0xE] != 0;
 }
-
-/* Bottom screen brought up for the title's file select (see plat_poll): while set, the game keeps
- * Start and the D-pad (its own file cursor), the map cursor stays off, and the top
- * screen comes back by itself once Link is in the field. */
-static int g_ss_front;
 
 /* Title in single-screen mode (BOOT_LOG: first press left a blank screen). The game's title shows "Press A" on the
  * BOTTOM screen, which single-screen mode does not show, and a press made before that prompt was up (the boot, the
@@ -2927,8 +2931,8 @@ int plat_poll(void) {
     if (player_updated) albw_dbg_player = NULL;
     /* File select: the save list ("Select a file") is on the bottom screen, the top only previews
      * the highlighted file. In single-screen mode, Start or A at the title (no player yet)
-     * brings the bottom screen up; the top comes back once the player update runs (a save was
-     * loaded). The game keeps its buttons meanwhile (g_ss_front). */
+     * brings the bottom screen up; Demo1 runs before the first player update, so release the
+     * automatic overlay there too. The game keeps its buttons meanwhile (g_ss_front). */
     if (ss_active && !replaying) {
         uint32_t pressed = in.held & ~prev;
         /* at_title(), not "!in_field": during a long
@@ -2938,7 +2942,7 @@ int plat_poll(void) {
             /* the bottom screen follows once the file list shows
                (title_composite). Before that the press was the boot / logo's and used to leave a blank screen. */
             g_title_pending = g_plat_frames ? g_plat_frames : 1;
-        } else if ((player_updated || !title_ui) && g_ss_front) {
+        } else if (g_ss_front && (player_updated || !title_ui || opening_demo_active())) {
             plat_single_screen_flip();   /* clears g_ss_front */
         }
     }
@@ -3371,6 +3375,11 @@ static __attribute__((noinline)) void frame_pace(uint64_t now, uint64_t swap_ret
 #include "menu.c"      /* Pause workspace & Name Entry overlay (pauses inside plat_end_frame) */
 #include "qol_plat.c"  /* quality-of-life features: background, record / replay, report, light */
 #include "perf.c"      /* perf metrics: the summary line, ALBW_FRAME_MS, the total line */
+/* Demo1 has no field player. Use the validated scene manager even with metrics off. */
+static int opening_demo_active(void) {
+    return perf_area() == PS_AREA(8, 0);
+}
+
 #ifdef ALBW_ANDROID
 #include "vpad.c"   /* on-screen controls */
 #include "screen2.c"   /* the bottom screen on a second display */

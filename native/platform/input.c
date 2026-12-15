@@ -296,7 +296,7 @@ static int in_clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi :
 
 static void in_sanitize(InputConfig *c) {
     InputPadProfile *p = &c->pad;
-    if (p->layout != IN_LAYOUT_LABELS) p->layout = IN_LAYOUT_POSITIONAL;
+    if (p->layout != IN_LAYOUT_LABELS && p->layout != IN_LAYOUT_XBOX) p->layout = IN_LAYOUT_POSITIONAL;
     if (p->circle_pad < 0 || p->circle_pad > 2) p->circle_pad = IN_STICK_LEFT;
     if (p->c_stick < 0 || p->c_stick > 2) p->c_stick = IN_STICK_RIGHT;
     p->stick_deadzone = in_clampi(p->stick_deadzone, 0, 99);
@@ -348,6 +348,18 @@ static void in_resolve_labels(in_Pad *p) {
     }
 }
 
+static const SDL_GamepadButton in_xbox_face[4] = {
+    SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_WEST, SDL_GAMEPAD_BUTTON_NORTH
+};
+
+static SDL_GamepadButton in_face(const in_Pad *p, int action) {
+    static const SDL_GamepadButton nintendo[4] = {
+        SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_NORTH, SDL_GAMEPAD_BUTTON_WEST
+    };
+    if (p->p.layout == IN_LAYOUT_LABELS) return p->label_btn[action];
+    return p->p.layout == IN_LAYOUT_XBOX ? in_xbox_face[action] : nintendo[action];
+}
+
 static void in_compile_pad(in_Pad *p) {
     const InputPadProfile *d = &g_input_cfg.pad, *o = in_find_override(&g_input_cfg, p->guid);
     in_Profile *P = &p->p;
@@ -362,8 +374,6 @@ static void in_compile_pad(in_Pad *p) {
 #undef PICK
     P->has_override = o != NULL;
     in_resolve_labels(p);
-    static const SDL_GamepadButton POS[4] = {SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_SOUTH,
-                                             SDL_GAMEPAD_BUTTON_NORTH, SDL_GAMEPAD_BUTTON_WEST};
     char err[128];
     for (int a = 0; a < IN_ACTION_COUNT; a++) {
         const char *t = o && o->bind[a][0] ? o->bind[a] : d->bind[a];
@@ -373,7 +383,7 @@ static void in_compile_pad(in_Pad *p) {
                 in_Elem *e = &P->bind[a].a[i].e[k];
                 if (e->kind == EL_AUTO) {
                     e->kind = EL_BTN;
-                    e->idx = (int16_t)(P->layout == IN_LAYOUT_LABELS ? p->label_btn[a] : POS[a]);
+                    e->idx = (int16_t)in_face(p, a);
                 } else if (e->kind == EL_LABEL) {
                     e->kind = EL_BTN;
                     e->idx = (int16_t)p->label_btn[e->idx];
@@ -586,6 +596,28 @@ static void in_capture(const char *name, uint32_t id) {
     snprintf(in_cap_name, sizeof in_cap_name, "%s", name);
     in_cap_id = id;
     in_cap_new = 1;
+}
+
+uint32_t input_active_pad(char *name, size_t size) {
+    pthread_mutex_lock(&in_mu);
+    in_Pad *p = in_find_pad(in_active_id);
+    uint32_t id = p ? p->id : 0;
+    if (name && size) snprintf(name, size, "%s", p ? p->name : "");
+    pthread_mutex_unlock(&in_mu);
+    return id;
+}
+
+int input_menu_button(uint32_t id, int button) {
+    pthread_mutex_lock(&in_mu);
+    in_Pad *p = in_find_pad(id);
+    if (p) for (int a = IN_A; a <= IN_Y; ++a) {
+        if ((int)in_face(p, a) == button) {
+            button = in_xbox_face[a];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&in_mu);
+    return button;
 }
 
 int input_pad_count(void) {
@@ -1187,8 +1219,8 @@ static int in_parse_file(const char *path, InputConfig *c) {
             in_err_add("line %d: unknown action \"%s\"", ln, k), bad++;
         } else if (!strcasecmp(k, "name") && prof != &c->pad) {
             snprintf(prof->name, sizeof prof->name, "%s", v);
-        } else if (!strcasecmp(k, "layout") && (!strcasecmp(v, "positional") || !strcasecmp(v, "labels"))) {
-            prof->layout = !strcasecmp(v, "labels") ? IN_LAYOUT_LABELS : IN_LAYOUT_POSITIONAL;
+        } else if (!strcasecmp(k, "layout") && (!strcasecmp(v, "positional") || !strcasecmp(v, "labels") || !strcasecmp(v, "xbox"))) {
+            prof->layout = !strcasecmp(v, "xbox") ? IN_LAYOUT_XBOX : !strcasecmp(v, "labels") ? IN_LAYOUT_LABELS : IN_LAYOUT_POSITIONAL;
         } else if (!strcasecmp(k, "circle_pad") && (n = in_parse_stick(v)) >= 0) {
             prof->circle_pad = n;
         } else if (!strcasecmp(k, "c_stick") && (n = in_parse_stick(v)) >= 0) {
@@ -1266,7 +1298,7 @@ static int in_mkdirs(const char *file) {
 static const char *in_stick_str(int s) { return s == IN_STICK_LEFT ? "left" : s == IN_STICK_RIGHT ? "right" : "none"; }
 
 static void in_write_profile(FILE *f, const InputPadProfile *p, int is_default) {
-    if (p->layout != IN_UNSET) fprintf(f, "layout = %s\n", p->layout == IN_LAYOUT_LABELS ? "labels" : "positional");
+    if (p->layout != IN_UNSET) fprintf(f, "layout = %s\n", p->layout == IN_LAYOUT_XBOX ? "xbox" : p->layout == IN_LAYOUT_LABELS ? "labels" : "positional");
     if (p->circle_pad != IN_UNSET) fprintf(f, "circle_pad = %s\n", in_stick_str(p->circle_pad));
     if (p->c_stick != IN_UNSET) fprintf(f, "c_stick = %s\n", in_stick_str(p->c_stick));
     if (p->stick_deadzone != IN_UNSET) fprintf(f, "stick_deadzone = %d\n", p->stick_deadzone);

@@ -31,10 +31,19 @@
 #endif
 
 static const struct { uintptr_t base; size_t size; } AREA[PMEM_COUNT] = {
+#ifdef ALBW_ARM64_LAYOUT
+    /* Leave ART's 0x14000000..0x24000000 main space and its boot mappings free.
+     * These disjoint low regions also leave 0x2c000000 free for relocated VRAM. */
+    [PMEM_HEAP] = {0x10000000u, 0x04000000u},
+    [PMEM_DEVICE] = {0x24000000u, 0x04000000u},
+    [PMEM_ARENA] = {0x44000000u, 0x10000000u},
+    [PMEM_STACKS] = {0x28000000u, 0x04000000u},
+#else
     [PMEM_HEAP] = {0x40000000u, 0x04000000u},
     [PMEM_DEVICE] = {0x44000000u, 0x04000000u},
     [PMEM_ARENA] = {0x48000000u, 0x10000000u},
     [PMEM_STACKS] = {0x58000000u, 0x04000000u},
+#endif
 };
 static uint8_t *g_base[PMEM_COUNT];
 static int g_fixed = -1;
@@ -56,6 +65,10 @@ void pmem_init(void) {
             if (!p) runtime_fatal("pmem: cannot map %#zx bytes", AREA[i].size);
         }
         g_base[i] = p;
+#ifdef ALBW_ARM64_LAYOUT
+        fprintf(stderr, "pmem: ARM64 area %d at %p (+%#zx)%s\n", i, p, AREA[i].size,
+                p == (void *)AREA[i].base ? " (fixed)" : " (fallback)");
+#endif
     }
 }
 

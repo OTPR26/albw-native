@@ -169,6 +169,8 @@ typedef struct {
 
 void layout_defaults(LayoutConfig *c);
 void layout_compute(const LayoutConfig *c, int ww, int wh, Layout *out);
+/* Apply only to the automatic file picker, after single-screen layout. */
+void layout_file_select(Layout *l);
 
 /* Separate windows: the layout of the window that shows only `screen` (letterboxed, centred,
  * integer_scale respected), so layout_to_screen / layout_rect_ndc work on it as on the joined one. */

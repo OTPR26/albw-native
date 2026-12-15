@@ -27,6 +27,7 @@ import re
 import shutil
 import subprocess
 import sys
+import platform
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # noqa: E402
 from albw_jobs import albw_jobs  # noqa: E402
 import pmf_call_fix  # noqa: E402
@@ -46,11 +47,13 @@ ARM_FLAGS = ["-march=armv8-a", "-mfpu=neon-fp-armv8", "-mfloat-abi=hard", "-fsig
 # or pcs("aapcs") declarations (SDL, OpenGL). ARMv8 in AArch32: every Android device that runs 32-bit apps.
 NDK = os.environ.get("ANDROID_NDK_HOME") or os.path.join(os.path.expanduser("~"), "Android", "Sdk", "ndk", "30.0.14904198")
 ANDROID_API = "24"
-_NDK_SYSROOT = os.path.join(NDK, "toolchains", "llvm", "prebuilt", "linux-x86_64", "sysroot")
+_NDK_HOST = "darwin-x86_64" if platform.system() == "Darwin" else "linux-x86_64"
+_NDK_SYSROOT = os.path.join(NDK, "toolchains", "llvm", "prebuilt", _NDK_HOST, "sysroot")
 ANDROID_TARGET = "armv7a-linux-gnueabihf"
 ANDROID_FLAGS = ["-march=armv8-a", "-mfpu=neon-fp-armv8", "-mfloat-abi=hard", "-fsigned-char", "-ffp-contract=off",
                  "-fPIC", "-femulated-tls", "-D__ANDROID__", "-D__ANDROID_API__=" + ANDROID_API, "-D__ANDROID_MIN_SDK_VERSION__=" + ANDROID_API,
                  "--sysroot=" + _NDK_SYSROOT, "-isystem", os.path.join(_NDK_SYSROOT, "usr", "include", "arm-linux-androideabi")]
+ARM64_BRIDGE = None
 ARCH64 = False  # --arch x86_64 (build/decomp64): low-4GB mode, see native/64BIT.md
 COMPAT = os.path.join(ROOT, "native", "albw_native.h")
 
@@ -838,9 +841,36 @@ def static_init(obj):
     return None
 
 
+def run_compile(cmd):
+    """Keep the ARM32 frontend layout, then emit native AArch64 instructions."""
+    if ARM64_BRIDGE is None:
+        return subprocess.run(cmd, capture_output=True, text=True)
+    output = cmd[cmd.index("-o") + 1]
+    front, lowered = output + ".arm32.ll", output + ".arm64.ll"
+    front_cmd = [x for x in cmd if x != "-c"]
+    front_cmd[front_cmd.index("-o") + 1] = front
+    front_cmd += ["-S", "-emit-llvm"]
+    try:
+        for command in (front_cmd, [ARM64_BRIDGE, front, lowered],
+                        ["llc", "-relocation-model=pic", "-filetype=obj", "--function-sections", "--data-sections", "--emulated-tls", lowered, "-o", output]):
+            r = subprocess.run(command, capture_output=True, text=True)
+            if r.returncode:
+                return r
+        return r
+    finally:
+        for path in (front, lowered):
+            if path == front and os.environ.get("ALBW_ARM64_KEEP_IR") == "1":
+                continue
+            if os.path.exists(path):
+                os.remove(path)
+
+
 def build_one(job):
     path, addrs, decomp_flags = job
     src = os.path.join(OUT, path)
+    if ARM64_BRIDGE:
+        from arm64.source_fixes import fix_source
+        fix_source(src)  # integer-register player-state flag; see tools/armpatch.py
     obj = os.path.join(OUT, "obj", path + ".o")
     fin = os.path.join(OUT, "obj", path + ".final.o")
     os.makedirs(os.path.dirname(obj), exist_ok=True)
@@ -871,6 +901,8 @@ def build_one(job):
     lay_file = fin + ".layout64"
     layout = []
     stale = not (os.path.exists(fin) and os.path.getmtime(fin) >= os.path.getmtime(src))
+    if ARM64_BRIDGE and os.environ.get("ALBW_ARM64_FORCE_REBUILD") == "1":
+        stale = True
     if cpp and pmf_call_fix.applies(path):
         # pointer-to-member calls -> ALBW_PMF_CALL (the game's PMFs are ARM-ABI, tools/pmf_call_fix.py):
         # rewritten in place (only when the text holds one, so a clean tree rebuilds nothing); an
@@ -891,7 +923,7 @@ def build_one(job):
             if new_text != text:
                 with open(src, "w") as fh:
                     fh.write(new_text)
-        r = subprocess.run(cmd + ["-o", obj, src], capture_output=True, text=True)
+        r = run_compile(cmd + ["-o", obj, src])
         for _ in range(8):  # 64-bit: symbol addresses stored into 4-byte pointers (tools/ptr32.py)
             bad = set(RE_BAD_CONST.findall(r.stderr)) if ARCH64 and r.returncode else set()
             if not bad:
@@ -901,7 +933,7 @@ def build_one(job):
                 text = launder_symbol(text, sym)
             with open(src, "w") as fh:
                 fh.write(text)
-            r = subprocess.run(cmd + ["-o", obj, src], capture_output=True, text=True)
+            r = run_compile(cmd + ["-o", obj, src])
         for _ in range(8):
             # a call whose argument count disagrees with the callee's (ARM-evidence) prototype:
             # the Ghidra text and the signature table differ. Keep the source compiling with an
@@ -917,7 +949,7 @@ def build_one(job):
                 break
             with open(src, "w") as fh:
                 fh.write(new_text)
-            r = subprocess.run(cmd + ["-o", obj, src], capture_output=True, text=True)
+            r = run_compile(cmd + ["-o", obj, src])
         # Until no progress (each pass sees the -ferror-limit=3 errors; capped): a fresh conversion of
         # a large function (001EA96C: 320 sites) needs ~110 passes - with a fixed 8 it only built
         # after many builds had rewritten the file in place (BOOT_LOG 120)
@@ -933,7 +965,7 @@ def build_one(job):
                 break
             with open(src, "w") as fh:
                 fh.write(new_text)
-            r = subprocess.run(cmd + ["-o", obj, src], capture_output=True, text=True)
+            r = run_compile(cmd + ["-o", obj, src])
         if not r.returncode and not cpp and fconv_enabled() and "/ghidra_fallback/" in src:
             # implicit float<->int conversions are Ghidra COPYs between a float and an int-typed
             # variable / pool word: make them bit copies (whole build: 1647 sites in 471 files)
@@ -946,7 +978,7 @@ def build_one(job):
             if new_text != text:
                 with open(src, "w") as fh:
                     fh.write(new_text)
-                r = subprocess.run(cmd + ["-o", obj, src], capture_output=True, text=True)
+                r = run_compile(cmd + ["-o", obj, src])
         if r.returncode:
             err = next((l for l in r.stderr.splitlines() if "error:" in l or "error in backend" in l), r.stderr[:200])
             return {"path": path, "addrs": addrs, "ok": False, "error": err.split("error:", 1)[-1].strip()}
@@ -1382,17 +1414,25 @@ def main():
     ap.add_argument("--snapshot", default="",
                     help="build from a source snapshot (tools/export_snapshot.py: decomp/), no Ghidra dump or decomp repo; "
                          "with --arch x86_64, <snapshot>/ghidra_alt/<ADDR>.c replaces a layout-critical matched source")
-    ap.add_argument("--arch", choices=("x86", "x86_64", "armhf", "android"), default="x86",
+    ap.add_argument("--arch", choices=("x86", "x86_64", "armhf", "android", "android-arm64"), default="x86",
                     help="x86 = 32-bit intermediate build; x86_64 = the release target (tracks 64-bit health). "
-                         "armhf = 32-bit ARM Linux (build/decomp-armhf); android = 32-bit ARM Android (build/decomp-android)")
+                         "armhf = 32-bit ARM Linux (build/decomp-armhf); android = 32-bit ARM Android (build/decomp-android); "
+                         "android-arm64 = experimental native AArch64 with ARM32 game layouts")
     a = ap.parse_args()
-    global OUT, TARGET, CTORS, ARCH64, FPFLAGS
+    global OUT, TARGET, CTORS, ARCH64, FPFLAGS, ARM64_BRIDGE
     if a.arch == "armhf":
         OUT, TARGET, FPFLAGS = os.path.join(ROOT, "build", "decomp-armhf"), "armv7a-linux-gnueabihf", ARM_FLAGS
         os.environ["ALBW_ARCH"] = "armhf"
     if a.arch == "android":
         OUT, TARGET, FPFLAGS = os.path.join(ROOT, "build", "decomp-android"), ANDROID_TARGET, ANDROID_FLAGS
         os.environ["ALBW_ARCH"] = "android"
+    if a.arch == "android-arm64":
+        from pathlib import Path
+        from arm64.compile import build_bridge
+        ARM64_BRIDGE = str(build_bridge(Path(shutil.which("clang")).parent,
+                                       Path(ROOT) / "build" / "arm64-tools"))
+        OUT, TARGET, FPFLAGS = os.path.join(ROOT, "build", "decomp-android-arm64"), ANDROID_TARGET, ANDROID_FLAGS
+        os.environ["ALBW_ARCH"] = "android-arm64"
     if a.arch == "x86_64":
         OUT, TARGET, ARCH64 = os.path.join(ROOT, "build", "decomp64"), "x86_64-linux-gnu", True
         os.environ["ALBW_ARCH"] = "x86_64"  # gen_stubs.system_symbols(): 64-bit libraries

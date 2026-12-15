@@ -20,6 +20,21 @@ import org.libsdl.app.SDLActivity;
  *    for the bottom screen. */
 public class ALBWActivity extends SDLActivity {
     private SecondScreen second;
+    private TextureFolder textures;
+
+    public void albwChooseTextures() { textures.choose(); }
+    public int albwPrepareTextures() { return textures.prepare(); }
+    public int albwOpenTexture(String name) { return textures.open(name); }
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        if (request != TextureFolder.REQUEST) {
+            super.onActivityResult(request, result, data);
+            return;
+        }
+        if (result == RESULT_OK && data != null && data.getData() != null)
+            textures.select(data.getData());
+    }
 
     static native void albwBottomSurface(Surface surface);
     static native void albwBottomTouch(int down, int x, int y, int w, int h);
@@ -31,6 +46,7 @@ public class ALBWActivity extends SDLActivity {
 
     @Override
     protected void onCreate(Bundle state) {
+        textures = new TextureFolder(this);
         super.onCreate(state);
         if (Build.VERSION.SDK_INT >= 30) {
             Display d = getDisplay();

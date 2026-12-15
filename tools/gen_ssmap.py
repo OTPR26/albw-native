@@ -42,7 +42,7 @@ def lld_ranges(lines):
     input section ("<object>:(<section>)") and symbol in columns indented by 0, 8 and 16."""
     out_sec, ranges, albw_data = None, [], None
     for line in lines[1:]:
-        m = re.match(r"^([0-9a-f]+) +[0-9a-f]+ +([0-9a-f]+) +\d+ (.*)$", line)
+        m = re.match(r"^\s*([0-9a-f]+) +[0-9a-f]+ +([0-9a-f]+) +\d+ (.*)$", line)
         if not m:
             continue
         addr, size, rest = int(m.group(1), 16), int(m.group(2), 16), m.group(3)
@@ -123,6 +123,8 @@ def main():
         if not (sec.startswith(".data") or sec.startswith(".bss") or sec in (".albw_rw", ".albw_zi") or sec == "COMMON"):
             continue
         obj = obj.replace("\\", "/")
+        if os.path.isabs(obj):
+            obj = os.path.relpath(obj, os.path.dirname(os.path.dirname(os.path.abspath(__file__)))).replace("\\", "/")
         if not obj.startswith("build/") or any(re.search(p, "/" + obj) for p in EXCLUDE):
             continue
         ranges.append([addr, size, os.path.basename(obj)])

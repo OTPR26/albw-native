@@ -19,7 +19,11 @@
 #endif
 
 #define GAME_BASE 0x60000000u
+#ifdef __aarch64__
+#define GAME_SPAN 0x10000000u
+#else
 #define GAME_SPAN 0x02000000u   /* 32 MiB: the library's segments end below 0x61500000 */
+#endif
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "albw", __VA_ARGS__)
 
@@ -85,7 +89,21 @@ int SDL_main(int argc, char **argv) {
             GAME_BASE + GAME_SPAN, p == MAP_FAILED ? strerror(errno) : "another address");
         if (p != MAP_FAILED) munmap(p, GAME_SPAN);
     }
+#ifdef __aarch64__
+    /* Every game pointer is four bytes even though its instructions are ARM64.
+     * A high-address fallback would truncate them: fail before entering the game. */
+    if (!h) {
+        LOG("boot: ARM64 game requires the reserved low-address library mapping");
+        return 1;
+    }
+    int (*init)(void) = (int (*)(void))dlsym(h, "albw_arm64_init");
+    if (!init || init()) {
+        LOG("boot: ARM64 game pointer initialization failed");
+        return 1;
+    }
+#else
     if (!h) h = dlopen("libmain.so", RTLD_NOW);
+#endif
     if (!h) {
         LOG("boot: libmain.so: %s", dlerror());
         return 1;

@@ -129,12 +129,23 @@ static void report(int fd, int sig, siginfo_t *si, void *uc_v) {
 #elif defined(__x86_64__)
     if (uc_v) pc = (uintptr_t)((ucontext_t *)uc_v)->uc_mcontext.gregs[REG_RIP];
     if (uc_v) sp = (uintptr_t)((ucontext_t *)uc_v)->uc_mcontext.gregs[REG_RSP];
+#elif defined(__aarch64__)
+    if (uc_v) pc = (uintptr_t)((ucontext_t *)uc_v)->uc_mcontext.pc;
+    if (uc_v) sp = (uintptr_t)((ucontext_t *)uc_v)->uc_mcontext.sp;
 #elif defined(__arm__)
     if (uc_v) pc = (uintptr_t)((ucontext_t *)uc_v)->uc_mcontext.arm_pc;
     if (uc_v) sp = (uintptr_t)((ucontext_t *)uc_v)->uc_mcontext.arm_sp;
 #endif
     put(fd, "  pc ");
     put_hex(fd, pc);
+    put(fd, "  sp ");
+    put_hex(fd, sp);
+#if defined(__aarch64__)
+    if (uc_v) {
+        put(fd, "  lr ");
+        put_hex(fd, ((ucontext_t *)uc_v)->uc_mcontext.regs[30]);
+    }
+#endif
     put(fd, "  frame ");
     put_dec(fd, g_plat_frames);
     put(fd, "\n");
@@ -151,10 +162,14 @@ static void report(int fd, int sig, siginfo_t *si, void *uc_v) {
         int m = sp ? maps_lookup(sp, &perm, &end) : 0;
         /* sp inside a readable mapping (maps_lookup: lo <= sp < end), or unknown (no /proc): read it, as before */
         int sp_ok = m == 1 ? (perm & 4) && end - sp >= sizeof(void *) : m < 0 && sp;
-#if defined(__arm__)
+#if defined(__arm__) || defined(__aarch64__)
         /* ARM: a call leaves the return address in lr, not on the stack */
         put(fd, "  return address lr (the caller):\n  ");
+#if defined(__aarch64__)
+        void *ra = (void *)((ucontext_t *)uc_v)->uc_mcontext.regs[30];
+#else
         void *ra = (void *)((ucontext_t *)uc_v)->uc_mcontext.arm_lr;
+#endif
         backtrace_symbols_fd(&ra, 1, fd);
         (void)sp_ok;
 #else
@@ -299,8 +314,12 @@ void runtime_install_crash_handler(void) {
 uintptr_t albw_code_lo, albw_code_hi;
 static int code_range_cb(struct dl_phdr_info *info, size_t size, void *data) {
     (void)size; (void)data;
+#if defined(ALBW_ARM64_LAYOUT)
+    if (!info->dlpi_name || !strstr(info->dlpi_name, "/libmain.so")) return 0;
+#else
     if (info->dlpi_name && info->dlpi_name[0])   /* the main program comes first, with no name */
         return 0;
+#endif
     for (int i = 0; i < info->dlpi_phnum; i++) {
         const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
         if (ph->p_type == PT_LOAD && (ph->p_flags & PF_X)) {

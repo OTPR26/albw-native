@@ -1,0 +1,83 @@
+# Experimental Android ARM64 port
+
+This is a native AArch64 build that preserves the original game's ARM32 data
+layouts. It does not execute ARM32 instructions and does not require Android's
+32-bit app support.
+
+The game is compiled to LLVM IR using the ARM32 frontend, so C++ objects, vtables,
+arrays, `long`, and pointers keep their original sizes. `layout_bridge.cpp`
+remaps game pointers into LLVM's 4-byte pointer address space and emits AArch64
+instructions. It checks type sizes and alignments, lowers memory and atomic
+operations through physical pointers, and initializes address-bearing data at
+startup instead of requesting unsupported dynamic ABS32 relocations.
+
+Physical stack allocations stay in the machine pointer address space; game code
+receives a narrowed pointer to the low stack. This avoids an AArch64 backend
+mis-selection for direct 32-bit-address-space allocas.
+
+Every load/store uses a physical (address-space-zero) address. Leaving a
+four-byte-address-space operand on AArch64 memory operations can mis-select
+pointer values and widen adjacent byte stores beyond the original object. The
+regression suite checks the actual 0x88-byte constructor that exposed the
+allocator-header overwrite.
+
+Pointer arguments cross call boundaries as physical LP64 addresses, explicitly
+zero-extended from their four-byte game values. This also applies to variadic
+arguments: a cast from a packed 64-bit pair must discard the upper word before
+calling a native SDK replacement. The hardware formatting test includes this
+case.
+
+The platform, renderer, audio, and SDK replacements use the Android LP64 ABI.
+Game pointer fields in those modules use `ALBW_GP`. The three handwritten
+variadic formatting overrides also use LP64 compilation, so `va_list` has the
+Android ARM64 layout; their game objects already use explicit four-byte fields. Code, game data, game heaps,
+VRAM, and game-thread stacks must stay below 2 GiB. The bootstrap refuses a
+high-address library fallback; the allocator searches without overwriting
+existing mappings.
+
+## Build
+
+Use LLVM 22 or newer with its development headers, clang++, llvm-config, llc,
+llvm-nm and llvm-objcopy, plus Python, CMake, Ninja, JDK, Android SDK and NDK.
+The LLVM frontend, IR bridge, and backend must use the same major version.
+
+```sh
+export PATH=/path/to/llvm/bin:$PATH
+export ALBW_LLVM_BIN=/path/to/llvm/bin
+export ANDROID_HOME=/path/to/Android/sdk
+export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/<version>"
+export JAVA_HOME=/path/to/jdk
+export PATH="$JAVA_HOME/bin:$PATH"
+
+python3 tools/extract_code.py /path/to/your/decrypted-european-game.cci
+python3 tools/build_decomp.py --snapshot decomp --arch android-arm64
+ALBW_ANDROID_ABI=arm64-v8a packaging/android/build_apk.sh
+```
+
+The normal 32-bit Android build remains the default. ARM64 output is separate:
+`build/decomp-android-arm64`, `build/arm64`, and
+`build/ALBW-native-arm64-v8a.apk`. `ALBW_APK_KEYSTORE` selects the signing key;
+keep the same key for subsequent updates.
+
+`ALBW_ARM64_RETRY=1 python3 tools/arm64/link.py` reuses existing native objects
+when retrying a failed link. Use `ALBW_ARM64_FORCE_REBUILD=1` for the decompilation
+build after changing the layout bridge or backend options. Omit the native retry switch after changing compiler options,
+headers, or the layout bridge. `--native-only` compiles just the native layer.
+
+## ROM-free hardware tests
+
+```sh
+python3 tools/arm64/test.py --ndk "$ANDROID_NDK_HOME" --serial <adb-device-serial>
+```
+
+The tests cover the exact constructor boundary overrun, native variadic
+formatting, the actual actor-factory constructor that exposed the first
+startup stack-address bug, C++ virtual calls and four-byte pointer fields, generated data
+relocations, large memory operations, atomics, return-address intrinsics, the
+runtime's context save/jump and alternate-stack code, and low-address mappings
+and thread stacks. Run `python3 tools/arm64/map_test.py` to verify save-state range parsing. Test files staged on the device are removed afterward.
+
+Passing these tests is not evidence that the whole game works. Gameplay,
+controller/rumble behavior, ordinary saves and same-build save states require
+separate validation with the European ROM. A US ROM is not compatible with this
+project's current address map.

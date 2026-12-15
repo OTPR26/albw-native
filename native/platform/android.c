@@ -11,6 +11,7 @@
 #ifdef ALBW_ANDROID
 #include <SDL3/SDL.h>
 #include <android/log.h>
+#include <jni.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
@@ -21,6 +22,34 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unwind.h>
+
+/* The Android folder picker grants read access to the selected Azahar tree.
+ * The decoder worker owns each detached descriptor returned by Java. */
+static int texture_call(const char *method, const char *signature, const char *name) {
+    JNIEnv *env = SDL_GetAndroidJNIEnv();
+    if (!env || (*env)->PushLocalFrame(env, 8) < 0) return -1;
+    jobject activity = SDL_GetAndroidActivity();
+    jclass cls = activity ? (*env)->GetObjectClass(env, activity) : NULL;
+    jmethodID mid = cls ? (*env)->GetMethodID(env, cls, method, signature) : NULL;
+    int result = -1;
+    if (mid && name) {
+        jstring key = (*env)->NewStringUTF(env, name);
+        if (key) result = (*env)->CallIntMethod(env, activity, mid, key);
+    } else if (mid && !strcmp(signature, "()V")) {
+        (*env)->CallVoidMethod(env, activity, mid);
+        result = 0;
+    } else if (mid) result = (*env)->CallIntMethod(env, activity, mid);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        fprintf(stderr, "texpack: Android call %s failed\n", method);
+        result = -1;
+    }
+    (*env)->PopLocalFrame(env, NULL);
+    return result;
+}
+int albw_choose_textures(void) { return texture_call("albwChooseTextures", "()V", NULL); }
+int albw_prepare_textures(void) { return texture_call("albwPrepareTextures", "()I", NULL); }
+int albw_open_texture(const char *name) { return texture_call("albwOpenTexture", "(Ljava/lang/String;)I", name); }
 
 static char g_base[1024];
 

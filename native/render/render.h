@@ -355,6 +355,7 @@ int render_draw_bind(void);
 void render_draw_done(void);
 /* inside bind / done: draw this one `units` of polygon offset further back (neighbour terrain) */
 void render_draw_behind(float units);
+void render_draw_scroll_land(void);
 
 /* ------------------------------------------------------------------ debugging / tests */
 
