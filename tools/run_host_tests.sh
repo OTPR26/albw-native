@@ -105,6 +105,8 @@ suite_scripts_and_metadata() {
               packaging/appimage/albw-update.sh tools/tests/appimage_update_test.sh; do
         bash -n "$sh" || return 1
     done
+    # gen_ssmap.py on an lld (ARM64) map: padded rows and absolute object paths keep the save ranges
+    python3 tools/arm64/map_test.py || return 1
     # platform.c (and the files it #includes) builds without the renderer (native/assets/build.sh's viewer): every
     # render/interp.c entry point it calls needs a weak default body there (AGENTS.md section 1), not a bare declaration
     local fn missing=0
