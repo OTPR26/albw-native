@@ -32,6 +32,12 @@ FLAGS = ['-std=gnu11', '-fms-extensions', '-O2', '-g', '-fPIC', '-femulated-tls'
          '-I', str(ROOT / 'native/include'), '-I', str(SDL / 'include'), *EXTRA]
 
 
+def code_bin():
+    # the game-code image, chosen as tools/link.sh and build_decomp.py choose it
+    p = Path(os.environ.get('ALBW_CODE_BIN') or ROOT / 'build/rom/eu_code.bin')
+    return p if p.is_file() else ROOT.parent / 'albw-decomp-ai/rom/eu_code.bin'
+
+
 def run(args, **kw):
     return subprocess.run([str(a) for a in args], check=True, **kw)
 
@@ -144,7 +150,7 @@ def main():
     addr_taken.write_text('\n'.join(sorted(taken)) + '\n')
     data = B / 'gamedata.s'
     run([sys.executable, 'tools/gen_data.py', '--addr-taken', addr_taken,
-         '--code', ROOT / 'build/rom/eu_code.bin', '--report', D / 'report.json',
+         '--code', code_bin(), '--report', D / 'report.json',
          '--map', ROOT / 'decomp/eu_usa_map.json', '--extra', syms, '--out', data])
     data.write_text(rewrite(data.read_text()))
     dataobj = B / 'gamedata.o'

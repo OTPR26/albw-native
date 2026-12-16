@@ -25,7 +25,8 @@ fi
 # through pcs("aapcs") declarations (SDL: SDLCALL, OpenGL: GLPCS in platform/gl.h) and, for the C
 # library's float functions, tools/hf_thunks.py. Position-independent, OpenGL ES 3.2.
 NDK=${ANDROID_NDK_HOME:-$HOME/Android/Sdk/ndk/30.0.14904198}
-NDK_SYSROOT=$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot
+NDK_HOST=linux-x86_64; [[ $(uname -s) == Darwin ]] && NDK_HOST=darwin-x86_64   # as build_apk.sh
+NDK_SYSROOT=$NDK/toolchains/llvm/prebuilt/$NDK_HOST/sysroot
 ANDROID_TRIPLE=armv7a-linux-androideabi24
 if [[ $ARCH == android ]]; then
     FPFLAGS=(-march=armv8-a -mfpu=neon-fp-armv8 -mfloat-abi=hard -fsigned-char -ffp-contract=off -fPIC -femulated-tls)
@@ -302,7 +303,7 @@ if [[ $ARCH == android ]]; then
     clang "${ASFLAGS[@]}" -c $B/hf_thunks.s -o $B/native/hf_thunks.o
     # at a fixed address (--image-base; packaging/android/boot.c reserves it and loads the library
     # there): pointers into the game's code and data keep their values across runs (save states)
-    $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang --target=$ANDROID_TRIPLE --sysroot=$NDK_SYSROOT -fuse-ld=lld -shared \
+    $NDK/toolchains/llvm/prebuilt/$NDK_HOST/bin/clang --target=$ANDROID_TRIPLE --sysroot=$NDK_SYSROOT -fuse-ld=lld -shared \
         -Wl,-Bsymbolic -Wl,-soname,libmain.so -Wl,-z,max-page-size=16384 -Wl,--image-base=0x60000000 -Wl,--build-id=sha1 \
         -o $OUT "${NATIVE[@]}" $B/native/stubs.o $B/albw_game.o $B/native/hf_thunks.o $SDL -lm -lz -llog -landroid -lEGL -ldl \
         $(cat $B/hf_wrap.txt) "${NAMES[@]}" -Wl,-Map=$OUT.map
@@ -369,7 +370,7 @@ fi
 # no definition is fine: inlined helpers, other-platform code and older builds' functions stay listed
 # so their save states keep converting. Skip with ALBW_NO_NEVER_BLOCKS_CHECK=1.
 NM=$(command -v llvm-nm || true)
-[[ -z "$NM" && -x $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm ]] && NM=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm
+[[ -z "$NM" && -x $NDK/toolchains/llvm/prebuilt/$NDK_HOST/bin/llvm-nm ]] && NM=$NDK/toolchains/llvm/prebuilt/$NDK_HOST/bin/llvm-nm
 if [[ "${ALBW_NO_NEVER_BLOCKS_CHECK:-0}" == 1 ]]; then
     echo "link: never_blocks check skipped (ALBW_NO_NEVER_BLOCKS_CHECK=1)" >&2
 elif [[ -z "$NM" ]]; then
