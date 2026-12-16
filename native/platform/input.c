@@ -607,7 +607,7 @@ uint32_t input_active_pad(char *name, size_t size) {
     return id;
 }
 
-int input_menu_button(uint32_t id, int button) {
+static int in_menu_face(uint32_t id, int button) {
     pthread_mutex_lock(&in_mu);
     in_Pad *p = in_find_pad(id);
     if (p) for (int a = IN_A; a <= IN_Y; ++a) {
@@ -618,6 +618,18 @@ int input_menu_button(uint32_t id, int button) {
     }
     pthread_mutex_unlock(&in_mu);
     return button;
+}
+
+int input_menu_button(uint32_t id, int button) {
+#ifdef ALBW_ANDROID
+    return in_menu_face(id, button);
+#else
+    /* Desktop: south accepts and east cancels whatever the layout, as the menu legends
+     * ("A Activate", "A Restart   B Cancel") and the zoom preview (platform.c) assume. */
+    (void)in_menu_face;
+    (void)id;
+    return button;
+#endif
 }
 
 int input_pad_count(void) {

@@ -552,7 +552,14 @@ static void test_face_layouts(void) {
         CHECK(input_set_config(&cfg) == 0);
         for (int a = 0; a < 4; ++a) {
             int button = face[layout == IN_LAYOUT_POSITIONAL ? a : (a ^ 1)];
+            CHECK(in_menu_face(MOCK_PAD_ID, button) == face[a ^ 1]);
+#ifdef ALBW_ANDROID
             CHECK(input_menu_button(MOCK_PAD_ID, button) == face[a ^ 1]);
+#else
+            /* Desktop menus keep SDL's physical meaning (south accepts, east cancels), as the
+             * on-screen legends say: the layout setting only changes the game's A/B/X/Y. */
+            CHECK(input_menu_button(MOCK_PAD_ID, button) == button);
+#endif
             ev.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
             ev.gbutton.which = MOCK_PAD_ID;
             ev.gbutton.button = button;

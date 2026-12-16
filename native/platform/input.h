@@ -182,6 +182,7 @@ int input_init(void);                                   /* after SDL_Init(SDL_IN
 void input_shutdown(void);
 void input_handle_event(const union SDL_Event *e);      /* every event plat_poll() receives */
 /* Convert physical face buttons to menu actions (south confirms, east cancels).
+ * Android: follows the controller's A/B/X/Y layout. Desktop: returns `button` unchanged.
  * Leave capture events in their original physical coordinates. */
 int input_menu_button(uint32_t id, int button);
 uint32_t input_active_pad(char *name, size_t size);
