@@ -527,6 +527,9 @@ suite_render_standalone() {
             clang -m64 -std=gnu11 -O1 -Wall -Wextra -Werror native/runtime/test/field_scroll_test.c \
                 -lm -o "$TMP/field_scroll_test" || return 1
             "$TMP/field_scroll_test" || return 1
+            clang -m64 -std=gnu11 -O1 -Wall -Wextra -Werror native/runtime/test/pmem_slot_test.c \
+                -o "$TMP/pmem_slot_test" || return 1
+            "$TMP/pmem_slot_test" || return 1
         fi
         clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror -fno-strict-aliasing \
             native/render/spec_key.c native/render/test/spec_key_test.c -lm -o "$TMP/spec_key_test$m" || return 1

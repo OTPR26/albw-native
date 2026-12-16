@@ -54,7 +54,13 @@ enum { PMEM_HEAP, PMEM_DEVICE, PMEM_ARENA, PMEM_STACKS, PMEM_COUNT };
 void pmem_init(void);                       /* first thing in main */
 int pmem_fixed(void);                       /* all areas at their fixed addresses */
 void *pmem_area(int area, size_t *size);    /* reserved (PROT_NONE) area base */
+#ifdef ALBW_ARM64_LAYOUT
+/* bionic's pthread_attr_setstack needs a page-aligned stack base and size; Android pages are up to
+ * 16 KiB (Android 15+ devices booted in 16 KiB mode), so the stack starts on a 16 KiB boundary */
+#define PMEM_SLOT_DATA 0x4000u
+#else
 #define PMEM_SLOT_DATA 0x1000u
+#endif
 int pmem_stack_slots(void);
 void *pmem_stack_slot(int slot, void **lo, void **data);  /* stack top of a thread slot (NULL: none) */
 void *pmem_alloc(size_t n);

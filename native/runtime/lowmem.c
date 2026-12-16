@@ -65,8 +65,8 @@ int albw_thread_create_low(pthread_t *out, const pthread_attr_t *attr_in, void *
     uint8_t *m = albw_low_map(stack_size + guard, PROT_READ | PROT_WRITE, MAP_NORESERVE);
     if (!m) return ENOMEM;
     mprotect(m, guard, PROT_NONE);  /* stack overflow guard below the stack */
-    pthread_attr_setstack(&attr, m + guard, stack_size);
-    int r = pthread_create(out, &attr, fn, arg);
+    int r = pthread_attr_setstack(&attr, m + guard, stack_size);   /* EINVAL: not page-aligned */
+    if (!r) r = pthread_create(out, &attr, fn, arg);
     if (!attr_in) pthread_attr_destroy(&attr);
     if (r) munmap(m, stack_size + guard);
     return r;  /* the stack of a detached thread stays mapped after it exits (few threads) */
@@ -95,7 +95,8 @@ int albw_run_on_low_stack(int (*fn)(void *), void *arg, size_t stack_size) {
     struct LowRun r = {fn, arg, 0};
     pthread_attr_t attr;
     pthread_attr_init(&attr);
-    pthread_attr_setstack(&attr, lo, (size_t)(top - (uint8_t *)lo));
+    if (pthread_attr_setstack(&attr, lo, (size_t)(top - (uint8_t *)lo)))   /* bionic: page-aligned only */
+        runtime_fatal("main stack: fixed stack slot %p is not page-aligned", lo);
     pthread_t t;
     if (pthread_create(&t, &attr, low_thread, &r)) runtime_fatal("main stack: thread not created");
     pthread_attr_destroy(&attr);

@@ -1786,7 +1786,8 @@ static int slot_thread_create(pthread_t *pt, void *(*fn)(void *), void *arg, int
     void *lo = NULL;
     uint8_t *top = slot > 0 ? pmem_stack_slot(slot, &lo, NULL) : NULL;
     if (top) {
-        pthread_attr_setstack(&attr, lo, (size_t)(top - (uint8_t *)lo));
+        if (pthread_attr_setstack(&attr, lo, (size_t)(top - (uint8_t *)lo)))   /* bionic: page-aligned only */
+            runtime_fatal("os: fixed stack slot %d (%p) is not page-aligned", slot, lo);
         g_slots[slot].used = true;
     } else {
         slot = -1;
@@ -2151,7 +2152,8 @@ void albw_os_ss_load(SsBuf *b) {
         uint8_t *top = pmem_stack_slot(k, &lo, NULL);
         pthread_attr_t attr;
         pthread_attr_init(&attr);
-        pthread_attr_setstack(&attr, lo, (size_t)(top - (uint8_t *)lo));
+        if (pthread_attr_setstack(&attr, lo, (size_t)(top - (uint8_t *)lo)))   /* bionic: page-aligned only */
+            runtime_fatal("savestate: fixed stack slot %d (%p) is not page-aligned", k, lo);
         pthread_t pt;
         pthread_mutex_unlock(&g_ss_m);   /* the vessel registers itself */
         int err = pthread_create(&pt, &attr, VESSEL_MAIN, &v);
