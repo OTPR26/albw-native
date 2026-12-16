@@ -89,9 +89,29 @@ static char *slurp(const char *path, size_t *n, size_t max_bytes) {
 #endif
     f = fopen(path, "rb");
     if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
+    long sz = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    if (sz < 0 || fseek(f, 0, SEEK_SET) != 0) {
+        /* not seekable (Android: a document provider may hand over a pipe): read to EOF, same cap */
+        size_t cap = 0, len = 0;
+        char *b = NULL;
+        for (;;) {
+            if (len == cap) {
+                size_t nc = cap ? cap * 2 : 65536;
+                if (nc > max_bytes + 1) nc = max_bytes + 1;   /* one byte over: "too big" */
+                char *nb = nc > cap ? (char *)realloc(b, nc) : NULL;
+                if (!nb) { free(b); b = NULL; break; }
+                b = nb, cap = nc;
+            }
+            size_t got = fread(b + len, 1, cap - len, f);
+            len += got;
+            if (len > max_bytes || (got == 0 && ferror(f))) { free(b); b = NULL; break; }
+            if (got == 0) break;
+        }
+        fclose(f);
+        if (!b || !len) { free(b); return NULL; }
+        *n = len;
+        return b;
+    }
     if (sz <= 0 || (uint64_t)sz > (uint64_t)max_bytes) { fclose(f); return NULL; }
     char *b = (char *)malloc((size_t)sz);
     if (b && fread(b, 1, (size_t)sz, f) != (size_t)sz) { free(b); b = NULL; }

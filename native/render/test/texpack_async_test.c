@@ -14,6 +14,7 @@
 #include "../cityhash.h"
 #include "../texpack.h"
 
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -288,6 +289,45 @@ static int child_no_dir(void) {
     CHECK(request_k(3, 1, 1) == TEXPACK_SYNC);
     return g_failures ? 1 : 0;
 }
+/* a replacement read through a non-seekable descriptor (Android: a document provider may hand
+ * texpack a pipe, PR #152 review astra-7): the PNG arrives through a FIFO, read to EOF */
+static int child_stream(void) {
+    alarm(20);
+    char dir[512], p[700], src[700];
+    snprintf(dir, sizeof dir, "/tmp/albw_texpack_fifo_XXXXXX");
+    if (!mkdtemp(dir)) return 2;
+    snprintf(p, sizeof p, "%s/pack.json", dir);
+    FILE *f = fopen(p, "w");
+    fputs("{ \"use_new_hash\": true, \"flip_png_files\": false }\n", f);
+    fclose(f);
+    snprintf(src, sizeof src, "%s/src.bin", dir);
+    if (!write_png(src, g_png[7], 4, 2)) return 2;
+    uint8_t raw[RAW_N];
+    raw_bytes(7, raw);
+    snprintf(p, sizeof p, "%s/tex1_16x16_%016llX_0_mip0.png", dir, (unsigned long long)city_hash64(raw, RAW_N));
+    if (mkfifo(p, 0600)) return 2;
+    pid_t w = fork();
+    if (w == 0) {   /* the provider: one PNG down the pipe */
+        alarm(10);
+        FILE *in = fopen(src, "rb"), *out = fopen(p, "wb");
+        char b[256];
+        size_t n;
+        while (in && out && (n = fread(b, 1, sizeof b, in)) > 0) fwrite(b, 1, n, out);
+        if (out) fclose(out);   /* _exit does not flush */
+        _exit(0);
+    }
+    setenv("ALBW_TEXTURE_PACK", dir, 1);
+    setenv("ALBW_NO_ASYNC_TEXPACK", "1", 1);
+    int pw = 0, ph = 0;
+    uint8_t *px = texpack_load(0, 16, 16, raw, RAW_N, &pw, &ph);
+    CHECK(pixels_ok(7, px, pw, ph));
+    free(px);
+    kill(w, SIGKILL);
+    waitpid(w, NULL, 0);
+    snprintf(p, sizeof p, "rm -rf '%s'", dir);
+    if (system(p) != 0) fprintf(stderr, "warning: could not remove %s\n", dir);
+    return g_failures ? 1 : 0;
+}
 static void run_child(int (*fn)(void)) {
     fflush(NULL);
     pid_t pid = fork();
@@ -310,6 +350,7 @@ int main(void) {
     run_child(child_no_async);
     run_child(child_no_pack);
     run_child(child_no_dir);
+    run_child(child_stream);
 
     CHECK(texpack_active() == 1);
     test_sync_load();
