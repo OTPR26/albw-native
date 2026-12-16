@@ -1386,7 +1386,8 @@ static MENU_NOINLINE int menu_collect_section(int sec, int *out, int max_n) {
 #ifndef ALBW_ANDROID
         ADD(MI_AUDIO_DEV);
 #endif
-        ADD(MI_BIND_DEV); if (g_bind_pad) ADD(MI_PAD_LAYOUT); ADD(MI_CONTROLS); ADD(MI_RUMBLE); ADD(MI_RUMBLE_SUSTAIN);
+        /* Button layout always listed: toggling Target device must not shift the rows under the cursor */
+        ADD(MI_BIND_DEV); ADD(MI_PAD_LAYOUT); ADD(MI_CONTROLS); ADD(MI_RUMBLE); ADD(MI_RUMBLE_SUSTAIN);
         ADD(MI_RUMBLE_LOW_HP); ADD(MI_LED); ADD(MI_WALK_SPEED); ADD(MI_BIND_RESET);
         for (int a = 0; a < IN_ACTION_COUNT; a++) ADD(MI_BIND_BASE + a);
         break;
@@ -2094,10 +2095,16 @@ static MENU_NOINLINE void menu_event(const SDL_Event *e) {
         char nm[48];
         uint32_t id;
         if (input_capture(nm, sizeof nm, &id)) {
-            /* A physical button is unambiguous even when the keyboard was selected.
-             * Never let a keyboard event silently become a controller binding. */
+            /* Never let a keyboard event silently become a controller binding. */
+#ifdef ALBW_ANDROID
+            /* Android: a physical button is unambiguous even when the keyboard was selected */
             if (id) g_bind_pad = 1;
             else if (g_bind_pad) { menu_set_note("Press a controller button or cancel with Back"); return; }
+#else
+            /* desktop: the target device stays as chosen (a stray stick crossing must not rebind the
+             * controller while a key is wanted); input_check_binding refuses the other device */
+            if (!id && g_bind_pad) { menu_set_note("Press a controller button or cancel with Esc"); return; }
+#endif
             char err[160];
             if (input_check_binding(nm, !g_bind_pad, (InAction)g_bind_wait, err, sizeof err) == 0) {
                 bind_set(g_bind_wait, nm);
