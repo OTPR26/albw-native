@@ -118,7 +118,9 @@ KS=${ALBW_APK_KEYSTORE:-$HOME/.config/albw-port/android-signing.keystore}
 KSPASS=${ALBW_APK_KS_PASS:-albwdebug}
 if [[ ! -f $KS ]]; then
     mkdir -p "$(dirname "$KS")"
-    if [[ -f $OUT/albw-debug.keystore ]]; then cp $OUT/albw-debug.keystore "$KS"
+    # the older key lived in build/android (the 32-bit build folder) whichever ABI is built now:
+    # both ABIs share the application ID, so they must be signed with that same key
+    if [[ -f build/android/albw-debug.keystore ]]; then cp build/android/albw-debug.keystore "$KS"
     else keytool -genkeypair -keystore "$KS" -storepass "$KSPASS" -keypass "$KSPASS" -alias albw \
         -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=ALBW Native" >/dev/null 2>&1; fi
     chmod 600 "$KS"
