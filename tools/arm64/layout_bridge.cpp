@@ -273,10 +273,12 @@ int main(int argc, char **argv) {
     auto id = f->getIntrinsicID();
     auto name = f->getName().str();
     f->setName("albw_old_intrinsic");
-    auto *replacement = id == Intrinsic::returnaddress
-                            ? Intrinsic::getOrInsertDeclaration(out.get(), id)
-                            : Intrinsic::getOrInsertDeclaration(
-                                  out.get(), id, {PointerType::get(c, 0)});
+    // LLVM 23 overloads llvm.returnaddress on its pointer type too (@llvm.returnaddress.p0);
+    // asking for an overloaded intrinsic without its type crashes in Intrinsic::getType.
+    auto *replacement = Intrinsic::isOverloaded(id)
+                            ? Intrinsic::getOrInsertDeclaration(
+                                  out.get(), id, {PointerType::get(c, 0)})
+                            : Intrinsic::getOrInsertDeclaration(out.get(), id);
     SmallVector<CallBase *> calls;
     for (auto &fn : *out)
       for (auto &i : instructions(fn))
