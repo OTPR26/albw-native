@@ -128,6 +128,7 @@ typedef struct {
     uint32_t block;    /* arena block (game address) holding the heap */
     uint32_t heap, res, model;
     int hidden;
+    int cut;           /* loaded with clip_to_square (slot_cut()): reloaded when that changes */
 } NtSlot;
 static NtSlot g_slot[NT_SLOTS] = {[0 ... NT_SLOTS - 1] = {.area = -1}};
 /* per area: the frame before which a failed load is not tried again */
@@ -435,6 +436,10 @@ static void slot_free(NtSlot *s, const char *why) {
 }
 
 /* create area `ai`'s terrain model in slot s; 0 = ok */
+/* At normal zoom preserve the overlap strip, including shoreline and
+ * water triangles which span the seam. Zoomed-out tiles still need clipping. */
+static int slot_cut(void) { return env_int("ALBW_NEIGHBOUR_CUT", albw_view_zoom() > 1.f) != 0; }
+
 static int slot_load(NtSlot *s, int ai) {
     const FieldArea *a = &field_areas[ai];
     double t0 = now_ms();
@@ -444,9 +449,8 @@ static int slot_load(NtSlot *s, int ai) {
         fprintf(stderr, "neighbours: %s: cannot read World/MapActor/%s.bch from the ROM\n", a->archive, a->model);
         return -1;
     }
-    /* At normal zoom preserve the overlap strip, including shoreline and
-     * water triangles which span the seam. Zoomed-out tiles still need clipping. */
-    int kept = 0, other = 0, dropped = env_int("ALBW_NEIGHBOUR_CUT", albw_view_zoom() > 1.f) ? clip_to_square(bch, n, a, &kept, &other) : 0;
+    int cut = slot_cut();
+    int kept = 0, other = 0, dropped = cut ? clip_to_square(bch, n, a, &kept, &other) : 0;
     /* the heap: BCH bytes + their relocated tables, the resource and the model objects
      * (measured need about 1.3x the file; 2x + 1 MiB leaves room) */
     uint32_t size = (uint32_t)((n * 2 + 0x100000 + 0xFFFF) & ~0xFFFFu);
@@ -460,6 +464,7 @@ static int slot_load(NtSlot *s, int ai) {
         return -1;
     }
     s->area = ai;
+    s->cut = cut;
     s->block = GPTR_OF(block);
     s->heap = GPTR_OF(heap);
     void *prev = func_0010983C(heap_mgr(), heap);
@@ -589,12 +594,16 @@ void albw_neighbour_terrain_frame(void) {
     int want[NT_SLOTS], nw = nc < max ? nc : max;
     for (int k = 0; k < nw; k++) want[k] = c[k].area;
 
-    /* drop what is no longer wanted (another course, or out of reach) */
+    /* drop what is no longer wanted (another course, or out of reach), and what was clipped for
+     * the other zoom (an unclipped strip kept into zoom-out overlaps the next area; a clipped one
+     * kept into normal zoom loses its shoreline): the load below brings it back clipped right */
+    int cut = slot_cut();
     for (int i = 0; i < NT_SLOTS; i++) {
         if (g_slot[i].area < 0) continue;
         int keep = 0;
         for (int k = 0; k < nw; k++) keep |= want[k] == g_slot[i].area;
         if (!keep) slot_free(&g_slot[i], "out of view");
+        else if (g_slot[i].cut != cut) slot_free(&g_slot[i], "zoom changed the clipping");
     }
 
     /* Where the game draws an area itself. With the depth push (default, render/h3d.c), every
