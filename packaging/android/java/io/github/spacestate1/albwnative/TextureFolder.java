@@ -16,6 +16,7 @@ import java.io.IOException;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** Read Azahar's existing pack in place. Provider document IDs are opaque. */
 final class TextureFolder {
@@ -28,6 +29,8 @@ final class TextureFolder {
     private final ContentResolver resolver;
     private final SharedPreferences prefs;
     private volatile Map<String, Uri> files;
+    // Each choice and reset takes a new generation; an indexing result saves only if it is still the latest.
+    private final AtomicInteger generation = new AtomicInteger();
 
     TextureFolder(Activity owner) {
         activity = owner;
@@ -47,6 +50,7 @@ final class TextureFolder {
                     catch (RuntimeException ex) { message("No system folder picker available"); }
                 }).setNegativeButton("Cancel", null);
             if (prefs.contains(KEY)) dialog.setNeutralButton("Use default", (d, w) -> {
+                generation.incrementAndGet();
                 prefs.edit().remove(KEY).apply();
                 message("Default texture folder will be used after restart");
             });
@@ -59,13 +63,25 @@ final class TextureFolder {
     }
 
     void select(Uri tree) {
+        final int mine = generation.incrementAndGet();
         new Thread(() -> {
             try {
                 Map<String, Uri> found = index(tree, DocumentsContract.getTreeDocumentId(tree), 0);
+                if (generation.get() != mine) return;   // a later choice or "Use default" won
                 if (found == null) { message("No ALBW textures found. Choose the folder containing tex1_ PNGs."); return; }
-                resolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                prefs.edit().putString(KEY, tree.toString()).apply();
-                message("Found " + (found.size() - (found.containsKey("pack.json") ? 1 : 0)) + " textures. Restart the game to load them.");
+                int count = found.size() - (found.containsKey("pack.json") ? 1 : 0);
+                // decide and save on the UI thread, where choices and resets also happen: no interleaving
+                activity.runOnUiThread(() -> {
+                    if (generation.get() != mine) return;
+                    try {
+                        resolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        prefs.edit().putString(KEY, tree.toString()).apply();
+                        message("Found " + count + " textures. Restart the game to load them.");
+                    } catch (RuntimeException ex) {
+                        Log.w("ALBW", "Cannot keep texture folder access", ex);
+                        message("Cannot read this folder. Choose an accessible Azahar texture folder.");
+                    }
+                });
             } catch (RuntimeException ex) {
                 Log.w("ALBW", "Cannot select texture folder", ex);
                 message("Cannot read this folder. Choose an accessible Azahar texture folder.");
