@@ -81,8 +81,7 @@ static int find_text(struct dl_phdr_info *info, size_t size, void *data) {
     return 1;
 }
 
-static void prof_dump(void) {
-    if (!g_path) return;
+static void prof_dump_locked(void) {
     char tmp[1024];
     snprintf(tmp, sizeof tmp, "%s.tmp", g_path);
     FILE *f = fopen(tmp, "w");
@@ -119,6 +118,16 @@ static void prof_dump(void) {
     }
     fclose(f);
     rename(tmp, g_path);
+}
+
+/* one writer at a time: the 600-frame dump (game thread), ALBW_PROFILE_DUMP_SECONDS's timer thread
+ * and the exit handler all write <path>.tmp and rename it */
+static void prof_dump(void) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    if (!g_path) return;
+    pthread_mutex_lock(&mu);
+    prof_dump_locked();
+    pthread_mutex_unlock(&mu);
 }
 
 static void *timed_profile_dump(void *arg) {
