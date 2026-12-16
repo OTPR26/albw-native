@@ -248,7 +248,7 @@ QWidget *ControllersDialog::buildGamepadTab() {
     v->addWidget(pads_, 1);
     auto *n = new QLabel(QStringLiteral(
         "\"auto\" follows the layout setting: positional = Nintendo positions (east = A) on every controller; "
-        "labels = the button printed A is A. In a per-controller override, empty fields / \"inherit\" use the "
+        "labels = the button printed A is A; xbox = Xbox positions (south = A). In a per-controller override, empty fields / \"inherit\" use the "
         "default profile."));
     n->setWordWrap(true);
     v->addWidget(n);
@@ -341,7 +341,8 @@ void ControllersDialog::loadProfile() {
     InputPadProfile *p = profile();
     bool ov = profileIndex_ >= 0;
     fillCombo(layout_, ov, {{"positional (Nintendo positions: east = A)", IN_LAYOUT_POSITIONAL},
-                            {"labels (the button printed A is A)", IN_LAYOUT_LABELS}}, p->layout);
+                            {"labels (the button printed A is A)", IN_LAYOUT_LABELS},
+                            {"xbox (Xbox positions: south = A)", IN_LAYOUT_XBOX}}, p->layout);
     fillCombo(cpad_, ov, {{"left stick", IN_STICK_LEFT}, {"right stick", IN_STICK_RIGHT}, {"none", IN_STICK_NONE}},
               p->circle_pad);
     fillCombo(cstick_, ov, {{"right stick", IN_STICK_RIGHT}, {"left stick", IN_STICK_LEFT}, {"none", IN_STICK_NONE}},
