@@ -1767,6 +1767,26 @@ static __attribute__((noinline)) void slot_pin_tls(int slot) {
 void albw_os_pin_main_tls(void) { slot_pin_tls(0); }
 #endif
 
+/* ALBW_OS_FALLBACK_BEGIN: os_fallback_thread_create up to ALBW_OS_FALLBACK_END builds on its own
+ * (sdk/test/os_fallback_test.c). A game thread with no fixed stack slot (all taken, or the slot could
+ * not be set up): a detached thread with a 1 MiB stack. In the x86-64 low-4GB and ARM64 builds that
+ * stack is low memory, as the fixed slots are: game code there narrows stack addresses to 32 bits
+ * (tools/arm64/tests/golden/layout.expected.s) and a libc thread stack sits above 4 GiB. */
+static int os_fallback_thread_create(pthread_t *pt, void *(*fn)(void *), void *arg) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+#if defined(__x86_64__) || defined(ALBW_ARM64_LAYOUT)
+    int err = albw_thread_create_low(pt, &attr, fn, arg, 1u << 20);
+#else
+    pthread_attr_setstacksize(&attr, 1u << 20);
+    int err = pthread_create(pt, &attr, fn, arg);
+#endif
+    pthread_attr_destroy(&attr);
+    return err;
+}
+/* ALBW_OS_FALLBACK_END */
+
 /* start fn(arg) on a free fixed stack slot (a finished thread's slot is reused once it is joined) */
 static int slot_thread_create(pthread_t *pt, void *(*fn)(void *), void *arg, int *slot_out) {
     pthread_attr_t attr;
@@ -1792,12 +1812,10 @@ static int slot_thread_create(pthread_t *pt, void *(*fn)(void *), void *arg, int
     } else {
         slot = -1;
         g_slots_volatile = true;
-        pthread_attr_setstacksize(&attr, 1u << 20);
-        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
         fprintf(stderr, "os: no free fixed stack slot: save states of this run stay in memory\n");
     }
     *slot_out = slot;
-    int err = pthread_create(pt, &attr, fn, arg);
+    int err = slot > 0 ? pthread_create(pt, &attr, fn, arg) : os_fallback_thread_create(pt, fn, arg);
     if (slot > 0) {
         if (err) g_slots[slot].used = false;
         else { g_slots[slot].pt = *pt; g_slots[slot].joinable = true; }
