@@ -6,6 +6,8 @@ pointer values to LLVM's 32-bit pointer address space, before AArch64 codegen.
 All game code, data, heaps and stacks MUST be below 2 GiB at runtime.
 """
 import argparse
+import hashlib
+import json
 import os
 from pathlib import Path
 import platform
@@ -25,27 +27,107 @@ def ndk_toolchain(ndk):
     return tc
 
 
+def _sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _file_sha256(path):
+    try:
+        return _sha256(Path(path).read_bytes())
+    except OSError:
+        return None
+
+
 def build_bridge(llvm_bin, build):
+    """The layout bridge executable for this LLVM, (re)built when what it is built from differs from
+    what the existing one was built from: the source text, `llvm-config --version`, the flags and
+    libraries llvm-config names, the clang++ used. Content, not timestamps (a checkout or cp -p keeps
+    an old time on new text); a stamp next to the executable records those inputs and the executable's
+    own digest (a binary replaced by hand or by another LLVM's build is rebuilt)."""
+    llvm_bin = Path(llvm_bin)
     build.mkdir(parents=True, exist_ok=True)
     exe = build / 'layout_bridge'
+    stamp_file = build / 'layout_bridge.stamp'
     source = HERE / 'layout_bridge.cpp'
-    major = int(subprocess.check_output([str(llvm_bin / 'llvm-config'), '--version'], text=True).split('.')[0])
+    config = str(llvm_bin / 'llvm-config')
+    version = subprocess.check_output([config, '--version'], text=True).strip()
+    major = int(version.split('.')[0])
     if major < 22:
         raise RuntimeError('The ARM64 layout bridge requires LLVM 22 or newer')
-    if not exe.exists() or exe.stat().st_mtime < source.stat().st_mtime:
-        config = str(llvm_bin / 'llvm-config')
-        flags = shlex.split(subprocess.check_output([
-            config, '--cxxflags', '--ldflags', '--libs', 'core', 'irreader',
-            'transformutils', 'bitwriter', '--system-libs'], text=True))
-        temporary = exe.with_suffix('.next')
-        subprocess.run([str(llvm_bin / 'clang++'), str(source), *flags, '-o', str(temporary)], check=True)
-        temporary.replace(exe)
+    flag_text = subprocess.check_output([
+        config, '--cxxflags', '--ldflags', '--libs', 'core', 'irreader',
+        'transformutils', 'bitwriter', '--system-libs'], text=True)
+    cxx = llvm_bin / 'clang++'
+    inputs = json.dumps({'source': _sha256(source.read_bytes()), 'llvm': version, 'flags': flag_text,
+                         'cxx': str(cxx.resolve())}, sort_keys=True)
+    try:
+        recorded = json.loads(stamp_file.read_text())
+    except (OSError, ValueError):
+        recorded = {}
+    if exe.exists() and recorded.get('inputs') == inputs and recorded.get('exe') == _file_sha256(exe):
+        return exe
+    temporary = exe.with_suffix('.next')
+    subprocess.run([str(cxx), str(source), *shlex.split(flag_text), '-o', str(temporary)], check=True)
+    temporary.replace(exe)
+    stamp_file.write_text(json.dumps({'inputs': inputs, 'exe': _file_sha256(exe)}) + '\n')
     return exe
 
 
-def compile_source(source, output, ndk, llvm_bin, bridge, keep_ir=False, extra_flags=()):
+# ---- tools/arm64/link.py ALBW_ARM64_RETRY=1: reuse a native object only when its inputs are unchanged.
+# Next to each object a record of the commands that made it, the tools (bridge executable digest, llc
+# --version) and the digest of every file the compiler read (its -MD dependency file), plus the object's
+# own digest. A missing or different record: the object is rebuilt.
+INPUT_RECORD_SUFFIX = '.inputs.json'
+
+
+def read_depfile(depfile):
+    """The files a Make-style dependency file (clang -MD -MF) lists as prerequisites."""
+    text = Path(depfile).read_text().replace('\\\n', ' ')
+    _, _, prereqs = text.partition(': ')
+    names, cur, i = [], '', 0
+    while i < len(prereqs):
+        ch = prereqs[i]
+        if ch == '\\' and i + 1 < len(prereqs) and prereqs[i + 1] == ' ':
+            cur += ' '
+            i += 2
+            continue
+        if ch.isspace():
+            if cur:
+                names.append(cur)
+            cur = ''
+        else:
+            cur += ch
+        i += 1
+    if cur:
+        names.append(cur)
+    return names
+
+
+def _record(obj, commands, files, tools):
+    return {'commands': [[str(a) for a in c] for c in commands], 'tools': tools,
+            'files': {str(f): _file_sha256(f) for f in files}, 'object': _file_sha256(obj)}
+
+
+def write_input_record(obj, commands, depfile, tools):
+    files = sorted(set(read_depfile(depfile)))
+    Path(str(obj) + INPUT_RECORD_SUFFIX).write_text(json.dumps(_record(obj, commands, files, tools)) + '\n')
+
+
+def input_record_matches(obj, commands, tools):
+    try:
+        rec = json.loads(Path(str(obj) + INPUT_RECORD_SUFFIX).read_text())
+    except (OSError, ValueError):
+        return False
+    files = list(rec.get('files', {}))
+    if not files:
+        return False
+    return rec == _record(obj, commands, files, tools)
+
+
+def game_commands(source, output, ndk, llvm_bin, bridge, extra_flags=(), depfile=None):
+    """The three commands that compile a game source (ARM32 frontend -> layout bridge -> llc), and
+    their two intermediate files. depfile: the frontend also writes the files it read there (-MD)."""
     source, output = Path(source).resolve(), Path(output).resolve()
-    output.parent.mkdir(parents=True, exist_ok=True)
     front = output.with_suffix('.arm32.ll')
     lowered = output.with_suffix('.arm64.ll')
     sysroot = ndk_toolchain(ndk) / 'sysroot'
@@ -67,18 +149,30 @@ def compile_source(source, output, ndk, llvm_bin, bridge, keep_ir=False, extra_f
                 '-Wno-error=int-conversion', '-Wno-error=incompatible-pointer-types',
                 '-Wno-error=incompatible-function-pointer-types', '-Wno-error=return-type']
     cmd += list(extra_flags)
+    if depfile:
+        cmd += ['-MD', '-MF', str(depfile)]
+    commands = [cmd + [str(source), '-o', str(front)],
+                [str(bridge), str(front), str(lowered)],
+                [str(llvm_bin / 'llc'), '-relocation-model=pic', '-filetype=obj', '--function-sections',
+                 '--data-sections', '--emulated-tls', str(lowered), '-o', str(output)]]
+    return commands, (front, lowered)
+
+
+def compile_source(source, output, ndk, llvm_bin, bridge, keep_ir=False, extra_flags=(), depfile=None):
+    output = Path(output).resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    commands, temporaries = game_commands(source, output, ndk, llvm_bin, bridge, extra_flags, depfile)
     try:
-        subprocess.run(cmd + [str(source), '-o', str(front)], check=True, capture_output=True, text=True)
-        subprocess.run([str(bridge), str(front), str(lowered)], check=True, capture_output=True, text=True)
-        subprocess.run([str(llvm_bin / 'llc'), '-relocation-model=pic', '-filetype=obj', '--function-sections', '--data-sections', '--emulated-tls',
-                        str(lowered), '-o', str(output)], check=True, capture_output=True, text=True)
+        for command in commands:
+            subprocess.run(command, check=True, capture_output=True, text=True)
     except subprocess.CalledProcessError:
         output.unlink(missing_ok=True)
         raise
     finally:
         if not keep_ir:
-            front.unlink(missing_ok=True)
-            lowered.unlink(missing_ok=True)
+            for path in temporaries:
+                path.unlink(missing_ok=True)
+    return commands
 
 
 def main():

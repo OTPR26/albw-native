@@ -633,6 +633,98 @@ class DecompJobs(unittest.TestCase):
         self.assertRebuilt(calls)
 
 
+
+@unittest.skipUnless(HAVE_TOOLS and shutil.which("llc"), "clang / LLVM tools / llc not on PATH")
+class Arm64DecompJobs(unittest.TestCase):
+    """--arch android-arm64: build_one compiles through run_compile (clang -> layout_bridge -> llc).
+    The bridge here is a stand-in that copies the IR (the i686 IR then goes through the real llc), so
+    the JobCache rules for the bridge's inputs run without LLVM development headers. (DecompJobs' tree
+    and helpers, not its tests.)"""
+    ADDR, PATH = DecompJobs.ADDR, DecompJobs.PATH
+    build, edit = DecompJobs.build, DecompJobs.edit
+
+    def setUp(self):
+        DecompJobs.setUp(self)
+        t = self.tmp.name
+        self.saved_arm64 = tuple(getattr(bd, n, None) for n in ("ARM64_BRIDGE", "ARM64_KEY_FILES", "ARM64_LLC"))
+        self.bridge = os.path.join(t, "arm64-tools", "layout_bridge")
+        write(self.bridge, '#!/bin/sh\ncp "$1" "$2"\n', self.old)
+        os.chmod(self.bridge, 0o755)
+        self.bridge_src = os.path.join(t, "arm64", "layout_bridge.cpp")
+        self.fixes = os.path.join(t, "arm64", "source_fixes.py")
+        write(self.bridge_src, "// bridge v1\n", self.old)
+        write(self.fixes, "# fixes v1\n", self.old)
+        bd.ARM64_BRIDGE = self.bridge
+        bd.ARM64_KEY_FILES = (self.bridge_src, self.fixes)
+        bd.ARM64_LLC = shutil.which("llc") or "llc"
+        os.environ.pop("ALBW_ARM64_FORCE_REBUILD", None)
+
+    def tearDown(self):
+        bd.ARM64_BRIDGE, bd.ARM64_KEY_FILES, bd.ARM64_LLC = self.saved_arm64
+        DecompJobs.tearDown(self)
+
+    def assertRebuilt(self, calls):
+        self.assertIn("clang", calls, "the object was not rebuilt")
+        self.assertIn("layout_bridge", calls, "the object was not rebuilt through the bridge")
+
+    def test_bridge_used(self):
+        r, calls = self.build()
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(calls[:3], ["clang", "layout_bridge", "llc"], calls)
+
+    def test_bridge_source_changed(self):
+        """a layout_bridge.cpp fix makes other code: every object it made is stale"""
+        self.build()
+        self.edit(self.bridge_src, "// bridge v2\n")
+        _, calls = self.build()
+        self.assertRebuilt(calls)
+
+    def test_bridge_binary_changed(self):
+        """another bridge executable (rebuilt by another LLVM, by hand)"""
+        self.build()
+        self.edit(self.bridge, '#!/bin/sh\n# rebuilt\ncp "$1" "$2"\n')
+        _, calls = self.build()
+        self.assertRebuilt(calls)
+
+    def test_source_fixes_changed(self):
+        self.build()
+        self.edit(self.fixes, "# fixes v2\n")
+        _, calls = self.build()
+        self.assertRebuilt(calls)
+
+    def test_llc_changed(self):
+        """another llc (its --version): the backend that made the object"""
+        self.build()
+        real = shutil.which("llc")
+        other = os.path.join(self.tmp.name, "other-llvm", "llc")
+        write(other, '#!/bin/sh\nif [ "$1" = --version ]; then echo "LLVM version 99.0.0"; exit 0; fi\n'
+                     'exec %s "$@"\n' % real)
+        os.chmod(other, 0o755)
+        bd.ARM64_LLC = other
+        _, calls = self.build()
+        self.assertRebuilt(calls)
+
+    def test_force_rebuild_skips_the_cache(self):
+        """ALBW_ARM64_FORCE_REBUILD=1 rebuilds every object, also those the JobCache would reuse"""
+        self.build()
+        os.environ["ALBW_ARM64_FORCE_REBUILD"] = "1"
+        _, calls = self.build()
+        self.assertRebuilt(calls)
+
+    def test_unchanged_reuses(self):
+        self.build()
+        _, calls = self.build()
+        self.assertEqual(calls, [])
+
+    def test_other_arches_keep_their_key(self):
+        """the bridge's inputs are no input of an x86 / armv7 object: editing them keeps those keys"""
+        bd.ARM64_BRIDGE = None
+        k1 = bd.JobCache(bd.OUT).tools
+        self.edit(self.bridge_src, "// bridge v3\n")
+        self.edit(self.fixes, "# fixes v3\n")
+        self.assertEqual(bd.JobCache(bd.OUT).tools, k1)
+
+
 class NmListing(unittest.TestCase):
     """build_decomp.nm() and gen_stubs' batched listing give what the per-object runs gave."""
 

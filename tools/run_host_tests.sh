@@ -978,6 +978,13 @@ suite_build_cache() {
     [[ ${PIPESTATUS[0]} -eq 0 ]]
 }
 
+# --- 5c4. the experimental Android ARM64 build's tools (tools/arm64): layout bridge rebuild rules (content,
+# LLVM release), link.py retry records, the bridge's golden IR when the pinned LLVM is installed ---
+suite_arm64_tools() {
+    python3 tools/tests/arm64_tools_test.py 2>&1 | tail -4
+    [[ ${PIPESTATUS[0]} -eq 0 ]]
+}
+
 # --- 5d. tools/ctor_sweep.py literal-pool parser (no capstone, no ROM) ---
 suite_ctor_sweep() {
     python3 tools/tests/test_ctor_sweep.py 2>&1 | tail -4
@@ -1151,6 +1158,7 @@ run_suite "snapshot_hygiene (pmf_call_fix, raw PMF in matched C++, V4_NOT_FUNCTI
 run_suite "ghidra_alt (--ghidra-alt export, snapshot fallback #64)" suite_ghidra_alt
 run_suite "decomp_tools (operator new size, gen_data not-functions, matched_abi sret calls)" suite_decomp_tools
 run_suite "build_cache (incremental-build cache invalidation: content keys, headers, flags, tools)" suite_build_cache
+run_suite "arm64_tools (layout bridge rebuild rules, link.py retry records, golden IR)" suite_arm64_tools
 run_suite "ctor_sweep (pc-relative literal-pool loads)" suite_ctor_sweep
 run_suite "indirect_args (indirect_args_scan.py CFG reaching writes, BOOT_LOG 228)" suite_indirect_args
 run_suite "native/core" suite_core

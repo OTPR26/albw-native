@@ -9,7 +9,8 @@ import shutil
 import subprocess
 import sys
 
-from compile import ROOT, HERE, build_bridge, compile_source, ndk_toolchain
+from compile import (ROOT, HERE, build_bridge, compile_source, game_commands, input_record_matches,
+                     ndk_toolchain, write_input_record)
 from data_fixups import rewrite
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -66,6 +67,9 @@ def main():
     B.mkdir(parents=True, exist_ok=True)
     run([sys.executable, 'tools/check_arm_ptrs.py', '-q'])
     bridge = build_bridge(LLVM, ROOT / 'build/arm64-tools')
+    # what besides the commands and the files read makes a native object (ALBW_ARM64_RETRY records)
+    tools = 'layout_bridge %s\n%s' % (buildcache.sha256_text(bridge.read_bytes()),
+                                       buildcache.tool_id(str(LLVM / 'llc')))
     sources = [ROOT / p for p in (
         'native/arabic/archive.c', 'native/arabic/hooks.cpp',
         'native/platform/platform.c', 'native/platform/android.c',
@@ -87,18 +91,23 @@ def main():
         if rel.parent == Path('native/arabic'):
             obj = B / 'nobj/native' / ('arabic.o' if source.suffix == '.cpp' else 'arabic_archive.o')
         obj.parent.mkdir(parents=True, exist_ok=True)
-        if os.environ.get('ALBW_ARM64_RETRY') == '1' and obj.exists():
-            return obj
+        retry = os.environ.get('ALBW_ARM64_RETRY') == '1'
+        dep = obj.with_suffix('.d')
         # va_start/va_arg must use Android's native AArch64 va_list, not the
         # ARM32 frontend's four-byte list. These overrides use explicit u32 game layouts.
         native_varargs = {'native/core/crt_thumb.c', 'native/game/func_003E6AA8.c',
                           'native/game/func_004994B0.c'}
         game = source.parent.name in GAME_DIRS and str(rel) not in native_varargs
         # Build the native layer every invocation: included platform .c files and
-        # compiler/layout changes must never leave stale objects behind.
+        # compiler/layout changes must never leave stale objects behind. ALBW_ARM64_RETRY=1 reuses an
+        # object only when its input record (tools/arm64/compile.py) still matches: the same commands
+        # and tools, and every file the compiler read (its -MD list) unchanged.
         try:
             if game:
-                compile_source(source, obj, NDK, LLVM, bridge, extra_flags=EXTRA)
+                commands, _ = game_commands(source, obj, NDK, LLVM, bridge, EXTRA, dep)
+                if retry and obj.exists() and input_record_matches(obj, commands, tools):
+                    return obj
+                compile_source(source, obj, NDK, LLVM, bridge, extra_flags=EXTRA, depfile=dep)
             else:
                 more = ['-DALBW_PLAT_ZLIB'] if source.name == 'platform.c' else []
                 if source.name == 'snd_silent.c':
@@ -111,14 +120,22 @@ def main():
                     more += ['-std=c++17', '-fno-exceptions', '-fno-rtti']
                 ir = obj.with_suffix('.native.ll')
                 fixed = obj.with_suffix('.fixed.ll')
+                # Use the same LLVM major for the frontend and layout tool.
+                commands = [[str(LLVM / 'clang'), '--target=aarch64-linux-android24', '--sysroot=' + str(TC / 'sysroot'),
+                             *flags, *more, '-w', '-S', '-emit-llvm', '-g0', '-MD', '-MF', dep, source, '-o', ir],
+                            [bridge, ir, fixed, '--native'],
+                            [LLVM / 'llc', '-relocation-model=pic', '-filetype=obj', '--function-sections',
+                             '--data-sections', '--emulated-tls', fixed, '-o', obj]]
+                commands = [[str(a) for a in c] for c in commands]
+                if retry and obj.exists() and input_record_matches(obj, commands, tools):
+                    return obj
                 try:
-                    # Use the same LLVM major for the frontend and layout tool.
-                    run([str(LLVM / 'clang'), '--target=aarch64-linux-android24', '--sysroot=' + str(TC / 'sysroot'), *flags, *more, '-w', '-S', '-emit-llvm', '-g0', source, '-o', ir], capture_output=True, text=True)
-                    run([bridge, ir, fixed, '--native'], capture_output=True, text=True)
-                    run([LLVM / 'llc', '-relocation-model=pic', '-filetype=obj', '--function-sections', '--data-sections', '--emulated-tls', fixed, '-o', obj], capture_output=True, text=True)
+                    for command in commands:
+                        run(command, capture_output=True, text=True)
                 finally:
                     ir.unlink(missing_ok=True)
                     fixed.unlink(missing_ok=True)
+            write_input_record(obj, commands, dep, tools)
         except subprocess.CalledProcessError as e:
             obj.unlink(missing_ok=True)
             (B / (source.name + '.error.log')).write_text(e.stderr or str(e))

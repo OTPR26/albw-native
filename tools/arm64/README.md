@@ -59,10 +59,18 @@ The normal 32-bit Android build remains the default. ARM64 output is separate:
 `build/ALBW-native-arm64-v8a.apk`. `ALBW_APK_KEYSTORE` selects the signing key;
 keep the same key for subsequent updates.
 
-`ALBW_ARM64_RETRY=1 python3 tools/arm64/link.py` reuses existing native objects
-when retrying a failed link. Use `ALBW_ARM64_FORCE_REBUILD=1` for the decompilation
-build after changing the layout bridge or backend options. Omit the native retry switch after changing compiler options,
-headers, or the layout bridge. `--native-only` compiles just the native layer.
+`ALBW_ARM64_RETRY=1 python3 tools/arm64/link.py` reuses a native object when
+retrying a failed link only if its input record still matches: the same commands,
+the same bridge executable and `llc --version`, and every file the compiler read
+(its `-MD` list) unchanged. Anything else rebuilds that object.
+
+The decompilation build's JobCache keys every ARM64 object on the bridge source,
+`source_fixes.py`, `compile.py`, the bridge executable and `llc --version`, so a
+bridge or backend change rebuilds what it affects. `ALBW_ARM64_FORCE_REBUILD=1`
+rebuilds every object without asking the cache. The bridge executable itself is
+rebuilt when its source text, `llvm-config --version`, the LLVM flags or the
+clang++ differ from what built it (a stamp in `build/arm64-tools`), not by
+timestamp. `--native-only` compiles just the native layer.
 
 ## ROM-free hardware tests
 
