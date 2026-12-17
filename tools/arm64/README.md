@@ -43,9 +43,18 @@ existing mappings.
 
 ## Build
 
-Use LLVM 22 or newer with its development headers, clang++, llvm-config, llc,
-llvm-nm and llvm-objcopy, plus Python, CMake, Ninja, JDK, Android SDK and NDK.
-The LLVM frontend, IR bridge, and backend must use the same major version.
+Use the LLVM major pinned in `tools/llvm_version` (the one CI and the host
+tests use) with its development headers, clang++, llvm-config, llc, llvm-nm
+and llvm-objcopy, plus Python, CMake, Ninja, JDK, Android SDK and NDK. The
+frontend (clang), the IR bridge (built against llvm-config) and the backend
+(llc) must be that one LLVM: `compile.py` `build_bridge` refuses any of the
+three at another major, naming it. An LLVM bump changes `tools/llvm_version`
+and the golden files (`tools/tests/arm64_tools_test.py --regen`, reviewed).
+
+Tested NDK: r30, revision `30.0.14904198` (the package on the build host reports
+`30.0.14904198-beta1` in `source.properties`; the default path in `tools/link.sh`,
+`tools/build_decomp.py` and `tools/gen_stubs.py`; `compile.py` `TESTED_NDK`).
+Another revision builds with a warning.
 
 ```sh
 export PATH=/path/to/llvm/bin:$PATH

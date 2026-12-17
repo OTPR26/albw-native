@@ -11,12 +11,56 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import shutil
 import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
+# the Android NDK revision the ARM64 port is tested with (the default of tools/link.sh, build_decomp.py and
+# gen_stubs.py too; tools/tests/arm64_tools_test.py NdkPin keeps them equal). Another revision: a warning.
+TESTED_NDK = '30.0.14904198'
+
+
+def llvm_pin():
+    """the LLVM major in tools/llvm_version (the one CI and the host tests use)"""
+    return int(''.join(ch for ch in (ROOT / 'tools' / 'llvm_version').read_text() if ch.isdigit()))
+
+
+def _major(text):
+    m = re.search(r'(?:clang version|LLVM version|^)\s*(\d+)\.\d+', text, re.M)
+    return int(m.group(1)) if m else None
+
+
+def check_llvm_pin(llvm_bin):
+    """The bridge (built against llvm-config), the frontend (clang) and the backend (llc) of llvm_bin are
+    one LLVM, the major in tools/llvm_version: their IR, its printer and the AS271 lowering the bridge
+    relies on change between majors. RuntimeError naming the tool otherwise; the major when they agree."""
+    pin = llvm_pin()
+    llvm_bin = Path(llvm_bin)
+    for tool, args in (('llvm-config', ['--version']), ('clang', ['--version']), ('llc', ['--version'])):
+        exe = llvm_bin / tool
+        try:
+            out = subprocess.check_output([str(exe), *args], text=True, stderr=subprocess.STDOUT)
+        except (OSError, subprocess.CalledProcessError) as e:
+            raise RuntimeError(f'ARM64: {exe}: {e} (LLVM {pin}, tools/llvm_version, is required)')
+        major = _major(out)
+        if major != pin:
+            raise RuntimeError(f'ARM64: {exe} is LLVM {major}, the pin is {pin} (tools/llvm_version): the layout '
+                               f'bridge, clang and llc must be that one LLVM (ALBW_LLVM_BIN / PATH)')
+    return pin
+
+
+def ndk_revision(ndk):
+    """Pkg.Revision of an NDK's source.properties, or None"""
+    try:
+        text = (Path(ndk) / 'source.properties').read_text()
+    except OSError:
+        return None
+    m = re.search(r'^Pkg\.Revision\s*=\s*(\S+)', text, re.M)
+    return m.group(1) if m else None
 
 
 def ndk_toolchain(ndk):
@@ -24,7 +68,15 @@ def ndk_toolchain(ndk):
     tc = Path(ndk) / 'toolchains/llvm/prebuilt' / host
     if not tc.is_dir():
         raise RuntimeError(f'NDK toolchain not found: {tc}')
+    rev = ndk_revision(ndk)
+    if (rev or '').split('-')[0] != TESTED_NDK and not _NDK_WARNED:   # (30.0.14904198-beta1 is that revision)
+        _NDK_WARNED.append(rev)
+        print(f'ARM64: WARNING: NDK {rev or "of unknown revision"} at {ndk}; tested with {TESTED_NDK}',
+              file=sys.stderr, flush=True)
     return tc
+
+
+_NDK_WARNED = []
 
 
 def _sha256(data):
@@ -50,10 +102,8 @@ def build_bridge(llvm_bin, build):
     stamp_file = build / 'layout_bridge.stamp'
     source = HERE / 'layout_bridge.cpp'
     config = str(llvm_bin / 'llvm-config')
+    check_llvm_pin(llvm_bin)
     version = subprocess.check_output([config, '--version'], text=True).strip()
-    major = int(version.split('.')[0])
-    if major < 22:
-        raise RuntimeError('The ARM64 layout bridge requires LLVM 22 or newer')
     flag_text = subprocess.check_output([
         config, '--cxxflags', '--ldflags', '--libs', 'core', 'irreader',
         'transformutils', 'bitwriter', '--system-libs'], text=True)

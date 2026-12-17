@@ -56,7 +56,12 @@ class BridgeRebuild(unittest.TestCase):
         write(self.bin / "clang++",
               '#!/bin/sh\necho build >> "%s"\nwhile [ $# -gt 0 ]; do\n'
               '  if [ "$1" = -o ]; then echo bridge > "$2"; fi; shift\ndone\n' % self.log)
-        for f in ("llvm-config", "clang++"):
+        self.tool_version = t / "tool-version"   # what the stand-in clang and llc report
+        write(self.tool_version, PIN + ".1.0\n")
+        write(self.bin / "clang", '#!/bin/sh\necho "Ubuntu clang version $(cat "%s")"\n' % self.tool_version)
+        write(self.bin / "llc", '#!/bin/sh\necho "LLVM (http://llvm.org/):"\n'
+                                'echo "  LLVM version $(cat "%s")"\n' % self.tool_version)
+        for f in ("llvm-config", "clang++", "clang", "llc"):
             os.chmod(self.bin / f, 0o755)
         self.out = t / "arm64-tools"
 
@@ -92,6 +97,23 @@ class BridgeRebuild(unittest.TestCase):
         os.utime(self.src)
         a64.build_bridge(self.bin, self.out)
         self.assertEqual(self.builds(), 1)
+
+    def test_pin_enforced_for_the_bridge(self):
+        """tools/llvm_version is the one LLVM major: a bridge built against another is refused"""
+        major = str(int(PIN) + 1)
+        write(self.version, major + ".1.0\n")
+        with self.assertRaisesRegex(RuntimeError, "tools/llvm_version"):
+            a64.build_bridge(self.bin, self.out)
+        self.assertEqual(self.builds(), 0)
+
+    def test_pin_enforced_for_clang_and_llc(self):
+        """the frontend (clang) and backend (llc) next to llvm-config must be the pinned major too"""
+        write(self.tool_version, str(int(PIN) - 1) + ".1.0\n")
+        with self.assertRaisesRegex(RuntimeError, "tools/llvm_version"):
+            a64.build_bridge(self.bin, self.out)
+
+    def test_pin_matches(self):
+        self.assertEqual(a64.check_llvm_pin(self.bin), int(PIN))
 
     def test_tampered_executable_rebuilt(self):
         exe = a64.build_bridge(self.bin, self.out)
@@ -158,6 +180,40 @@ class RetryRecord(unittest.TestCase):
         self.assertTrue(self.reusable())
         write(spaced, "y\n")
         self.assertFalse(self.reusable())
+
+
+class NdkPin(unittest.TestCase):
+    """the NDK revision the ARM64 port is tested with: one value, the default the other build scripts use"""
+
+    def test_same_default_everywhere(self):
+        for rel in ("tools/link.sh", "tools/build_decomp.py", "tools/gen_stubs.py"):
+            with self.subTest(file=rel):
+                self.assertIn(a64.TESTED_NDK, open(os.path.join(ROOT, rel)).read())
+        self.assertIn(a64.TESTED_NDK, open(os.path.join(ROOT, "tools", "arm64", "README.md")).read())
+
+    def test_revision_read(self):
+        with tempfile.TemporaryDirectory() as t:
+            write(Path(t) / "source.properties", "Pkg.Desc = Android NDK\nPkg.Revision = 30.0.14904198\n")
+            self.assertEqual(a64.ndk_revision(t), "30.0.14904198")
+            self.assertEqual(a64.ndk_revision(Path(t) / "missing"), None)
+
+    def test_other_revision_warns_once(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as t:
+            (Path(t) / "toolchains" / "llvm" / "prebuilt" / "linux-x86_64").mkdir(parents=True)
+            (Path(t) / "toolchains" / "llvm" / "prebuilt" / "darwin-x86_64").mkdir(parents=True)
+            saved = list(a64._NDK_WARNED)
+            try:
+                for rev, warns in (("30.0.14904198-beta1", False), ("29.0.1", True)):
+                    del a64._NDK_WARNED[:]
+                    write(Path(t) / "source.properties", "Pkg.Revision = %s\n" % rev)
+                    err = io.StringIO()
+                    with contextlib.redirect_stderr(err):
+                        a64.ndk_toolchain(t)
+                    self.assertEqual("tested with" in err.getvalue(), warns, (rev, err.getvalue()))
+            finally:
+                a64._NDK_WARNED[:] = saved
 
 
 GOLDEN = Path(ROOT) / "tools" / "arm64" / "tests" / "golden"
