@@ -33,7 +33,14 @@
  * (ALBW_VRAM_RESERVED). On some devices it is taken even this early (GitHub #31, AYN Thor); VRAM
  * then goes elsewhere, which the game handles since the converted code that hard-coded the 3DS
  * address asks gfx.c (albw_vram_base). */
+/* ARM64: native/runtime/runtime.h ALBW_VRAM_ARM64_BASE (ART's main space covers 0x1F000000); the same
+ * fixed address every run, so save states survive a restart (PR #152 D3; tools/run_host_tests.sh checks it) */
+#define VRAM_BASE_ARM64 0x2C000000u
+#ifdef __aarch64__
+#define VRAM_BASE VRAM_BASE_ARM64
+#else
 #define VRAM_BASE 0x1F000000u
+#endif
 #define VRAM_SPAN 0x00600000u
 
 static void reserve_vram(void) {

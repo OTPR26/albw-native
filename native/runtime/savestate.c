@@ -192,6 +192,32 @@ __attribute__((constructor)) static void ss_preload(void) {
 }
 static uint64_t g_session;   /* states of a run without fixed addresses load only in that run */
 
+/* ALBW_SS_VRAM_BEGIN (tools/run_host_tests.sh: native/runtime/test/ss_vram_test.c) */
+/* PR #152 D3. The session a state is saved with: 0 (any later run of this build may load it) only when every
+ * address it holds is the same in every run: the fixed memory areas (pmem), the OS layer's persistent state,
+ * and VRAM at its fixed address (runtime.h ALBW_VRAM_HOME). Otherwise this run's session: this run only. */
+static uint64_t ss_state_session(int pmem_is_fixed, int os_persistent, int vram_is_fixed, uint64_t session) {
+    return pmem_is_fixed && os_persistent && vram_is_fixed ? 0 : session;
+}
+/* The VRAM base a state was saved with (its VBAS section: saved, n bytes) against this run's (now): a state
+ * whose VRAM was elsewhere holds pointers into that other place, so it is refused, never loaded silently.
+ * 0, or -1 with the reason in why. */
+static int ss_vram_base_check(const void *saved, size_t n, uint64_t now, char *why, size_t whylen) {
+    uint64_t was;
+    if (!saved || n != sizeof was) {
+        snprintf(why, whylen, "no graphics memory address in the state (an older build's state?)");
+        return -1;
+    }
+    memcpy(&was, saved, sizeof was);
+    if (was != now) {
+        snprintf(why, whylen, "made with graphics memory at %#llx, this run has it at %#llx",
+                 (unsigned long long)was, (unsigned long long)now);
+        return -1;
+    }
+    return 0;
+}
+/* ALBW_SS_VRAM_END */
+
 /* ------------------------------------------------------------------ host threads (sound) */
 static pthread_mutex_t g_host_m = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_host_cv = PTHREAD_COND_INITIALIZER;
@@ -881,6 +907,8 @@ static void write_body(SsBuf *b) {
     uint8_t *vb; size_t vn;
     albw_gfx_vram(&vb, &vn);
     ss_section(b, TAG('V', 'R', 'A', 'M'), vb, vn);
+    uint64_t vbase = (uint64_t)(uintptr_t)vb;   /* checked on load: ss_vram_base_check */
+    ss_section(b, TAG('V', 'B', 'A', 'S'), &vbase, sizeof vbase);
     size_t an = pmem_arena_used();
     size_t asz;
     ss_section(b, TAG('A', 'R', 'N', 'A'), pmem_area(PMEM_ARENA, &asz), an);
@@ -935,7 +963,8 @@ static __attribute__((noinline)) void do_save(int slot) {
         note("Save state %d failed: compression", slot + 1);
         return;
     }
-    FileHdr h = {"ALBWSTA", build_hash(), pmem_fixed() && albw_os_ss_persistent() ? 0 : g_session, (int64_t)time(NULL),
+    FileHdr h = {"ALBWSTA", build_hash(), ss_state_session(pmem_fixed(), albw_os_ss_persistent(), albw_vram_fixed(), g_session),
+                 (int64_t)time(NULL),
                  &g_plat_frames ? g_plat_frames : 0, b.n, packed};
     memcpy(h.magic, "ALBWSTA1", 8);
     char path[4200], tmp[4300], dir[3800];
@@ -1034,6 +1063,13 @@ static void do_load(int slot) {
         if (!(mem[i] = ss_get_section(b, TAG('M', 'E', 'M', '0' + i), &memn[i]))) FAIL("damaged state (memory)");
     size_t vn;
     const void *vram = ss_get_section(b, TAG('V', 'R', 'A', 'M'), &vn);
+    {
+        size_t vbn = 0;
+        const void *vbas = vram ? ss_get_section(b, TAG('V', 'B', 'A', 'S'), &vbn) : NULL;
+        uint8_t *vb_now; size_t vsz_now;
+        albw_gfx_vram(&vb_now, &vsz_now);
+        if (vram && ss_vram_base_check(vbas, vbn, (uint64_t)(uintptr_t)vb_now, why, sizeof why)) goto fail;
+    }
     size_t an;
     const void *arena = ss_get_section(b, TAG('A', 'R', 'N', 'A'), &an);
     size_t hn;

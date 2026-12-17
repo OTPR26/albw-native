@@ -143,18 +143,41 @@ static MENU_NOINLINE void menu_frame_rate_set(int fr) {
         menu_set_note("Saved; 120 Hz is off here: %s", pace_sub_reason_name(g_sub_reason));
 }
 
-static MENU_NOINLINE void bind_set(int a, const char *name) {
+/* PR #152 D4: the profile a controller edit changes: the active controller's [gamepad <GUID>] override when
+ * that sets the field (the menu labels such rows "this controller"), else the [gamepad] defaults (inherited
+ * fields; with an override section, "all controllers"). field: an InAction, or IN_EDIT_LAYOUT. *scope: 1 this
+ * controller, 2 all controllers while the active one has its own section, 0 the defaults otherwise. */
+static MENU_NOINLINE InputPadProfile *menu_pad_profile(InputConfig *c, int field, int *scope) {
+    char guid[33];
+    int ov = 0, has = 0;
+    if (!input_active_pad_guid(guid, sizeof guid))
+        for (int k = 0; k < c->n_overrides; k++) has |= !strcasecmp(c->overrides[k].guid, guid);
+    InputPadProfile *p = input_edit_profile(c, guid, field, &ov);
+    if (scope) *scope = ov ? 1 : has ? 2 : 0;
+    return p;
+}
+static const char *menu_scope_suffix(int scope) {
+    return scope == 1 ? " (this controller)" : scope == 2 ? " (all controllers)" : "";
+}
+
+/* reset: back to the default (the defaults' value, or an override's field cleared: it inherits again) */
+static MENU_NOINLINE void bind_set_ex(int a, const char *name, int reset) {
     InputConfig c;
     input_get_config(&c);
-    char *dst = g_bind_pad ? c.pad.bind[a] : c.key[a];
-    snprintf(dst, IN_BIND_LEN, "%s", name);
+    int scope = 0;
+    char *dst = g_bind_pad ? menu_pad_profile(&c, a, &scope)->bind[a] : c.key[a];
+    /* an override's "" inherits: clearing a controller's own binding writes "none" (unbound) */
+    snprintf(dst, IN_BIND_LEN, "%s", scope == 1 && reset ? "" : scope == 1 && !name[0] ? "none" : name);
     if (input_set_config(&c) == 0 && input_save(NULL) == 0) {
-        menu_set_note(name[0] ? "%s = %s (saved)" : "%s cleared (saved)", bind_action_label(a), name);
+        if (reset) menu_set_note("%s reset (saved%s)", bind_action_label(a), menu_scope_suffix(scope));
+        else if (name[0]) menu_set_note("%s = %s (saved%s)", bind_action_label(a), name, menu_scope_suffix(scope));
+        else menu_set_note("%s cleared (saved%s)", bind_action_label(a), menu_scope_suffix(scope));
         ui_osd_toast(bind_action_label(a), name[0] ? name : "Cleared", 1, 1500);
     } else {
         menu_set_note("Cannot save: %s", input_last_error());
     }
 }
+static MENU_NOINLINE void bind_set(int a, const char *name) { bind_set_ex(a, name, 0); }
 
 static MENU_NOINLINE void warp_init(void) {
     if (g_warp_course >= 0) return;
@@ -664,8 +687,10 @@ static MENU_NOINLINE int menu_item_modified(int i, char *def_buf, size_t def_n) 
         InputConfig cur, id;
         input_get_config(&cur);
         input_defaults(&id);
-        const char *sc = g_bind_pad ? cur.pad.bind[a] : cur.key[a];
-        const char *sd = g_bind_pad ? id.pad.bind[a] : id.key[a];
+        /* a controller's own binding (D4): its default is the inherited [gamepad] one, which reset restores */
+        int scope = 0;
+        const char *sc = g_bind_pad ? menu_pad_profile(&cur, a, &scope)->bind[a] : cur.key[a];
+        const char *sd = g_bind_pad ? (scope == 1 ? cur.pad.bind[a] : id.pad.bind[a]) : id.key[a];
         const char *nc = bind_is_empty(sc) ? "" : sc;
         const char *nd = bind_is_empty(sd) ? "" : sd;
         int tog = (cur.toggle >> a) & 1;   /* hold-to-toggle (T / right-stick click) */
@@ -757,7 +782,7 @@ static MENU_NOINLINE int menu_reset_item(int i) {
         input_defaults(&id);
         uint32_t tog = input_toggle_actions();
         if (tog & (1u << a)) input_set_toggle_actions(tog & ~(1u << a));   /* saved by bind_set */
-        bind_set(a, g_bind_pad ? id.pad.bind[a] : id.key[a]);
+        bind_set_ex(a, g_bind_pad ? id.pad.bind[a] : id.key[a], 1);
         return 1;
     }
     switch (i) {
@@ -908,13 +933,15 @@ static MENU_NOINLINE void menu_describe_row(int i, char *lbl, size_t ln, char *v
 
     if (i >= MI_BIND_BASE && i < MI_BIND_BASE + IN_ACTION_COUNT) {
         int a = i - MI_BIND_BASE;
-        snprintf(lbl, ln, "%s", bind_action_label(a));
+        InputConfig c;
+        input_get_config(&c);
+        int scope = 0;
+        const InputPadProfile *prof = g_bind_pad ? menu_pad_profile(&c, a, &scope) : NULL;
+        snprintf(lbl, ln, "%s%s", bind_action_label(a), menu_scope_suffix(scope));
         if (a == g_bind_wait) {
             snprintf(val, vn, g_bind_pad ? "Press button..." : "Press key...");
         } else {
-            InputConfig c;
-            input_get_config(&c);
-            const char *b = g_bind_pad ? c.pad.bind[a] : c.key[a];
+            const char *b = prof ? prof->bind[a] : c.key[a];
             char resolved[IN_BIND_LEN];
             if (g_bind_pad && !strcmp(b, "auto")) {
                 uint32_t id = input_active_pad(NULL, 0);
@@ -1004,9 +1031,11 @@ static MENU_NOINLINE void menu_describe_row(int i, char *lbl, size_t ln, char *v
     case MI_PAD_LAYOUT: {
         InputConfig cfg;
         input_get_config(&cfg);
-        snprintf(lbl, ln, "Button layout");
-        snprintf(val, vn, "%s", cfg.pad.layout == IN_LAYOUT_XBOX ? "Xbox" :
-                 cfg.pad.layout == IN_LAYOUT_LABELS ? "Labels" : "Nintendo");
+        int scope = 0;
+        const InputPadProfile *prof = menu_pad_profile(&cfg, IN_EDIT_LAYOUT, &scope);
+        snprintf(lbl, ln, "Button layout%s", menu_scope_suffix(scope));
+        snprintf(val, vn, "%s", prof->layout == IN_LAYOUT_XBOX ? "Xbox" :
+                 prof->layout == IN_LAYOUT_LABELS ? "Labels" : "Nintendo");
         spec->kind = UI_ROW_CYCLE;
         spec->has_stepper = 1;
         break;
@@ -1486,7 +1515,10 @@ static MENU_NOINLINE void menu_exec_confirm(int i) {
         input_get_config(&c);
         input_defaults(&d);
         for (int a = 0; a < IN_ACTION_COUNT; a++) {
-            if (g_bind_pad) memcpy(c.pad.bind[a], d.pad.bind[a], IN_BIND_LEN);
+            int scope = 0;
+            InputPadProfile *prof = g_bind_pad ? menu_pad_profile(&c, a, &scope) : NULL;
+            if (prof && scope == 1) prof->bind[a][0] = 0;   /* D4: the controller's own binding inherits again */
+            else if (prof) memcpy(c.pad.bind[a], d.pad.bind[a], IN_BIND_LEN);
             else memcpy(c.key[a], d.key[a], IN_BIND_LEN);
         }
         if (input_set_config(&c) == 0 && input_save(NULL) == 0) {
@@ -1560,10 +1592,12 @@ static MENU_NOINLINE void menu_activate(int i, int dir) {
         InputConfig cfg;
         input_get_config(&cfg);
         static const int layouts[] = { IN_LAYOUT_POSITIONAL, IN_LAYOUT_XBOX, IN_LAYOUT_LABELS };
-        int pos = cfg.pad.layout == IN_LAYOUT_XBOX ? 1 : cfg.pad.layout == IN_LAYOUT_LABELS ? 2 : 0;
-        cfg.pad.layout = layouts[(pos + (dir < 0 ? 2 : 1)) % 3];
+        int scope = 0;
+        InputPadProfile *prof = menu_pad_profile(&cfg, IN_EDIT_LAYOUT, &scope);   /* D4 */
+        int pos = prof->layout == IN_LAYOUT_XBOX ? 1 : prof->layout == IN_LAYOUT_LABELS ? 2 : 0;
+        prof->layout = layouts[(pos + (dir < 0 ? 2 : 1)) % 3];
         if (input_set_config(&cfg) || input_save(NULL)) menu_set_note("Cannot save: %s", input_last_error());
-        else menu_set_note("Layout saved. Custom button bindings take priority.");
+        else menu_set_note("Layout saved%s. Custom button bindings take priority.", menu_scope_suffix(scope));
         break;
     }
     case MI_RUMBLE:
@@ -2431,6 +2465,36 @@ static MENU_NOINLINE void menu_event(const SDL_Event *e) {
 }
 
 /* ------------------------------------------------------------------ Workspace Rendering */
+/* PR #152 D1: the controller legends name the buttons that really confirm, cancel, reset and do the
+ * alternate action (input_menu_labels: the effective mapping, as the active controller prints them), so a
+ * Nintendo-layout game on an Xbox pad (Android: east confirms) says "B Restart   A Cancel". */
+enum { LEG_MAIN, LEG_COMPACT, LEG_ZOOM, LEG_LANG, LEG_NAME };
+static MENU_NOINLINE const char *menu_pad_legend(char *buf, size_t n, int which) {
+    InputMenuLabels L;
+    input_menu_labels(input_active_pad(NULL, 0), &L);
+    switch (which) {
+    case LEG_COMPACT:
+        snprintf(buf, n, "D-Pad Nav   |   LB/RB Tab   |   %s Act   |   %s/Start/L3 Close", L.confirm, L.cancel);
+        break;
+    case LEG_ZOOM:
+        snprintf(buf, n, "Left/Right Zoom   |   %s Preview In-Game   |   %s Reset 100%%   |   %s Close",
+                 L.alt, L.reset, L.cancel);
+        break;
+    case LEG_LANG:
+        snprintf(buf, n, "Unsaved progress will be lost!   %s Restart   %s Cancel", L.confirm, L.cancel);
+        break;
+    case LEG_NAME:
+        snprintf(buf, n, "Type name / Enter OK / Esc Cancel   |   Pad: Up/Down letter, Right/%s add, Left/%s del, Start OK",
+                 L.confirm, L.cancel);
+        break;
+    default:
+        snprintf(buf, n, "D-Pad Nav / Adjust   |   LB/RB Sections   |   %s Activate   |   %s Reset Default   |   "
+                 "%s/Start/L3 Close", L.confirm, L.reset, L.cancel);
+        break;
+    }
+    return buf;
+}
+
 static MENU_NOINLINE void menu_draw(int ww, int wh) {
     if (ww <= 0 || wh <= 0) return;
 
@@ -2719,23 +2783,24 @@ static MENU_NOINLINE void menu_draw(int ww, int wh) {
         UiRect fr = g_menu_wl.footer;
         ui_rect((UiRect){ fr.x, fr.y, fr.w, 1.0f }, UI_COL_BORDER);
         UiRect lr = { fr.x + 4.0f * dp, fr.y + 4.0f * dp, fr.w - 8.0f * dp, fr.h - 4.0f * dp };
+        char padleg[200];
         if (g_confirm_mi == MI_LANG) {
             ui_text_clipped_left(lr, 0.0f, sub_px, UI_COL_GOLD,
-                g_input_hint_kind == 1 ? "Unsaved progress will be lost!   A Restart   B Cancel" :
+                g_input_hint_kind == 1 ? menu_pad_legend(padleg, sizeof padleg, LEG_LANG) :
                                          "Unsaved progress will be lost!   Enter Restart   Esc Cancel");
         } else if (g_menu_wl.detail_card.w <= 0.0f && g_menu_note_live[0]) {
             ui_text_clipped_left(lr, 0.0f, sub_px, UI_COL_GOLD, g_menu_note_live);
         } else {
             const char *legend =
-                g_input_hint_kind == 1 ? "D-Pad Nav / Adjust   |   LB/RB Sections   |   A Activate   |   X Reset Default   |   B/Start/L3 Close" :
+                g_input_hint_kind == 1 ? menu_pad_legend(padleg, sizeof padleg, LEG_MAIN) :
                 g_input_hint_kind == 2 ? "Tap Section / Item   |   Drag Sliders   |   Swipe List   |   Back Close" :
                                          "Up/Down Select   |   Left/Right Adjust   |   Tab Sections   |   Enter Activate   |   Backspace Reset   |   Esc Close";
             if (g_menu_wl.m.bp == UI_BP_COMPACT) {
-                legend = g_input_hint_kind == 1 ? "D-Pad Nav   |   LB/RB Tab   |   A Act   |   B/Start/L3 Close" :
+                legend = g_input_hint_kind == 1 ? menu_pad_legend(padleg, sizeof padleg, LEG_COMPACT) :
                          g_input_hint_kind == 2 ? "Tap Section / Item   |   Swipe List   |   X Close" :
                                                   "Up/Down   |   Tab   |   Enter Act   |   Esc Close";
             } else if (g_menu_cur == UI_SEC_DISPLAY && (sel_mi == MI_ZOOM || sel_mi == MI_ZOOM_PREVIEW)) {
-                legend = g_input_hint_kind == 1 ? "Left/Right Zoom   |   Y Preview In-Game   |   X Reset 100%   |   B Close" :
+                legend = g_input_hint_kind == 1 ? menu_pad_legend(padleg, sizeof padleg, LEG_ZOOM) :
                                                   "Left/Right Zoom   |   P / Click Preview: Live In-Game   |   Backspace Reset   |   Esc Close";
             }
             ui_text_clipped_left(lr, 0.0f, sub_px, UI_COL_INK_MUTED, legend);
@@ -3150,8 +3215,9 @@ static MENU_NOINLINE void ne_draw(int ww, int wh) {
     ui_text_centered_y(g_ne_layout.ok_btn, 0, 2.0f, kpx, UI_COL_EMERALD, "OK");
 
     if (g_ne_layout.hint.h > 0.0f) {
+        char padleg[200];
         ui_text_clipped_left(g_ne_layout.hint, 0.0f, uid_maxf(11.0f * dp, 11.0f), UI_COL_INK_DIM,
-                             "Type name / Enter OK / Esc Cancel   |   Pad: Up/Down letter, Right/A add, Left/B del, Start OK");
+                             menu_pad_legend(padleg, sizeof padleg, LEG_NAME));
     }
     ui_end();
 }

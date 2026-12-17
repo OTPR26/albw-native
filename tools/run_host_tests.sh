@@ -703,6 +703,10 @@ suite_platform_standalone() {
             clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-unused-parameter -Inative/include -Inative/platform "${SDL_CFLAGS[@]}" \
                 native/platform/qol.c native/platform/test/input_test.c -lm -lpthread -o "$TMP/input_test$m" || return 1
             "$TMP/input_test$m" || return 1
+            # the Android flavour (menu face buttons and legends follow the A/B/X/Y layout, PR #152 D1)
+            clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-unused-parameter -DALBW_ANDROID -Inative/include -Inative/platform "${SDL_CFLAGS[@]}" \
+                native/platform/qol.c native/platform/test/input_test.c -lm -lpthread -o "$TMP/input_test_android$m" || return 1
+            "$TMP/input_test_android$m" > /dev/null || return 1
         fi
     done
 }
@@ -911,6 +915,13 @@ suite_runtime_ss_compile() {
         # savestate.c refuses a damaged renderer section before the write-back (GitHub #119)
         awk '/render_pool_check\(pool, pn\)/ { c = NR } /2\. write back/ { w = NR } END { exit !(c && w && c < w) }' \
             native/runtime/savestate.c || { echo "savestate.c: renderer section checks must run before the write-back" >&2; return 1; }
+        # VRAM in save states (PR #152 D3): session-only unless VRAM is at its fixed address, the saved base
+        # checked on load; Android's boot.c reserves the same fixed address gfx.c maps
+        sed -n '/ALBW_SS_VRAM_BEGIN/,/ALBW_SS_VRAM_END/p' native/runtime/savestate.c > "$TMP/ssbuf/ss_vram_block.inc" || return 1
+        grep -q 'ss_vram_base_check' "$TMP/ssbuf/ss_vram_block.inc" || { echo "savestate.c: no ALBW_SS_VRAM block" >&2; return 1; }
+        clang "${cf[@]}" -Werror -I"$TMP/ssbuf" native/runtime/test/ss_vram_test.c -o "$TMP/ss_vram_test_$m" || return 1
+        "$TMP/ss_vram_test_$m" || return 1
+        grep -qE '^#define VRAM_BASE_ARM64 0x2C000000u' packaging/android/boot.c || { echo "boot.c: ARM64 VRAM reservation is not 0x2C000000 (runtime.h ALBW_VRAM_ARM64_BASE)" >&2; return 1; }
         clang "${cf[@]}" -Werror native/runtime/test/ss_romfs_test.c -o "$TMP/ss_romfs_test_$m" || return 1
         "$TMP/ss_romfs_test_$m" || return 1
         resolve_sdl_cflags "$m"

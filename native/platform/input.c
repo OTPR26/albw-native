@@ -624,12 +624,94 @@ int input_menu_button(uint32_t id, int button) {
 #ifdef ALBW_ANDROID
     return in_menu_face(id, button);
 #else
-    /* Desktop: south accepts and east cancels whatever the layout, as the menu legends
-     * ("A Activate", "A Restart   B Cancel") and the zoom preview (platform.c) assume. */
+    /* Desktop: south accepts and east cancels whatever the layout (the legends name those buttons as
+     * the controller prints them: input_menu_labels). */
     (void)in_menu_face;
     (void)id;
     return button;
 #endif
+}
+
+/* in_menu_face's inverse: the physical face button that in_menu_face turns into `menu` */
+static int in_menu_physical_face(uint32_t id, int menu) {
+    pthread_mutex_lock(&in_mu);
+    in_Pad *p = in_find_pad(id);
+    if (p) for (int a = IN_A; a <= IN_Y; ++a) {
+        if ((int)in_xbox_face[a] == menu) {
+            menu = (int)in_face(p, a);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&in_mu);
+    return menu;
+}
+
+int input_menu_physical(uint32_t id, int menu) {
+#ifdef ALBW_ANDROID
+    return in_menu_physical_face(id, menu);
+#else
+    (void)in_menu_physical_face;
+    (void)id;
+    return menu;
+#endif
+}
+
+/* the name printed on a face button: SDL's label for this controller, else the Xbox name of its position
+ * (SDL's own convention: south A, east B, west X, north Y) */
+static const char *in_label_text(SDL_GamepadButtonLabel l, int button) {
+    switch (l) {
+    case SDL_GAMEPAD_BUTTON_LABEL_A: return "A";
+    case SDL_GAMEPAD_BUTTON_LABEL_B: return "B";
+    case SDL_GAMEPAD_BUTTON_LABEL_X: return "X";
+    case SDL_GAMEPAD_BUTTON_LABEL_Y: return "Y";
+    case SDL_GAMEPAD_BUTTON_LABEL_CROSS: return "Cross";
+    case SDL_GAMEPAD_BUTTON_LABEL_CIRCLE: return "Circle";
+    case SDL_GAMEPAD_BUTTON_LABEL_SQUARE: return "Square";
+    case SDL_GAMEPAD_BUTTON_LABEL_TRIANGLE: return "Triangle";
+    default: break;
+    }
+    switch (button) {
+    case SDL_GAMEPAD_BUTTON_SOUTH: return "A";
+    case SDL_GAMEPAD_BUTTON_EAST: return "B";
+    case SDL_GAMEPAD_BUTTON_WEST: return "X";
+    case SDL_GAMEPAD_BUTTON_NORTH: return "Y";
+    default: return "?";
+    }
+}
+
+const char *input_button_label(uint32_t id, int button) {
+    pthread_mutex_lock(&in_mu);
+    in_Pad *p = id ? in_find_pad(id) : NULL;
+    SDL_GamepadButtonLabel l = p ? SDL_GetGamepadButtonLabel(p->gp, (SDL_GamepadButton)button)
+                                 : SDL_GAMEPAD_BUTTON_LABEL_UNKNOWN;
+    pthread_mutex_unlock(&in_mu);
+    return in_label_text(l, button);
+}
+
+static void in_menu_labels_for(uint32_t id, int android, InputMenuLabels *out) {
+    static const int menu[4] = {SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_WEST,
+                                SDL_GAMEPAD_BUTTON_NORTH};
+    const char **dst[4] = {&out->confirm, &out->cancel, &out->reset, &out->alt};
+    for (int m = 0; m < 4; ++m) {
+        int phys = android ? in_menu_physical_face(id, menu[m]) : menu[m];
+        *dst[m] = input_button_label(id, phys);
+    }
+}
+
+void input_menu_labels(uint32_t id, InputMenuLabels *out) {
+#ifdef ALBW_ANDROID
+    in_menu_labels_for(id, 1, out);
+#else
+    in_menu_labels_for(id, 0, out);
+#endif
+}
+
+int input_active_pad_guid(char *guid, size_t size) {
+    pthread_mutex_lock(&in_mu);
+    in_Pad *p = in_find_pad(in_active_id);
+    if (guid && size) snprintf(guid, size, "%s", p ? p->guid : "");
+    pthread_mutex_unlock(&in_mu);
+    return p ? 0 : -1;
 }
 
 int input_pad_count(void) {
@@ -1501,6 +1583,18 @@ int input_controllers(InputControllerInfo *out, int max) {
     int total = in_npads;
     pthread_mutex_unlock(&in_mu);
     return total;
+}
+
+InputPadProfile *input_edit_profile(InputConfig *c, const char *guid, int field, int *is_override) {
+    InputPadProfile *o = NULL;
+    if (guid && guid[0]) o = (InputPadProfile *)in_find_override(c, guid);
+    int set = 0;
+    if (o) {
+        if (field == IN_EDIT_LAYOUT) set = o->layout != IN_UNSET;
+        else if ((unsigned)field < IN_ACTION_COUNT) set = o->bind[field][0] != 0;
+    }
+    if (is_override) *is_override = set;
+    return set ? o : &c->pad;
 }
 
 int input_effective_binding(uint32_t id, InAction a, char *out, size_t n) {

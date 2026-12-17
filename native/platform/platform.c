@@ -1643,8 +1643,12 @@ static void plat_layout_update(void) {
     SDL_GetWindowSizeInPixels(win, &ww, &wh);
     if (g_menu_overlay) overlay_layout(ww, wh, &g_layout);
     else layout_compute(&g_layout_cfg, ww, wh, &g_layout);
+#ifdef ALBW_ANDROID
+    /* the half-size file list over the top screen's file bar (PR #152 D2: Android only until a desktop
+       single-screen check, e.g. on the Deck) */
     if (!g_menu_overlay && g_ss_front && g_layout_cfg.show_bottom && plat_single_screen_active())
         layout_file_select(&g_layout);
+#endif
 #ifdef ALBW_ANDROID
     if (s2_active()) layout_compute_single(&g_layout_cfg, SCREEN_TOP, ww, wh, &g_layout);   /* bottom: second display */
     vpad_layout(ww, wh, &g_layout);   /* portrait: screens at the top, controls below */
@@ -3769,9 +3773,15 @@ static __attribute__((noinline)) void frame_pace(uint64_t now, uint64_t swap_ret
 #include "menu.c"      /* Pause workspace & Name Entry overlay (pauses inside plat_end_frame) */
 #include "qol_plat.c"  /* quality-of-life features: background, record / replay, report, light */
 #include "perf.c"      /* perf metrics: the summary line, ALBW_FRAME_MS, the total line */
-/* Demo1 has no field player. Use the validated scene manager even with metrics off. */
+/* Demo1 has no field player. Use the validated scene manager even with metrics off. Android only (PR #152 D2):
+ * desktop single-screen keeps the bottom screen up until the first player update, as before, until a desktop
+ * check widens it. */
 static int opening_demo_active(void) {
+#ifdef ALBW_ANDROID
     return perf_area() == PS_AREA(8, 0);
+#else
+    return 0;
+#endif
 }
 
 #ifdef ALBW_ANDROID

@@ -80,8 +80,17 @@ SDL_GamepadType SDL_GetGamepadType(SDL_Gamepad *g) { (void)g; return SDL_GAMEPAD
 const char *SDL_GetGamepadStringForType(SDL_GamepadType t) { (void)t; return "xboxone"; }
 Uint16 SDL_GetGamepadVendor(SDL_Gamepad *g) { (void)g; return 0x045e; }
 Uint16 SDL_GetGamepadProduct(SDL_Gamepad *g) { (void)g; return 0x02ea; }
+static int g_label_style;   /* 0: Xbox labels (south A), 1: Nintendo labels (east A), 2: none known */
 SDL_GamepadButtonLabel SDL_GetGamepadButtonLabel(SDL_Gamepad *g, SDL_GamepadButton b) {
     (void)g;
+    if (g_label_style == 2) return SDL_GAMEPAD_BUTTON_LABEL_UNKNOWN;
+    if (g_label_style == 1) switch (b) {
+    case SDL_GAMEPAD_BUTTON_EAST: return SDL_GAMEPAD_BUTTON_LABEL_A;
+    case SDL_GAMEPAD_BUTTON_SOUTH: return SDL_GAMEPAD_BUTTON_LABEL_B;
+    case SDL_GAMEPAD_BUTTON_NORTH: return SDL_GAMEPAD_BUTTON_LABEL_X;
+    case SDL_GAMEPAD_BUTTON_WEST: return SDL_GAMEPAD_BUTTON_LABEL_Y;
+    default: return SDL_GAMEPAD_BUTTON_LABEL_UNKNOWN;
+    }
     switch (b) {
     case SDL_GAMEPAD_BUTTON_SOUTH: return SDL_GAMEPAD_BUTTON_LABEL_A;
     case SDL_GAMEPAD_BUTTON_EAST: return SDL_GAMEPAD_BUTTON_LABEL_B;
@@ -582,12 +591,111 @@ static void test_face_layouts(void) {
     input_shutdown();
 }
 
+/* D1 (PR #152): the menu legends name the button that really does each menu action: the physical button that
+ * input_menu_button turns into south (confirm), east (cancel / close), west (reset) or north, as the active
+ * controller prints it. Android follows the A/B/X/Y layout; desktop keeps the physical meaning. */
+static void test_menu_legend_labels(void) {
+    InputConfig cfg;
+    input_defaults(&cfg);
+    CHECK(input_set_config(&cfg) == 0);
+    InputMenuLabels L;
+    input_menu_labels(0, &L);   /* no controller: the Xbox names the legends always used */
+    CHECK(!strcmp(L.confirm, "A") && !strcmp(L.cancel, "B") && !strcmp(L.reset, "X") && !strcmp(L.alt, "Y"));
+    SDL_Event ev = {0};
+    ev.type = SDL_EVENT_GAMEPAD_ADDED;
+    ev.gdevice.which = MOCK_PAD_ID;
+    static const int menu[4] = {SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_WEST,
+                                SDL_GAMEPAD_BUTTON_NORTH};
+    for (int style = 0; style < 3; ++style) {
+        g_label_style = style;
+        input_handle_event(&ev);   /* (re)read the labels */
+        for (int layout = 0; layout <= IN_LAYOUT_XBOX; ++layout) {
+            cfg.pad.layout = layout;
+            CHECK(input_set_config(&cfg) == 0);
+            for (int android = 0; android < 2; ++android) {
+                in_menu_labels_for(MOCK_PAD_ID, android, &L);
+                const char *got[4] = {L.confirm, L.cancel, L.reset, L.alt};
+                for (int m = 0; m < 4; ++m) {
+                    int phys = android ? in_menu_physical_face(MOCK_PAD_ID, menu[m]) : menu[m];
+                    /* the inverse of the menu mapping, and that button's printed label */
+                    CHECK((android ? in_menu_face(MOCK_PAD_ID, phys) : phys) == menu[m]);
+                    CHECK(!strcmp(got[m], input_button_label(MOCK_PAD_ID, phys)));
+                }
+            }
+        }
+        /* the PR #152 D1 case: an Xbox pad on the default (Nintendo positions) layout on Android: east
+         * confirms (it is the 3DS A), and the Xbox pad prints B on it */
+        cfg.pad.layout = IN_LAYOUT_POSITIONAL;
+        CHECK(input_set_config(&cfg) == 0);
+        in_menu_labels_for(MOCK_PAD_ID, 1, &L);
+        if (style == 0) CHECK(!strcmp(L.confirm, "B") && !strcmp(L.cancel, "A") && !strcmp(L.reset, "Y") && !strcmp(L.alt, "X"));
+        if (style == 1) CHECK(!strcmp(L.confirm, "A") && !strcmp(L.cancel, "B") && !strcmp(L.reset, "X") && !strcmp(L.alt, "Y"));
+        /* desktop: south confirms; a Nintendo pad prints B there */
+        in_menu_labels_for(MOCK_PAD_ID, 0, &L);
+        if (style == 0) CHECK(!strcmp(L.confirm, "A") && !strcmp(L.cancel, "B"));
+        if (style == 1) CHECK(!strcmp(L.confirm, "B") && !strcmp(L.cancel, "A"));
+        if (style == 2) CHECK(!strcmp(L.confirm, "A") && !strcmp(L.cancel, "B"));   /* unknown: positions */
+        InputMenuLabels P;
+        input_menu_labels(MOCK_PAD_ID, &P);
+#ifdef ALBW_ANDROID
+        in_menu_labels_for(MOCK_PAD_ID, 1, &L);
+#endif
+        CHECK(!strcmp(P.confirm, L.confirm) && !strcmp(P.cancel, L.cancel));
+    }
+    g_label_style = 0;
+    ev.type = SDL_EVENT_GAMEPAD_REMOVED;
+    input_handle_event(&ev);
+    input_shutdown();
+}
+
+/* D4 (PR #152): the pause menu edits the field that is in effect for the active controller: its
+ * [gamepad <GUID>] override when that sets the field, else the [gamepad] defaults (inherited fields). */
+static void test_edit_profile(void) {
+    InputConfig cfg;
+    input_defaults(&cfg);
+    int ov = -1;
+    CHECK(input_edit_profile(&cfg, "", IN_A, &ov) == &cfg.pad && ov == 0);
+    CHECK(input_edit_profile(&cfg, "0100", IN_EDIT_LAYOUT, &ov) == &cfg.pad && ov == 0);
+    cfg.n_overrides = 1;
+    InputPadProfile *o = &cfg.overrides[0];
+    memset(o, 0, sizeof *o);
+    snprintf(o->guid, sizeof o->guid, "01000000000000000000000000000000");
+    o->layout = o->circle_pad = o->c_stick = IN_UNSET;
+    o->stick_deadzone = o->cstick_deadzone = o->stick_outer = o->trigger_threshold = IN_UNSET;
+    snprintf(o->bind[IN_A], IN_BIND_LEN, "south");
+    const char *g = "01000000000000000000000000000000";
+    CHECK(input_edit_profile(&cfg, g, IN_A, &ov) == o && ov == 1);             /* set in the override */
+    CHECK(input_edit_profile(&cfg, g, IN_B, &ov) == &cfg.pad && ov == 0);      /* inherited */
+    CHECK(input_edit_profile(&cfg, g, IN_EDIT_LAYOUT, &ov) == &cfg.pad && ov == 0);
+    o->layout = IN_LAYOUT_XBOX;
+    CHECK(input_edit_profile(&cfg, g, IN_EDIT_LAYOUT, &ov) == o && ov == 1);
+    CHECK(input_edit_profile(&cfg, "02000000000000000000000000000000", IN_A, &ov) == &cfg.pad && ov == 0);
+    CHECK(input_edit_profile(&cfg, NULL, IN_A, &ov) == &cfg.pad && ov == 0);
+    /* GUIDs compare case-insensitively, as the [gamepad <GUID>] lookup does */
+    CHECK(input_edit_profile(&cfg, "01000000000000000000000000000000", IN_A, NULL) == o);
+    /* the active controller's GUID (the key of its override section) */
+    CHECK(input_set_config(&cfg) == 0);
+    char guid[33] = "x";
+    CHECK(input_active_pad_guid(guid, sizeof guid) == -1 && guid[0] == 0);
+    SDL_Event ev = {0};
+    ev.type = SDL_EVENT_GAMEPAD_ADDED;
+    ev.gdevice.which = MOCK_PAD_ID;
+    input_handle_event(&ev);
+    CHECK(input_active_pad_guid(guid, sizeof guid) == 0 && !strcmp(guid, g));
+    CHECK(input_edit_profile(&cfg, guid, IN_A, &ov) == o && ov == 1);
+    ev.type = SDL_EVENT_GAMEPAD_REMOVED;
+    input_handle_event(&ev);
+    input_shutdown();
+}
+
 int main(void) {
     test_boot_held_l3();   /* first: needs the process-start edge state */
     test_defaults_and_migration();
     test_l3_r3_and_suppression();
     test_screen_in_quit_chord();
     test_face_layouts();
+    test_menu_legend_labels();
+    test_edit_profile();
     printf("input: %d checks, %d failed (%d-bit)\n", g_checks, g_fail, (int)(sizeof(void *) * 8));
     return g_fail != 0;
 }

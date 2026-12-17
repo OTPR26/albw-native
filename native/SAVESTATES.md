@@ -34,6 +34,12 @@ material registries and the light side table are saved by value. Loading a slot 
 thread starts one on that slot ("vessel") which restores itself. The stack-protector canary of the
 saving run is carried over (restored frames hold it).
 
+VRAM's fixed address is 0x1F000000 (experimental ARM64 Android: 0x2C000000, runtime.h
+`ALBW_VRAM_HOME`; ART's main space covers 0x1F000000 there). A run whose areas or VRAM could not
+get their fixed addresses saves this-run-only states ("- this run only"). Every state records its
+VRAM base (section VBAS) and a load into VRAM elsewhere is refused with both addresses, never
+accepted silently (PR #152 D3; `native/runtime/test/ss_vram_test.c`).
+
 What a state holds (native/runtime/savestate.c):
 - game memory: heap + device memory (sdk/memory.c), VRAM, the game's data/bss and the static data
   of every native module that holds game state (`build/albw.ssmap`, from the link map by

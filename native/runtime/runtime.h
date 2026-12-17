@@ -52,6 +52,20 @@ void albw_ss_host_leave(void);
 /* fixed-address memory for persistent save states (pmem.c) */
 enum { PMEM_HEAP, PMEM_DEVICE, PMEM_ARENA, PMEM_STACKS, PMEM_COUNT };
 void pmem_init(void);                       /* first thing in main */
+/* VRAM's fixed address: sdk/gfx.c maps VRAM there when it is free. The 3DS's own 0x1F000000; on ARM64
+ * Android 0x2C000000 (ART's main space covers 0x1F000000; the ARM64 pmem areas leave this range free and
+ * packaging/android/boot.c reserves it). A state saved with VRAM anywhere else is this-run-only, and every
+ * state records its VRAM base, checked on load (savestate.c, PR #152 D3). */
+#define ALBW_VRAM_3DS_BASE   0x1F000000u
+#define ALBW_VRAM_ARM64_BASE 0x2C000000u
+#define ALBW_VRAM_SIZE       0x00600000u
+static inline uint32_t albw_vram_home_for(int arm64) { return arm64 ? ALBW_VRAM_ARM64_BASE : ALBW_VRAM_3DS_BASE; }
+#ifdef ALBW_ARM64_LAYOUT
+#define ALBW_VRAM_HOME ALBW_VRAM_ARM64_BASE
+#else
+#define ALBW_VRAM_HOME ALBW_VRAM_3DS_BASE
+#endif
+int albw_vram_fixed(void);                  /* sdk/gfx.c: VRAM is at ALBW_VRAM_HOME */
 int pmem_fixed(void);                       /* all areas at their fixed addresses */
 void *pmem_area(int area, size_t *size);    /* reserved (PROT_NONE) area base */
 #ifdef ALBW_ARM64_LAYOUT

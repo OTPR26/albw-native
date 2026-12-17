@@ -65,6 +65,10 @@ void pmem_init(void) {
             if (!p) runtime_fatal("pmem: cannot map %#zx bytes", AREA[i].size);
         }
         g_base[i] = p;
+        /* VRAM's fixed address stays outside every area (sdk/gfx.c maps it after these) */
+        if ((uintptr_t)p < ALBW_VRAM_HOME + ALBW_VRAM_SIZE && (uintptr_t)p + AREA[i].size > ALBW_VRAM_HOME)
+            fprintf(stderr, "pmem: area %d (%p +%#zx) covers VRAM's fixed address %#x: save states will not "
+                            "survive a restart\n", i, p, AREA[i].size, ALBW_VRAM_HOME);
 #ifdef ALBW_ARM64_LAYOUT
         fprintf(stderr, "pmem: ARM64 area %d at %p (+%#zx)%s\n", i, p, AREA[i].size,
                 p == (void *)AREA[i].base ? " (fixed)" : " (fallback)");

@@ -124,8 +124,8 @@ enum { PICA_RGBA8 = 0, PICA_RGB8 = 1, PICA_RGB565 = 2, PICA_RGB5A1 = 3, PICA_RGB
 #define AREA_VRAMB 0x30000
 
 /* VRAM: 3DS virtual layout 0x1F000000..0x1F5FFFFF, VRAM-A = first half, VRAM-B = second half */
-#define VRAM_3DS_BASE 0x1F000000u
-#define VRAM_SIZE     0x600000u
+#define VRAM_3DS_BASE ALBW_VRAM_HOME   /* runtime.h: 0x1F000000; ARM64 0x2C000000 (PR #152 D3) */
+#define VRAM_SIZE     ALBW_VRAM_SIZE
 #define VRAM_HALF     0x300000u
 
 #define VBLANK_NS 16666667ull       /* ALBW_PACING_LEGACY=1: the old host vblank, a 60 Hz grid of its own */
@@ -349,6 +349,12 @@ static void ensure_init(void) { pthread_once(&g_once, init_once); }
 uint32_t albw_vram_base(void) {
     ensure_init();
     return (uint32_t)(uintptr_t)g_vram;
+}
+
+/* VRAM at its fixed address (runtime.h ALBW_VRAM_HOME): states made with it elsewhere are this-run-only */
+int albw_vram_fixed(void) {
+    ensure_init();
+    return (uintptr_t)g_vram == (uintptr_t)VRAM_3DS_BASE;
 }
 
 static void lock(void) { ensure_init(); pthread_mutex_lock(&g_lock); }
