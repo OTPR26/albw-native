@@ -1785,5 +1785,81 @@ class ExtractCode(unittest.TestCase):
             extract_code.EU_SHA1 = real
 
 
+class Arm64SourceFixStaging(unittest.TestCase):
+    """--arch android-arm64: tools/arm64/source_fixes.py rewrites the staged copy of a snapshot text in
+    place, so the copy is newer than the snapshot and the timestamp rule never stages it again. A
+    changed (or removed) rewrite must still start from the snapshot's text, not from the old rewrite."""
+    CALL = "(**(code **)(*unaff_r7 + 0xc))(unaff_r7);"
+
+    def setUp(self):
+        import arm64.source_fixes as sf
+        self.sf_path = sf.__file__
+        with open(self.sf_path, encoding="utf-8") as fh:
+            self.sf_text = fh.read()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.snap = os.path.join(self.tmp.name, "snap", "src")
+        self.out = os.path.join(self.tmp.name, "out")
+        old = time.time_ns() - 100 * 10**9
+        self.name = os.path.join("ghidra_fallback", "x", "func_003F9538.c")
+        write(os.path.join(self.snap, self.name), "\n".join([self.CALL] * 8) + "\n", old)
+        write(os.path.join(self.snap, "other.c"), "int other;\n", old)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def fixer(self, text):
+        """a source_fixes module built from text, and the stamp the build would key it by"""
+        ns = {"__name__": "source_fixes_variant", "__file__": self.sf_path}
+        exec(compile(text, self.sf_path, "exec"), ns)
+        return ns["fix_source"], __import__("hashlib").sha256(text.encode()).hexdigest()
+
+    def build(self, text):
+        """stage the snapshot, then rewrite the staged copies as _build_one does; the staged text"""
+        fix, stamp = self.fixer(text)
+        bd.stage_snapshot_sources(self.snap, self.out, fixes_stamp=stamp)
+        for name in (self.name, "other.c"):
+            fix(os.path.join(self.out, name))
+        with open(os.path.join(self.out, self.name), encoding="utf-8") as fh:
+            return fh.read()
+
+    def clean_build(self, text):
+        shutil.rmtree(self.out, ignore_errors=True)
+        return self.build(text)
+
+    def test_changed_fix_restages(self):
+        self.build(self.sf_text)
+        changed = self.sf_text.replace("'*(int *)(param_1 + 0x18)'", "'*(int *)(param_1 + 0x1c)'")
+        self.assertNotEqual(changed, self.sf_text, "the test's edit no longer applies to source_fixes.py")
+        got = self.build(changed)
+        self.assertIn("param_1 + 0x1c", got)
+        self.assertEqual(got, self.clean_build(changed))
+
+    def test_removed_fix_restages(self):
+        self.build(self.sf_text)
+        removed = self.sf_text.replace("if path.name == 'func_003F9538.c':", "if False:")
+        self.assertNotEqual(removed, self.sf_text, "the test's edit no longer applies to source_fixes.py")
+        got = self.build(removed)
+        self.assertEqual(got, "\n".join([self.CALL] * 8) + "\n")
+        self.assertEqual(got, self.clean_build(removed))
+
+    def test_same_fix_keeps_the_staged_copy(self):
+        """the same rewrite: nothing is staged again, the timestamps stay (no rebuild)"""
+        self.build(self.sf_text)
+        before = {n: mtime(os.path.join(self.out, n)) for n in (self.name, "other.c")}
+        fix, stamp = self.fixer(self.sf_text)
+        self.assertEqual(bd.stage_snapshot_sources(self.snap, self.out, fixes_stamp=stamp), 0)
+        for n in (self.name, "other.c"):
+            fix(os.path.join(self.out, n))
+        self.assertEqual(before, {n: mtime(os.path.join(self.out, n)) for n in (self.name, "other.c")})
+
+    def test_force_restages(self):
+        """ALBW_ARM64_FORCE_REBUILD=1 starts from the snapshot's texts too"""
+        self.build(self.sf_text)
+        _, stamp = self.fixer(self.sf_text)
+        self.assertEqual(bd.stage_snapshot_sources(self.snap, self.out, fixes_stamp=stamp, force=True), 1)
+        with open(os.path.join(self.out, self.name), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "\n".join([self.CALL] * 8) + "\n")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

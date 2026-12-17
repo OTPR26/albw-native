@@ -1578,6 +1578,48 @@ def snapshot_op_new_size(out):
     return n, touched
 
 
+ARM64_FIXES_STAMP = ".arm64_source_fixes"
+
+
+def stage_snapshot_sources(snap_src, out, fixes_stamp=None, force=False):
+    """Copy the snapshot's texts into out where the copy is missing or older; returns the count.
+
+    fixes_stamp (--arch android-arm64): the digest of tools/arm64/source_fixes.py, which rewrites the
+    staged copies in place (so they are newer than the snapshot and never staged again by time). When
+    it differs from the one the copies were rewritten by, or with force, every copy whose bytes differ
+    from the snapshot's is staged again, so a changed or removed rewrite starts from the snapshot's text.
+    """
+    stamp_path = os.path.join(out, ARM64_FIXES_STAMP)
+    restage = force
+    if fixes_stamp is not None and not restage:
+        try:
+            with open(stamp_path, encoding="utf-8") as fh:
+                restage = fh.read().strip() != fixes_stamp
+        except FileNotFoundError:
+            restage = True
+
+    def differs(src, dst):
+        with open(src, "rb") as a, open(dst, "rb") as b:
+            return a.read() != b.read()
+    n = 0
+    for base, _, files in os.walk(snap_src):
+        rel = os.path.relpath(base, snap_src)
+        for f in files:
+            src, dst = os.path.join(base, f), os.path.join(out, rel, f)
+            if (not os.path.exists(dst) or os.path.getmtime(dst) < os.path.getmtime(src)
+                    or (restage and differs(src, dst))):
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(src, dst)
+                os.utime(dst)   # newer than any object built from an older text
+                n += 1
+    if fixes_stamp is not None and restage:
+        # written once the snapshot's texts are back: a build stopped after this point rewrites each
+        # copy from the snapshot's text when its job runs
+        with open(stamp_path, "w", encoding="utf-8") as fh:
+            fh.write(fixes_stamp + "\n")
+    return n
+
+
 def snapshot_main(a):
     """Compile the source snapshot (decomp/src, decomp/jobs.json) exactly as the converted build did:
     same flags (round-3 V4 stage 2), no conversion step, the snapshot's texts are final."""
@@ -1600,16 +1642,13 @@ def snapshot_main(a):
     if os.path.exists(rt3):
         RETURNS_THIS = set(json.load(open(rt3)))
     # sources and headers into build/decomp (fresh copies only where the snapshot is newer)
-    n = 0
-    for base, _, files in os.walk(os.path.join(snap, "src")):
-        rel = os.path.relpath(base, os.path.join(snap, "src"))
-        for f in files:
-            src, dst = os.path.join(base, f), os.path.join(OUT, rel, f)
-            if not os.path.exists(dst) or os.path.getmtime(dst) < os.path.getmtime(src):
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                shutil.copy2(src, dst)
-                os.utime(dst)   # newer than any object built from an older text
-                n += 1
+    fixes_stamp = None
+    if ARM64_BRIDGE:   # the in-place ARM64 rewrites (tools/arm64/source_fixes.py) start from these texts
+        import hashlib
+        with open(os.path.join(ROOT, "tools", "arm64", "source_fixes.py"), "rb") as fh:
+            fixes_stamp = hashlib.sha256(fh.read()).hexdigest()
+    n = stage_snapshot_sources(os.path.join(snap, "src"), OUT, fixes_stamp,
+                               force=bool(ARM64_BRIDGE) and os.environ.get("ALBW_ARM64_FORCE_REBUILD") == "1")
     inc = os.path.join(OUT, "shared", "include")
     if os.path.isdir(inc):
         shutil.rmtree(inc)
