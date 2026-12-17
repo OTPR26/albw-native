@@ -1785,6 +1785,26 @@ class ExtractCode(unittest.TestCase):
             extract_code.EU_SHA1 = real
 
 
+class Arm64JobKey(unittest.TestCase):
+    """--arch android-arm64: the JobCache key covers the NDK (its sysroot headers are outside the
+    include scan), so an NDK replaced at the same path rebuilds (PR #152 review F4)"""
+
+    def test_ndk_revision_in_key(self):
+        saved = (bd.ARM64_BRIDGE, bd.NDK)
+        with tempfile.TemporaryDirectory() as t:
+            try:
+                bd.ARM64_BRIDGE = os.path.join(t, "bridge")
+                write(bd.ARM64_BRIDGE, "bridge\n")
+                bd.NDK = os.path.join(t, "ndk")
+                keys = []
+                for rev in ("30.0.14904198", "30.0.14904199"):
+                    write(os.path.join(bd.NDK, "source.properties"), "Pkg.Revision = %s\n" % rev)
+                    keys.append(bd.JobCache(os.path.join(t, "out")).tools)
+                self.assertNotEqual(keys[0], keys[1])
+            finally:
+                bd.ARM64_BRIDGE, bd.NDK = saved
+
+
 class Arm64SourceFixStaging(unittest.TestCase):
     """--arch android-arm64: tools/arm64/source_fixes.py rewrites the staged copy of a snapshot text in
     place, so the copy is newer than the snapshot and the timestamp rule never stages it again. A

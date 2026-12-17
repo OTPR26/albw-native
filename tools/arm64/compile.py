@@ -158,9 +158,33 @@ def _record(obj, commands, files, tools):
             'files': {str(f): _file_sha256(f) for f in files}, 'object': _file_sha256(obj)}
 
 
-def write_input_record(obj, commands, depfile, tools):
+def retry_tools(bridge, llvm_bin):
+    """what besides the commands and the files read makes a native object (the `tools` of its record):
+    the bridge executable, clang's and llc's --version, and the variables clang reads (CPATH, ...)"""
+    if str(ROOT / 'tools') not in sys.path:
+        sys.path.insert(0, str(ROOT / 'tools'))
+    import buildcache
+    return 'layout_bridge %s\n%s\n%s\n%s' % (buildcache.sha256_text(Path(bridge).read_bytes()),
+                                              buildcache.tool_id(str(Path(llvm_bin) / 'llc')),
+                                              buildcache.tool_id(str(Path(llvm_bin) / 'clang')),
+                                              buildcache.compiler_env())
+
+
+def write_input_record(obj, commands, depfile, tools, started=None):
+    """the record of an object just built. started (time.time_ns() before the compile): a file the
+    compiler read that is gone, or changed at or after it, gets no record (the object may hold its
+    old text); the object is then rebuilt next time"""
+    record = Path(str(obj) + INPUT_RECORD_SUFFIX)
     files = sorted(set(read_depfile(depfile)))
-    Path(str(obj) + INPUT_RECORD_SUFFIX).write_text(json.dumps(_record(obj, commands, files, tools)) + '\n')
+    for f in files:
+        try:
+            changed = started is not None and os.stat(f).st_mtime_ns >= started
+        except OSError:
+            changed = True
+        if changed:
+            record.unlink(missing_ok=True)
+            return
+    record.write_text(json.dumps(_record(obj, commands, files, tools)) + '\n')
 
 
 def input_record_matches(obj, commands, tools):
@@ -169,9 +193,10 @@ def input_record_matches(obj, commands, tools):
     except (OSError, ValueError):
         return False
     files = list(rec.get('files', {}))
-    if not files:
+    if not files or None in rec['files'].values():
         return False
-    return rec == _record(obj, commands, files, tools)
+    now = _record(obj, commands, files, tools)
+    return None not in now['files'].values() and rec == now
 
 
 def game_commands(source, output, ndk, llvm_bin, bridge, extra_flags=(), depfile=None):

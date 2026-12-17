@@ -172,6 +172,53 @@ class RetryRecord(unittest.TestCase):
         os.remove(str(self.obj) + a64.INPUT_RECORD_SUFFIX)
         self.assertFalse(self.reusable())
 
+    def test_dependency_edited_during_compile(self):
+        """a file the compiler read changed after the compile started: the object may hold the old
+        text, so no record vouches for it"""
+        started = time.time_ns()
+        time.sleep(0.01)
+        write(self.hdr, "#define A 3\n")
+        a64.write_input_record(self.obj, self.cmds, self.dep, self.tools, started)
+        self.assertFalse(self.reusable())
+
+    def test_missing_dependency_not_reused(self):
+        """a file the compiler read that is gone (when the record is written, and still): a fresh compile
+        would fail, so the object is not reused"""
+        os.remove(self.hdr)
+        a64.write_input_record(self.obj, self.cmds, self.dep, self.tools, time.time_ns() - 10**9)
+        self.assertFalse(self.reusable())
+
+    def tool_dir(self, name, clang_version):
+        d = Path(self.tmp.name) / name
+        for tool, text in (("llc", "LLVM version 23.1.0"), ("clang", clang_version)):
+            write(d / tool, "#!/bin/sh\necho '%s'\n" % text)
+            os.chmod(d / tool, 0o755)
+        return d
+
+    def test_retry_tools_compiler_environment(self):
+        """CPATH and the other variables clang reads change an object without changing a command (F4)"""
+        bridge = Path(self.tmp.name) / "bridge"
+        write(bridge, "bridge\n")
+        d = self.tool_dir("llvm", "clang version 23.1.0")
+        saved = os.environ.pop("CPATH", None)
+        try:
+            plain = a64.retry_tools(bridge, d)
+            os.environ["CPATH"] = "/somewhere"
+            self.assertNotEqual(plain, a64.retry_tools(bridge, d))
+        finally:
+            os.environ.pop("CPATH", None)
+            if saved is not None:
+                os.environ["CPATH"] = saved
+
+    def test_retry_tools_clang_identity(self):
+        """another clang in place of the old one, next to the same llc (F4)"""
+        bridge = Path(self.tmp.name) / "bridge"
+        write(bridge, "bridge\n")
+        before = a64.retry_tools(bridge, self.tool_dir("llvm", "clang version 23.1.0"))
+        import buildcache   # (on sys.path once retry_tools ran)
+        buildcache._TOOL_IDS.clear()   # a later build: `--version` asked again
+        self.assertNotEqual(before, a64.retry_tools(bridge, self.tool_dir("llvm", "clang version 23.1.1")))
+
     def test_dep_paths_with_spaces(self):
         spaced = Path(self.tmp.name) / "a b" / "c.h"
         write(spaced, "x\n")

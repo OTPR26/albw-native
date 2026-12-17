@@ -8,9 +8,10 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 from compile import (ROOT, HERE, build_bridge, compile_source, game_commands, input_record_matches,
-                     ndk_toolchain, write_input_record)
+                     ndk_toolchain, retry_tools, write_input_record)
 from data_fixups import rewrite
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -69,8 +70,7 @@ def main():
     run([sys.executable, 'tools/check_arm_ptrs.py', '-q'])
     bridge = build_bridge(LLVM, ROOT / 'build/arm64-tools')
     # what besides the commands and the files read makes a native object (ALBW_ARM64_RETRY records)
-    tools = 'layout_bridge %s\n%s' % (buildcache.sha256_text(bridge.read_bytes()),
-                                       buildcache.tool_id(str(LLVM / 'llc')))
+    tools = retry_tools(bridge, LLVM)
     sources = [ROOT / p for p in (
         'native/arabic/archive.c', 'native/arabic/hooks.cpp',
         'native/platform/platform.c', 'native/platform/android.c',
@@ -103,6 +103,7 @@ def main():
         # compiler/layout changes must never leave stale objects behind. ALBW_ARM64_RETRY=1 reuses an
         # object only when its input record (tools/arm64/compile.py) still matches: the same commands
         # and tools, and every file the compiler read (its -MD list) unchanged.
+        started = time.time_ns()   # a file the compiler read that changes after this: no record
         try:
             if game:
                 commands, _ = game_commands(source, obj, NDK, LLVM, bridge, EXTRA, dep)
@@ -136,7 +137,7 @@ def main():
                 finally:
                     ir.unlink(missing_ok=True)
                     fixed.unlink(missing_ok=True)
-            write_input_record(obj, commands, dep, tools)
+            write_input_record(obj, commands, dep, tools, started)
         except subprocess.CalledProcessError as e:
             obj.unlink(missing_ok=True)
             (B / (source.name + '.error.log')).write_text(e.stderr or str(e))

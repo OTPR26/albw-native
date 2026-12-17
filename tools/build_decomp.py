@@ -943,6 +943,9 @@ class JobCache:
                 parts += [os.path.basename(f), self.digests.digest(f) or "<missing>"]
             parts += ["layout_bridge", self.digests.digest(ARM64_BRIDGE) or "<missing>",
                       buildcache.tool_id(ARM64_LLC)]
+            # the NDK's sysroot headers are outside the include scan: its revision stands for them
+            from arm64.compile import ndk_revision
+            parts += ["ndk", ndk_revision(NDK) or "<unknown>"]
         if buildcache.compiler_env():   # CPATH and the like (none set: the key is as before)
             parts.append(buildcache.compiler_env())
         self.tools = buildcache.sha256_text(*parts)
