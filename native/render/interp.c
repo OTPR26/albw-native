@@ -75,6 +75,7 @@ static void ip_gl_load(void) {
 
 static int g_enabled = -1;     /* -1: ALBW_INTERP not read yet */
 static int g_tags = -1;        /* interp_tags_wanted (any thread, __atomic): -1 not decided yet */
+static int g_skin = -1;        /* not ALBW_INTERP_SKIN=0 (any thread, __atomic): -1 not read yet */
 static int g_perf_on = -1;
 static int g_seed_on = 1;
 static size_t g_arena_max, g_stage_max;
@@ -98,10 +99,12 @@ int interp_parse_alpha(const char *s, float *out) {
     return 1;
 }
 
+static int g_sub_req;   /* interp_subframes_enable(1) came first: frame_rate 120 turns interpolation on */
 static void ip_cfg_load(void) {
     if (g_enabled >= 0) return;
     const char *e = getenv("ALBW_INTERP");
     g_enabled = e && *e && strcmp(e, "0") != 0;
+    int on = g_enabled || g_sub_req;   /* the debug switches below need interpolation on, either way */
     e = getenv("ALBW_INTERP_PERF");
     g_perf_on = e && *e && strcmp(e, "0") != 0;
     e = getenv("ALBW_INTERP_VERIFY");
@@ -110,11 +113,14 @@ static void ip_cfg_load(void) {
     g_hash_path = e && *e ? e : NULL;
     e = getenv("ALBW_INTERP_VERIFY_DUMP");
     g_verify_dump = e && *e ? e : NULL;
-    if (g_verify_on && !g_enabled) fprintf(stderr, "interp: ALBW_INTERP_VERIFY needs ALBW_INTERP=1 (ignored)\n");
+    if (g_verify_on && !on) {   /* ignored for good, as said (frame_rate 120 turning interpolation on later keeps it off) */
+        fprintf(stderr, "interp: ALBW_INTERP_VERIFY needs ALBW_INTERP=1 (ignored)\n");
+        g_verify_on = 0;
+    }
     e = getenv("ALBW_INTERP_ALPHA");
     if (e && *e) {
         float a = 0.0f;
-        if (!g_enabled) fprintf(stderr, "interp: ALBW_INTERP_ALPHA needs ALBW_INTERP=1 (ignored)\n");
+        if (!on) fprintf(stderr, "interp: ALBW_INTERP_ALPHA needs ALBW_INTERP=1 (ignored)\n");
         else if (!interp_parse_alpha(e, &a)) fprintf(stderr, "interp: ALBW_INTERP_ALPHA=%s is not a number in (0, 1] (ignored)\n", e);
 #ifdef ALBW_ANDROID   /* the second display's size can change under a present (PR #104 F3): no debug present there */
         else fprintf(stderr, "interp: ALBW_INTERP_ALPHA: the debug present is off on Android (ignored)\n");
@@ -125,7 +131,7 @@ static void ip_cfg_load(void) {
     e = getenv("ALBW_INTERP_PERF_ALPHA");
     if (e && *e) {
         float a = 0.0f;
-        if (!g_enabled) fprintf(stderr, "interp: ALBW_INTERP_PERF_ALPHA needs ALBW_INTERP=1 (ignored)\n");
+        if (!on) fprintf(stderr, "interp: ALBW_INTERP_PERF_ALPHA needs ALBW_INTERP=1 (ignored)\n");
         else if (!interp_parse_alpha(e, &a)) fprintf(stderr, "interp: ALBW_INTERP_PERF_ALPHA=%s is not a number in (0, 1] (ignored)\n", e);
         else g_perf_alpha = a;
 #ifndef ALBW_ANDROID
@@ -146,6 +152,7 @@ static void ip_cfg_load(void) {
 void interp_debug_cfg_reload(void) {   /* as at process start: the next ip_cfg_load reads the environment again */
     g_enabled = g_perf_on = -1;
     __atomic_store_n(&g_tags, -1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_skin, -1, __ATOMIC_RELEASE);
     g_seed_on = 1;
 #ifndef ALBW_ANDROID
     g_present_alpha = 0.0f;
@@ -166,6 +173,20 @@ int interp_tags_wanted(void) {
     }
     return on;
 }
+/* the skinned-palette scope's kill switch ALBW_INTERP_SKIN=0 (any thread; read once, as interp_tags_wanted) */
+static int ip_skin_on(void) {
+    int on = __atomic_load_n(&g_skin, __ATOMIC_ACQUIRE);
+    if (on < 0) {
+        const char *e = getenv("ALBW_INTERP_SKIN");
+        int env = !(e && !strcmp(e, "0"));
+        int undecided = -1;
+        on = env;
+        if (!__atomic_compare_exchange_n(&g_skin, &undecided, env, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) on = undecided;
+    }
+    return on;
+}
+int interp_skin_tags_wanted(void) { return interp_tags_wanted() && ip_skin_on(); }
+int interp_skin_wanted(void) { ip_cfg_load(); return g_enabled > 0 && ip_skin_on(); }
 void interp_set_enabled(int on) {
     ip_cfg_load();
     g_enabled = on != 0;
@@ -195,6 +216,12 @@ const char *interp_admit_name(InterpAdmit a) { return (unsigned)a < INTERP_ADMIT
 static const char *const MODEL_NAME[INTERP_MODEL_COUNT] = {"lerped", "same", "unmatched", "count", "collision", "cut",
                                                             "ambiguous"};
 const char *interp_model_result_name(InterpModelResult r) { return (unsigned)r < INTERP_MODEL_COUNT ? MODEL_NAME[r] : "?"; }
+static const char *const PALCAP_NAME[INTERP_PALCAP_COUNT] = {"ok", "bounds", "bone-range", "kind", "budget"};
+const char *interp_palcap_name(InterpPalCap st) { return (unsigned)st < INTERP_PALCAP_COUNT ? PALCAP_NAME[st] : "?"; }
+static const char *const SKIN_NAME[INTERP_SKIN_COUNT] = {"lerped", "same", "no-prev", "prev-invalid", "identity", "bounds",
+                                                          "budget", "kind", "mismatch", "overwritten", "vertex-light",
+                                                          "bone-range", "cut", "eval-nonfinite"};
+const char *interp_skin_result_name(InterpSkinResult r) { return (unsigned)r < INTERP_SKIN_COUNT ? SKIN_NAME[r] : "?"; }
 static const char *const CAM_NAME[INTERP_CAM_RESULTS] = {"lerped", "same", "no-prev", "count", "cut-teleport", "cut-turn",
                                                           "cut-proj", "cut-shear", "cut-nonfinite"};
 const char *interp_cam_result_name(InterpCamResult r) { return (unsigned)r < INTERP_CAM_RESULTS ? CAM_NAME[r] : "?"; }
@@ -265,7 +292,7 @@ enum { FR_EMPTY = 0, FR_BUILDING, FR_SEALED };
  * per node and scope, the scope's entry for that node's draw (nsc). Per replay each scope evaluates its entries and the
  * replay assembles one InterpPatch per draw. Scopes: the model scope (2D); the camera / NormMtx / EFT eye / light scopes
  * (value-claimed, no tags) and the palette scope (post-write tags) join here. */
-enum { IP_SCOPE_MODEL = 0, IP_SCOPE_COUNT };
+enum { IP_SCOPE_MODEL = 0, IP_SCOPE_PALETTE, IP_SCOPE_COUNT };
 #define IP_RUN_MAX 8          /* the VS_FLOAT ops right before a post-write tag the walk remembers */
 #define IP_CLAIM_SEGS 8       /* register segments (written by different ops) one claim may span */
 
@@ -277,9 +304,12 @@ typedef struct {
 typedef struct {
     uint8_t scope, post;      /* IP_SCOPE_*; post: claimed by a post-write tag */
     uint8_t reg, count;       /* the registers it claims */
-    uint32_t a, b;            /* the tag's identity (model scope: matrix owner, resource) */
-    int32_t key;              /* the scope's key for it (model scope: MKey index) */
+    uint32_t a, b;            /* the tag's identity (model scope: matrix owner, resource; palette scope: skeleton, mesh) */
+    int32_t key;              /* the scope's key for it (model scope: MKey index; palette scope: its palette record in
+                                 Frame.skp, -1 none) */
     uint32_t seg0, nseg;      /* its segments in Frame.seg */
+    uint8_t drawn, judged;    /* palette scope: a draw took it; the overwrite rule judged it (once) */
+    uint8_t pad[2];
 } IpClaim;
 
 /* model scope: a frame's (model, register) keys and their distinct matrices in order of first appearance (a per-key
@@ -347,6 +377,41 @@ typedef struct {              /* a kept draw node's camera-scope entry */
     int32_t lv[8];            /* per active light slot: its light value (LVal) */
 } CNode;
 
+/* skinned-palette scope (Wave 2F.2): a skeleton snapshot and a palette record of the skin store (interp.h) */
+typedef struct {
+    uint32_t skel, model, res;          /* identity: the first non-zero model, the first ResModel */
+    uint32_t res2;                      /* RES_MULTI: the second distinct ResModel (pairing: the sets must share one) */
+    uint16_t nbones;
+    uint8_t mode, flags;                /* INTERP_SKEL_* */
+    uint32_t parent, rec, w;            /* payload offsets (Frame.skb) */
+    float model_mtx[12];                /* model + 0x104 (when model != 0) */
+    /* the walk (ip_scope_build): */
+    uint8_t why;                        /* InterpSkinResult: 0 (LERPED) valid, else the first invalidation */
+    uint8_t pad[3];
+    uint32_t ndraw;                     /* draws that took a claim of one of its records */
+} SkSkel;
+typedef struct {
+    int32_t skel;                       /* snapshot index, -1 none */
+    uint32_t skel_addr, mesh, res, model, tag_off;
+    uint16_t idx;
+    uint8_t path, kind, start, nb, status;
+    uint8_t claimed;                    /* the walk: its tag claimed the palette's registers */
+    uint32_t bones, ib;                 /* payload offsets (0: none) */
+    uint8_t verb;                       /* the walk: a single-entry bone-range record (its draws current, not the skeleton) */
+    uint8_t pad[3];
+    uint32_t ndraw;                     /* the walk: draws that took its claim */
+    int32_t claim;                      /* the walk: its claim (Frame.claim), -1 none */
+} SkPal;
+/* a current skeleton paired with the previous frame (ip_skin_pair) */
+typedef struct {
+    int32_t prev;                       /* the previous frame's snapshot it pairs with, -1 */
+    uint32_t bits;                      /* interp_skel_prepare_ex's result */
+    uint32_t bone0;                     /* its prepared bones (Frame.skbn) */
+    uint8_t res;                        /* InterpSkinResult, 0xFF: not paired (no claimed draw) */
+    uint8_t pad[3];
+    InterpSkelInfo info;
+} SkPair;
+
 typedef struct {
     int state;
     uint32_t submission_id, cfg_gen, inval_gen;
@@ -399,6 +464,20 @@ typedef struct {
     uint32_t lswap;                     /* ... paired values equal to another ordinal's previous value (InterpPerf.light_swap) */
     uint32_t cpair_sid;
     int cpair_ok;
+    /* skinned-palette scope (Wave 2F.2): the skin store, beside the arena (never in it: skin data cannot overflow the
+       frame, and the walk's record stream is unchanged). Filled by interp_skin_capture while the kick runs */
+    uint32_t last_op;                   /* arena offset of the last REC_OP (a palette tag's, when its handler runs) */
+    uint8_t *skb; uint32_t sklen, skcap;   /* payload: snapshots' parents / records / world matrices, records' bones /
+                                              inverse binds (offset 0 is never a payload: "none") */
+    SkSkel *sks; uint32_t nsks, capsks;    /* snapshots, in order of first tag */
+    uint32_t *skh; uint32_t capskh;        /* skeleton address -> snapshot index + 1 (open addressing) */
+    SkPal *skp; uint32_t nskp, capskp;     /* palette records, in tag order */
+    uint32_t pclaims, pdraws;              /* the walk: palette claims, draws that took one with a record */
+    /* ... paired with the previous frame (ip_skin_pair, cached for its submission id): per snapshot */
+    SkPair *spr; uint32_t capspr;
+    InterpBone *skbn; uint32_t capskbn;    /* prepared bones of the paired skeletons (grow-only) */
+    uint32_t spair_sid;
+    int spair_ok;
 } Frame;
 
 static Frame g_fr[3];
@@ -648,6 +727,13 @@ static void ip_frame_clear(Frame *f) {
     f->ch3d = f->ceft = f->clit = 0;
     f->cpair_ok = 0;
     f->cpair_sid = 0;
+    f->last_op = 0;
+    f->sklen = 8;   /* offset 0 is never a payload ("none") */
+    f->nsks = f->nskp = 0;
+    if (f->skh) memset(f->skh, 0, f->capskh * sizeof *f->skh);
+    f->pclaims = f->pdraws = 0;
+    f->spair_ok = 0;
+    f->spair_sid = 0;
 }
 
 /* ================================================================== capture */
@@ -696,7 +782,11 @@ __attribute__((noinline)) void interp_cap_op(const ROp *op, size_t len) {
     Frame *f = ip_building();
     if (!f || f->failed || !op) return;
     if (len > sizeof *op) len = sizeof *op;
-    if (ip_arena_put(f, REC_OP, op->type, op, len)) f->ops++;
+    uint32_t off = ip_arena_put(f, REC_OP, op->type, op, len);
+    if (off) {
+        f->ops++;
+        f->last_op = off;
+    }
 }
 
 __attribute__((noinline)) void interp_cap_entry(const void *state, size_t n, int32_t surf_c, int32_t surf_d) {
@@ -754,6 +844,158 @@ __attribute__((noinline)) uint32_t interp_cap_keyed(uint64_t key, const void *p,
 const uint8_t *interp_cap_arena(void) {
     Frame *f = ip_building();
     return f ? f->arena : NULL;
+}
+
+/* ---------------------------------------------------------------- skin store (skinned-palette scope, Wave 2F.2)
+ * Per frame, beside the arena, with its own budget: INTERP_SKIN_MAX_SKELS snapshots, INTERP_SKIN_MAX_RECS records and
+ * INTERP_SKIN_MAX_BYTES of payload (at most ALBW_INTERP_ARENA_MB / 8, so a small test arena keeps a small store). Past
+ * it a capture stores a fixed-size refused record (INTERP_PALCAP_BUDGET) and the store does not grow; past the record
+ * cap the tag is only counted. Nothing here can fail the frame. */
+static uint32_t ip_skin_limit(void) {
+    size_t lim = g_arena_max / 8;
+    return lim < INTERP_SKIN_MAX_BYTES ? (uint32_t)lim : INTERP_SKIN_MAX_BYTES;
+}
+/* room for n payload bytes (4-aligned); returns the offset, 0 past the budget */
+static uint32_t ip_skin_alloc(Frame *f, size_t n) {
+    uint32_t at = (f->sklen + 3u) & ~3u;
+    if (n > ip_skin_limit() || at > ip_skin_limit() - n) return 0;
+    if (at + n > f->skcap) {
+        uint32_t c = f->skcap ? f->skcap : 65536;
+        while (c < at + n) c *= 2;
+        f->skb = xrealloc(f->skb, c);
+        f->skcap = c;
+    }
+    f->sklen = at + (uint32_t)n;
+    return at;
+}
+static uint32_t ip_skh_slot(uint32_t skel, uint32_t cap) { return (skel * 2654435761u >> 7) & (cap - 1); }
+static int32_t ip_skel_find(const Frame *f, uint32_t skel) {
+    if (!f->capskh) return -1;
+    for (uint32_t m = f->capskh - 1, i = ip_skh_slot(skel, f->capskh);; i = (i + 1) & m) {
+        if (!f->skh[i]) return -1;
+        if (f->sks[f->skh[i] - 1].skel == skel) return (int32_t)f->skh[i] - 1;
+    }
+}
+static void ip_skh_put(Frame *f, uint32_t skel, uint32_t ix) {
+    if ((f->nsks + 1) * 2 > f->capskh) {   /* rebuild at twice the size (the snapshots keep their indices) */
+        uint32_t ncap = f->capskh ? f->capskh * 2 : 64;
+        free(f->skh);
+        f->skh = calloc(ncap, sizeof *f->skh);
+        if (!f->skh) abort();
+        f->capskh = ncap;
+        for (uint32_t k = 0; k < f->nsks; k++)
+            if (k != ix) ip_skh_put(f, f->sks[k].skel, k);
+    }
+    uint32_t m = f->capskh - 1, i = ip_skh_slot(skel, f->capskh);
+    while (f->skh[i]) i = (i + 1) & m;
+    f->skh[i] = ix + 1;
+}
+/* a skeleton's snapshot: the existing one (identity on reuse: MODEL_MULTI / RES_MULTI, order-independent) or a new one;
+   -1: past the budget */
+static int32_t ip_skel_get(Frame *f, const InterpSkinSkelSrc *s, uint32_t res) {
+    int32_t ix = ip_skel_find(f, s->skel);
+    if (ix >= 0) {
+        SkSkel *e = &f->sks[ix];
+        if (s->model && s->model_mtx) {
+            if (!e->model) {   /* the first known model (a tag of an unknown model came first) */
+                e->model = s->model;
+                memcpy(e->model_mtx, s->model_mtx, sizeof e->model_mtx);
+            } else if (e->model != s->model && !(e->flags & INTERP_SKEL_MODEL_MULTI)) {
+                e->flags |= INTERP_SKEL_MODEL_MULTI;
+                g_perf.skin_model_multi++;
+            }
+        }
+        if (res) {
+            if (!e->res) e->res = res;
+            else if (e->res != res && !(e->flags & INTERP_SKEL_RES_MULTI)) {
+                e->flags |= INTERP_SKEL_RES_MULTI;
+                e->res2 = res;
+                g_perf.skin_res_multi++;
+            }
+        }
+        return ix;
+    }
+    size_t nb = (size_t)s->nbones;
+    if (f->nsks >= INTERP_SKIN_MAX_SKELS || s->nbones < 1 || s->nbones > INTERP_SKIN_MAX_BONES) return -1;
+    uint32_t save = f->sklen;
+    uint32_t op = ip_skin_alloc(f, nb * 2), orc = op ? ip_skin_alloc(f, nb * 0x40) : 0, ow = orc ? ip_skin_alloc(f, nb * 48) : 0;
+    if (!ow) { f->sklen = save; return -1; }
+    memcpy(f->skb + op, s->parent, nb * 2);
+    memcpy(f->skb + orc, s->rec, nb * 0x40);
+    memcpy(f->skb + ow, s->w, nb * 48);
+    if (f->nsks == f->capsks) {
+        f->capsks = f->capsks ? f->capsks * 2 : 32;
+        f->sks = xrealloc(f->sks, f->capsks * sizeof *f->sks);
+    }
+    SkSkel *e = &f->sks[f->nsks];
+    memset(e, 0, sizeof *e);
+    e->skel = s->skel;
+    e->res = res;
+    e->nbones = (uint16_t)s->nbones;
+    e->mode = (uint8_t)s->mode;
+    e->parent = op;
+    e->rec = orc;
+    e->w = ow;
+    if (s->model && s->model_mtx) {
+        e->model = s->model;
+        memcpy(e->model_mtx, s->model_mtx, sizeof e->model_mtx);
+    }
+    ix = (int32_t)f->nsks++;
+    ip_skh_put(f, s->skel, (uint32_t)ix);
+    g_perf.skel_caps++;
+    if ((uint64_t)s->nbones > g_perf.nbones_max) g_perf.nbones_max = (uint64_t)s->nbones;
+    return ix;
+}
+__attribute__((noinline)) int interp_skin_capture(const InterpSkinSkelSrc *s, const InterpSkinPalSrc *p,
+                                                  const uint16_t *bones, const float *inv_bind) {
+    Frame *f = ip_building();
+    if (!f || f->failed || !p) return -1;
+    if (f->nskp >= INTERP_SKIN_MAX_RECS) { g_perf.pal_budget_dropped++; return -1; }
+    SkPal r;
+    memset(&r, 0, sizeof r);
+    r.skel = -1;
+    r.skel_addr = p->skel;
+    r.mesh = p->mesh;
+    r.res = p->res;
+    r.model = p->model;
+    r.tag_off = f->last_op;
+    r.idx = p->idx;
+    r.path = p->path;
+    r.kind = p->kind;
+    r.start = p->start;
+    r.nb = p->nb;
+    r.status = (uint8_t)(p->status < INTERP_PALCAP_COUNT ? p->status : INTERP_PALCAP_BOUNDS);
+    if (!s && r.status == INTERP_PALCAP_OK) r.status = INTERP_PALCAP_BOUNDS;
+    if (s) {
+        r.skel = ip_skel_get(f, s, p->res);
+        if (r.skel < 0 && r.status == INTERP_PALCAP_OK) r.status = INTERP_PALCAP_BUDGET;
+    }
+    if (r.status == INTERP_PALCAP_OK) {
+        int smooth = (r.kind & 3) != 0 && (r.kind & 1) != 0;
+        if (!bones || r.nb < 1 || r.nb > INTERP_PALETTE_MAX || (smooth && !inv_bind)) {
+            r.status = INTERP_PALCAP_BOUNDS;
+        } else {
+            uint32_t save = f->sklen;
+            r.bones = ip_skin_alloc(f, (size_t)r.nb * 2);
+            if (r.bones && smooth) r.ib = ip_skin_alloc(f, (size_t)r.nb * 48);
+            if (!r.bones || (smooth && !r.ib)) {
+                f->sklen = save;
+                r.bones = r.ib = 0;
+                r.status = INTERP_PALCAP_BUDGET;
+            } else {
+                memcpy(f->skb + r.bones, bones, (size_t)r.nb * 2);
+                if (smooth) memcpy(f->skb + r.ib, inv_bind, (size_t)r.nb * 48);
+            }
+        }
+    }
+    if (f->nskp == f->capskp) {
+        f->capskp = f->capskp ? f->capskp * 2 : 64;
+        f->skp = xrealloc(f->skp, f->capskp * sizeof *f->skp);
+    }
+    f->skp[f->nskp] = r;
+    g_perf.pal_caps++;
+    if (r.status != INTERP_PALCAP_OK) g_perf.pal_refused[r.status]++;
+    return (int)f->nskp++;
 }
 
 __attribute__((noinline)) int interp_cap_surface(const InterpSurfDesc *d) {
@@ -1057,7 +1299,7 @@ static int32_t ip_mval_get(Frame *f, int32_t key, uint32_t voff) {
     return v;
 }
 
-/* the registers a scope's tag claims */
+/* the registers a scope's tag claims (the palette scope: 3 per matrix, from the tag) */
 static int ip_scope_span(int scope) { return scope == IP_SCOPE_MODEL ? 3 : 0; }
 
 /* a claim of `scope` over c[reg .. reg + count - 1] written by the given segments (their floats in the arena) */
@@ -1078,9 +1320,163 @@ static __attribute__((noinline)) int32_t ip_claim_new(Frame *f, int scope, int p
         if (key < 0) key = ip_mkey_add(f, a, b, reg);
         else if (f->mkey[key].res != b) f->mkey[key].collided = 1;
     }
-    f->claim[f->nclaim] = (IpClaim){(uint8_t)scope, (uint8_t)(post != 0), reg, count, a, b, key, f->nseg, nseg};
+    f->claim[f->nclaim] = (IpClaim){(uint8_t)scope, (uint8_t)(post != 0), reg, count, a, b, key, f->nseg, nseg, 0, 0, {0, 0}};
     f->nseg += nseg;
     return (int32_t)f->nclaim++;
+}
+
+/* ---------------------------------------------------------------- palette scope: the walk's rules (interp.h, 2F.2 S3) */
+#define IP_VERTL_LIGHTS 1   /* vertex lights a draw runs: min(i0.x, 7) + 1 (render/h3d.c vertex_lights). render.c never
+                               uploads i0 (no glUniform for it: GL's default 0 at link), so every draw has one light,
+                               c79..c84; a draw with n lights would read c[85 - 6 n .. 84] */
+/* skeleton ix (or, when -1, the snapshot of skeleton address addr) invalid for this frame: the first reason sticks */
+static void ip_skel_inval(Frame *f, int32_t ix, uint32_t addr, InterpSkinResult why) {
+    if (ix < 0) ix = ip_skel_find(f, addr);
+    if (ix < 0 || (uint32_t)ix >= f->nsks || f->sks[ix].why) return;
+    f->sks[ix].why = (uint8_t)why;
+    g_perf.skin_inval[why]++;
+}
+/* the capture's refusals: bounds / budget / kind snap the whole skeleton; a bone range only that record when it has one
+   entry (no vertex blends it with another bone), else the whole skeleton (plan A6) */
+static void ip_pal_refusals(Frame *f) {
+    for (uint32_t i = 0; i < f->nsks; i++) {
+        f->sks[i].why = 0;
+        f->sks[i].ndraw = 0;
+    }
+    for (uint32_t i = 0; i < f->nskp; i++) {
+        SkPal *r = &f->skp[i];
+        r->claimed = r->verb = 0;
+        r->ndraw = 0;
+        r->claim = -1;
+        switch (r->status) {
+        case INTERP_PALCAP_OK: break;
+        case INTERP_PALCAP_BONE_RANGE:
+            if (r->nb == 1) {
+                r->verb = 1;
+                g_perf.pal_bone_range++;
+            } else {
+                ip_skel_inval(f, r->skel, r->skel_addr, INTERP_SKIN_SNAP_BONE_RANGE);
+            }
+            break;
+        case INTERP_PALCAP_KIND: ip_skel_inval(f, r->skel, r->skel_addr, INTERP_SKIN_SNAP_KIND); break;
+        case INTERP_PALCAP_BUDGET: ip_skel_inval(f, r->skel, r->skel_addr, INTERP_SKIN_SNAP_BUDGET); break;
+        default: ip_skel_inval(f, r->skel, r->skel_addr, INTERP_SKIN_SNAP_BOUNDS); break;
+        }
+    }
+}
+/* a palette claim's floats against the palette its record rebuilds from the skeleton's snapshot (interp_skin_palette,
+   the game's own order of operations: bit for bit). Unequal: the skeleton snaps (MISMATCH); a rebuild that is refused
+   or out of range: BOUNDS */
+static void ip_pal_validate(Frame *f, const IpClaim *cl) {
+    const SkPal *r = &f->skp[cl->key];
+    if (r->status != INTERP_PALCAP_OK || r->skel < 0) return;
+    const SkSkel *sk = &f->sks[r->skel];
+    uint16_t bones[INTERP_PALETTE_MAX];
+    float ib[INTERP_PALETTE_MAX * 12], pal[INTERP_PALETTE_MAX * 12];
+    int nb = r->nb <= INTERP_PALETTE_MAX ? r->nb : INTERP_PALETTE_MAX;
+    memcpy(bones, f->skb + r->bones, (size_t)nb * sizeof *bones);
+    if (r->ib) memcpy(ib, f->skb + r->ib, (size_t)nb * 12 * sizeof(float));
+    int n = interp_skin_palette(r->kind, nb, bones, r->ib ? ib : NULL, (const float *)(const void *)(f->skb + sk->w),
+                                sk->nbones, pal);
+    if (n < 1 || 3 * n != cl->count) { ip_skel_inval(f, r->skel, 0, INTERP_SKIN_SNAP_BOUNDS); return; }
+    for (uint32_t k = 0; k < cl->nseg; k++) {
+        const IpSeg *sg = &f->seg[cl->seg0 + k];
+        if (memcmp(f->arena + sg->voff, pal + 4 * (sg->reg - cl->reg), (size_t)sg->count * 4 * sizeof(float))) {
+            ip_skel_inval(f, r->skel, 0, INTERP_SKIN_SNAP_MISMATCH);
+            return;
+        }
+    }
+}
+/* a palette tag whose write the walk did not find (or of an unknown layout): no claim, and no register is the active
+   claim's any more. Its skeleton snaps - its draws cannot be told from the skeleton's (MISMATCH); a tag without a record
+   (past the store's record cap) - BUDGET */
+static void ip_pal_orphan(Frame *f, int32_t rec, uint32_t skel) {
+    g_perf.pal_orphans++;
+    if (rec >= 0) ip_skel_inval(f, f->skp[rec].skel, f->skp[rec].skel_addr, INTERP_SKIN_SNAP_MISMATCH);
+    else ip_skel_inval(f, -1, skel, INTERP_SKIN_SNAP_BUDGET);
+}
+/* the draw's skinning: 1 when its program reads the palette (smooth or rigid skinning: c25 .. c84 by bone index), 0
+   when it reads only UnivReg[0] (c25..c27, the model or a kind-0 matrix: render/h3d.c skin_rigid without b2). The
+   variant's H3D_SKIN (-ss / -s2 always smooth, -rs rigid by b2, any / -u2 smooth by b1 or rigid by b2) and the draw's
+   bools; no state block or VSF block: 1 (as if it read them all) */
+static int ip_draw_skinned(const Frame *f, uint32_t vsf, const uint8_t *p) {
+    uint32_t stb, vsb;
+    memcpy(&stb, p + offsetof(InterpDraw, blk) + INTERP_BLK_STATE * sizeof(uint32_t), sizeof stb);
+    if (!vsf || !stb || ip_rec_hdr(f, stb)->len < render_cap_state_size()) return 1;
+    memcpy(&vsb, f->arena + vsf + IP_VSB_OFF, sizeof vsb);
+    int skin = render_cap_state_variant(f->arena + stb) & 7;
+    if (skin == H3D_SKIN_SS || skin == H3D_SKIN_S2) return 1;
+    if (skin == H3D_SKIN_RS) return (int)(vsb >> 2 & 1);
+    return (vsb & 6u) != 0;
+}
+/* the draw reads a register of the claim that is still the claim's own (c25..c27 unskinned, any of them skinned) */
+static int ip_draw_reads_claim(const Frame *f, const IpClaim *cl, int32_t pc, const int32_t *own, int skinned) {
+    (void)f;
+    int hi = skinned ? RENDER_VS_FLOATS : 28;
+    for (int r = cl->reg; r < cl->reg + cl->count && r < hi; r++)
+        if (r >= 25 && own[r] == pc) return 1;
+    return 0;
+}
+/* an RPROG_H3D_DEFAULT draw (node n, VSF block vsf, record payload p) against the active palette claim pc. took_model:
+   the draw took an intact model-scope claim. A draw that reads registers of the claim but does not take it (stale, or the
+   claim partly overwritten, before or after another draw took it) shows them as the current frame wrote them while the
+   skeleton's other draws are patched: its skeleton snaps (never a partial skeleton). A draw that reads none of them (an
+   unskinned draw whose c25..c27 another write replaced: the wall strip, an unskinned model's matrix) is not the
+   skeleton's */
+static void ip_pal_draw(Frame *f, uint32_t n, int32_t pc, uint32_t vsf, const uint8_t *p, int took_model, const int32_t *own) {
+    IpClaim *cl = &f->claim[pc];
+    unsigned nown = 0;
+    for (int r = cl->reg; r < cl->reg + cl->count; r++) nown += own[r] == pc;
+    if (!nown) return;   /* wholly superseded */
+    int skinned = ip_draw_skinned(f, vsf, p);
+    int reads = ip_draw_reads_claim(f, cl, pc, own, skinned);
+    if (nown == cl->count) {   /* intact: the draw's if its registers are the claimed writes bit for bit */
+        bool same = vsf != 0;
+        for (uint32_t s = 0; s < cl->nseg && same; s++) {
+            const IpSeg *sg = &f->seg[cl->seg0 + s];
+            same = !memcmp(f->arena + vsf + IP_F(sg->reg), f->arena + sg->voff, (size_t)sg->count * 4 * sizeof(float));
+        }
+        if (!same) {   /* a writer the op stream does not show (the immediate API) */
+            g_perf.pal_stale++;
+            if (reads && cl->key >= 0) ip_skel_inval(f, f->skp[cl->key].skel, f->skp[cl->key].skel_addr, INTERP_SKIN_SNAP_MISMATCH);
+            else if (reads) ip_skel_inval(f, -1, cl->a, INTERP_SKIN_SNAP_MISMATCH);
+            return;
+        }
+        cl->drawn = 1;
+        g_perf.pal_owned++;
+        if (cl->key < 0) return;
+        SkPal *r = &f->skp[cl->key];
+        f->nsc[(size_t)n * IP_SCOPE_COUNT + IP_SCOPE_PALETTE] = cl->key;
+        r->ndraw++;
+        f->pdraws++;
+        int32_t sx = r->skel >= 0 ? r->skel : ip_skel_find(f, r->skel_addr);
+        if (sx >= 0) f->sks[sx].ndraw++;
+        /* [A7] vertex lights (b12, a variant that runs vertex_lights) read c[85 - 6 n .. 84] in the same draw: palette
+           registers there are bones and lights at once, and lights stay current - the skeleton snaps */
+        uint32_t vsb;
+        memcpy(&vsb, f->arena + vsf + IP_VSB_OFF, sizeof vsb);
+        if (vsb >> 12 & 1) {
+            uint32_t stb;
+            memcpy(&stb, p + offsetof(InterpDraw, blk) + INTERP_BLK_STATE * sizeof(uint32_t), sizeof stb);
+            int light = H3D_LIGHT_ANY;   /* no state block: as if it ran them */
+            if (stb && ip_rec_hdr(f, stb)->len >= render_cap_state_size()) light = render_cap_state_variant(f->arena + stb) >> 3 & 3;
+            if (light != H3D_LIGHT_NL && light != H3D_LIGHT_HS && cl->reg + cl->count > 85 - 6 * IP_VERTL_LIGHTS)
+                ip_skel_inval(f, sx, r->skel_addr, INTERP_SKIN_SNAP_VERTL);
+        }
+        return;
+    }
+    /* partly owned: a draw that does not read what is left of it is not the skeleton's (counted once when an unskinned
+       model's tagged matrix took the registers of a palette no draw took: a sub-mesh that writes its palette and draws
+       nothing, then a model at the same register) */
+    if (!reads) {
+        if (took_model && !cl->drawn && !cl->judged) {
+            cl->judged = 1;
+            g_perf.pal_overwrite_model++;
+        }
+        return;
+    }
+    if (cl->key >= 0) ip_skel_inval(f, f->skp[cl->key].skel, f->skp[cl->key].skel_addr, INTERP_SKIN_SNAP_OVERWRITTEN);
+    else ip_skel_inval(f, -1, cl->a, INTERP_SKIN_SNAP_OVERWRITTEN);
 }
 
 static void ip_cam_build(Frame *f);
@@ -1091,7 +1487,9 @@ static void ip_cam_build(Frame *f);
  * Any other float write clears the ownership of each register it writes, so a claim is intact while every register of it
  * is still its own. A tag that does not find its write is an orphan. Per draw, each scope takes its latest claim when
  * intact, the draw runs the scope's program and the draw's captured registers equal the claimed write bit for bit - else
- * the draw is not the scope's (a mismatch: "stale", a writer the op stream does not show, e.g. the immediate API) */
+ * the draw is not the scope's (a mismatch: "stale", a writer the op stream does not show, e.g. the immediate API).
+ * The palette scope's claims are post-write (3 nb registers, linked to the tag's palette record and validated against
+ * the skeleton's snapshot); its rules (overwrite, vertex lights, refusals) invalidate whole skeletons (ip_pal_*) */
 static __attribute__((noinline)) void ip_scope_build(Frame *f) {
     uint64_t t0 = ip_now_ns();
     f->scoped = 1;
@@ -1105,6 +1503,9 @@ static __attribute__((noinline)) void ip_scope_build(Frame *f) {
     for (int r = 0; r < RENDER_VS_FLOATS; r++) own[r] = -1;
     int32_t act[IP_SCOPE_COUNT];
     for (int s = 0; s < IP_SCOPE_COUNT; s++) act[s] = -1;
+    f->pclaims = f->pdraws = 0;
+    ip_pal_refusals(f);
+    uint32_t cur = 0;                     /* the palette records (in tag order): the next one a tag may own */
     IpSeg run[IP_RUN_MAX];                /* the consecutive VS_FLOAT ops right before here, oldest first */
     int nrun = 0;
     int pend = 0;                         /* a pre-write tag waiting for its write */
@@ -1129,24 +1530,32 @@ static __attribute__((noinline)) void ip_scope_build(Frame *f) {
             uint32_t vsf;
             memcpy(&prog, p + offsetof(InterpDraw, prog_id), sizeof prog);
             memcpy(&vsf, p + offsetof(InterpDraw, blk) + INTERP_BLK_VSF * sizeof(uint32_t), sizeof vsf);
-            /* model scope: the model program only (an EFT particle block's c1..c80 overlap UnivReg c25..c84) */
+            /* the model and palette scopes: the model program only (an EFT particle block's c1..c80 overlap UnivReg
+               c25..c84) */
+            if (prog != RPROG_H3D_DEFAULT) continue;
+            int took_model = 0;
             int32_t c = act[IP_SCOPE_MODEL];
-            if (c < 0 || prog != RPROG_H3D_DEFAULT) continue;
-            const IpClaim *cl = &f->claim[c];
-            bool intact = true;
-            for (int r = cl->reg; r < cl->reg + cl->count && intact; r++) intact = own[r] == c;
-            if (!intact) continue;
-            bool same = vsf != 0;
-            for (uint32_t s = 0; s < cl->nseg && same; s++) {
-                const IpSeg *sg = &f->seg[cl->seg0 + s];
-                same = !memcmp(f->arena + vsf + (size_t)sg->reg * 4 * sizeof(float), f->arena + sg->voff,
-                               (size_t)sg->count * 4 * sizeof(float));
+            if (c >= 0) {
+                const IpClaim *cl = &f->claim[c];
+                bool intact = true;
+                for (int r = cl->reg; r < cl->reg + cl->count && intact; r++) intact = own[r] == c;
+                bool same = intact && vsf != 0;
+                for (uint32_t s = 0; s < cl->nseg && same; s++) {
+                    const IpSeg *sg = &f->seg[cl->seg0 + s];
+                    same = !memcmp(f->arena + vsf + (size_t)sg->reg * 4 * sizeof(float), f->arena + sg->voff,
+                                   (size_t)sg->count * 4 * sizeof(float));
+                }
+                if (intact && !same) {
+                    g_perf.model_stale++;
+                } else if (same) {
+                    f->nsc[(size_t)n * IP_SCOPE_COUNT + IP_SCOPE_MODEL] =
+                        ip_mval_get(f, cl->key, vsf + (uint32_t)cl->reg * 4 * (uint32_t)sizeof(float));
+                    f->mdraws++;
+                    g_perf.model_owned++;
+                    took_model = 1;
+                }
             }
-            if (!same) { g_perf.model_stale++; continue; }
-            f->nsc[(size_t)n * IP_SCOPE_COUNT + IP_SCOPE_MODEL] =
-                ip_mval_get(f, cl->key, vsf + (uint32_t)cl->reg * 4 * (uint32_t)sizeof(float));
-            f->mdraws++;
-            g_perf.model_owned++;
+            if (act[IP_SCOPE_PALETTE] >= 0) ip_pal_draw(f, n, act[IP_SCOPE_PALETTE], vsf, p, took_model, own);
             continue;
         }
         uint8_t unit, flags;
@@ -1183,12 +1592,28 @@ static __attribute__((noinline)) void ip_scope_build(Frame *f) {
         uint16_t kind;
         memcpy(&kind, p + offsetof(ROp, u.ext.kind), sizeof kind);
         if (kind != H3D_INTERP_TAG) continue;
-        int scope = (flags & H3D_TAG_SCOPE) == H3D_TAG_MODEL ? IP_SCOPE_MODEL : -1;
+        int scope = (flags & H3D_TAG_SCOPE) == H3D_TAG_MODEL ? IP_SCOPE_MODEL
+                    : (flags & H3D_TAG_SCOPE) == H3D_TAG_PALETTE ? IP_SCOPE_PALETTE : -1;
         if (scope < 0) continue;   /* a scope this build does not know */
         uint8_t count = (uint8_t)ip_scope_span(scope);
         uint32_t a, b;
         memcpy(&a, p + offsetof(ROp, u.ext.a), sizeof a);
         memcpy(&b, p + offsetof(ROp, u.ext.b), sizeof b);
+        int32_t rec = -1;   /* palette scope: the tag's record */
+        if (scope == IP_SCOPE_PALETTE) {
+            ROp op;
+            memset(&op, 0, sizeof op);
+            memcpy(&op, p, h.len < sizeof op ? h.len : sizeof op);
+            H3dPalTag t;
+            while (cur < f->nskp && f->skp[cur].tag_off < off) cur++;
+            if (cur < f->nskp && f->skp[cur].tag_off == off) rec = (int32_t)cur++;
+            if (!h3d_pal_tag_unpack(&op, &t) || t.nb < 1 || t.nb > INTERP_PALETTE_MAX || unit + 3 * t.nb > RENDER_VS_FLOATS) {
+                act[IP_SCOPE_PALETTE] = -1;
+                ip_pal_orphan(f, rec, a);
+                continue;
+            }
+            count = (uint8_t)(3 * t.nb);
+        }
         if (unit + count > RENDER_VS_FLOATS) { g_perf.model_orphans++; continue; }
         if (!(flags & H3D_TAG_POST)) {
             pend = 1;
@@ -1216,11 +1641,30 @@ static __attribute__((noinline)) void ip_scope_build(Frame *f) {
             else
                 ok = false;
         }
-        if (!ok) { g_perf.model_orphans++; continue; }
+        if (!ok) {
+            if (scope == IP_SCOPE_PALETTE) {
+                act[scope] = -1;
+                ip_pal_orphan(f, rec, a);
+            } else {
+                g_perf.model_orphans++;
+            }
+            continue;
+        }
         int32_t c = ip_claim_new(f, scope, 1, unit, count, a, b, segs, nseg);
         for (unsigned r = unit; r < (unsigned)unit + count; r++) own[r] = c;
         act[scope] = c;
-        g_perf.model_tags++;
+        if (scope != IP_SCOPE_PALETTE) { g_perf.model_tags++; continue; }
+        /* a palette claim: its record (a tag past the store's record cap has none: its skeleton snaps), validated */
+        f->claim[c].key = rec;
+        f->pclaims++;
+        g_perf.pal_tags++;
+        if (rec < 0) {
+            ip_pal_orphan(f, -1, a);
+        } else {
+            f->skp[rec].claimed = 1;
+            f->skp[rec].claim = c;
+            ip_pal_validate(f, &f->claim[c]);
+        }
     }
     if (pend) g_perf.model_orphans++;
     ip_cam_build(f);   /* the value-claimed camera / NormMtx / effects / light scopes (Wave 2E) */
@@ -1810,6 +2254,88 @@ static uint32_t ip_patch_key(const int32_t t[IP_PK_N]) {
     }
 }
 
+/* ---------------------------------------------------------------- palette scope: pairing (interp.h, 2F.2 S3) */
+static int ip_verify(void);
+static const char *const CUT_BIT_NAME[INTERP_SKIN_CUT_BITS] = {
+    "same", "degenerate", "shear", "handedness", "scale-jump", "teleport", "turn", "pending", "nonconsec", "proj",
+    "antipodal", "singular", "hierarchy", "uv-wrap", "nonfinite", "ssc-flip", "ssc-mismatch", "degenerate-ssc"};
+/* the same skeleton at both ends: bone count, mode, parents, ResModel (or several at both ends, sharing one of the first
+   two of each) and, when both are known and neither end names several, the model */
+static int ip_skel_ident(const Frame *c, const SkSkel *a, const Frame *p, const SkSkel *b) {
+    if (a->nbones != b->nbones || a->mode != b->mode) return 0;
+    if (memcmp(c->skb + a->parent, p->skb + b->parent, (size_t)a->nbones * 2)) return 0;
+    unsigned am = a->flags & INTERP_SKEL_RES_MULTI, bm = b->flags & INTERP_SKEL_RES_MULTI;
+    if (am != bm || (!am && a->res != b->res)) return 0;
+    if (am && a->res != b->res && a->res != b->res2 && a->res2 != b->res && a->res2 != b->res2) return 0;   /* disjoint */
+    if (a->model && b->model && !((a->flags | b->flags) & INTERP_SKEL_MODEL_MULTI) && a->model != b->model) return 0;
+    return 1;
+}
+/* the pair's InterpSkel (prepare and every evaluation alike): the snapshots' parents, world matrices and bone records,
+   and the virtual root only when both ends know one single model */
+static void ip_skin_sk(const Frame *c, const SkSkel *cs, const Frame *p, const SkSkel *ps, InterpSkel *sk) {
+    int vroot = cs->model && ps->model && !((cs->flags | ps->flags) & INTERP_SKEL_MODEL_MULTI);
+    *sk = (InterpSkel){cs->nbones, cs->mode, (const uint16_t *)(const void *)(c->skb + cs->parent),
+                       (const float *)(const void *)(p->skb + ps->w), (const float *)(const void *)(c->skb + cs->w),
+                       (const InterpBoneRec *)(const void *)(p->skb + ps->rec),
+                       (const InterpBoneRec *)(const void *)(c->skb + cs->rec), vroot ? ps->model_mtx : NULL,
+                       vroot ? cs->model_mtx : NULL};
+}
+/* every current skeleton a draw took a palette of: its previous-frame skeleton (same address, valid, same identity) and
+   the prepared pair (interp_skel_prepare_ex, with the bone records and - when both ends know one single model - the
+   virtual root). Once per pair, cached for the previous frame's submission id; counted once per pair */
+static __attribute__((noinline)) void ip_skin_pair(Frame *c, const Frame *p) {
+    if (c->spair_ok && c->spair_sid == p->submission_id) return;
+    c->spr = ip_grow(c->spr, &c->capspr, c->nsks, sizeof *c->spr);
+    uint32_t nbn = 0;
+    for (uint32_t i = 0; i < c->nsks; i++) {
+        SkPair *q = &c->spr[i];
+        memset(q, 0, sizeof *q);
+        q->prev = -1;
+        q->res = 0xFF;
+        q->info.cut_bone = -1;
+        const SkSkel *cs = &c->sks[i];
+        if (!cs->ndraw) continue;
+        InterpSkinResult r = (InterpSkinResult)cs->why;
+        int32_t px = -1;
+        if (r == INTERP_SKIN_LERPED) {
+            px = ip_skel_find(p, cs->skel);
+            if (px < 0 || !p->sks[px].ndraw) r = INTERP_SKIN_SNAP_NO_PREV;   /* none, or the previous picture drew none of it */
+            else if (p->sks[px].why) r = INTERP_SKIN_SNAP_PREV_INVALID;
+            else if (!ip_skel_ident(c, cs, p, &p->sks[px])) r = INTERP_SKIN_SNAP_IDENTITY;
+        }
+        if (r == INTERP_SKIN_LERPED) {
+            InterpSkel sk;
+            ip_skin_sk(c, cs, p, &p->sks[px], &sk);
+            q->prev = px;
+            q->bone0 = nbn;
+            nbn += cs->nbones;
+            c->skbn = ip_grow(c->skbn, &c->capskbn, nbn, sizeof *c->skbn);
+            InterpResult b = interp_skel_prepare_ex(&sk, c->skbn + q->bone0, &q->info);
+            q->bits = b;
+            r = INTERP_IS_CUT(b) ? INTERP_SKIN_SNAP_CUT : (b & INTERP_SAME) ? INTERP_SKIN_SAME : INTERP_SKIN_LERPED;
+            g_perf.skin_ssc += q->info.ssc;
+            g_perf.skin_ssc_uframe += q->info.ssc_uframe;
+            g_perf.skin_collapsed += q->info.collapsed;
+            g_perf.skin_vroot_fallback += q->info.vroot_fallback;
+            g_perf.skin_cb_root += q->info.cb_root;
+            g_perf.skin_cb_world += q->info.cb_world;
+            g_perf.skin_cb_cut += q->info.cb_cut;
+            if (r == INTERP_SKIN_SNAP_CUT) {
+                for (int k = 0; k < INTERP_SKIN_CUT_BITS; k++)
+                    if (b >> k & 1) g_perf.skin_cut_bits[k]++;
+                if (cs->mode == 2) g_perf.skin_mode2++;
+                if (g_perf_on > 0 && ip_log_due(g_perf.skin_pair[INTERP_SKIN_SNAP_CUT] + 1))
+                    fprintf(stderr, "interp-skin: cut skeleton %#x res %#x mode %u bones %u cut bone %d bits %#x\n", cs->skel,
+                            cs->res, cs->mode, cs->nbones, q->info.cut_bone, (unsigned)b);
+            }
+        }
+        q->res = (uint8_t)r;
+        g_perf.skin_pair[r]++;
+    }
+    c->spair_sid = p->submission_id;
+    c->spair_ok = 1;
+}
+
 /* one paired replay's scope counts (InterpPerf), added when the replay succeeds */
 typedef struct {
     uint32_t model[INTERP_MODEL_COUNT], model_multi;
@@ -1817,8 +2343,138 @@ typedef struct {
     uint32_t nrm[INTERP_NRM_COUNT], nrm_patched, nrm_unmatched_main;
     uint32_t eft[INTERP_EFT_COUNT], eft_patched, eft_eye_patched, eft_eye_dev[4];
     uint32_t light[INTERP_LIGHT_COUNT], light_swap, lit_draws, fl_patched, fl_not_main, texgen_cam, vertl;
+    uint32_t skin[INTERP_SKIN_COUNT], skin_draws, skin_draws_patched, skin_draws_verbatim;
     int span_conflict;   /* a scope's span did not fit (room, or registers another scope patches): the replay is refused */
 } IpRc;
+
+/* palette scope, per paired replay (2F.2 S4): each current skeleton's result in this replay (the pair's, or
+   SNAP_EVAL_NONFINITE; 0xFF: no claimed draw), the lerped skeletons' in-between world matrices and the palettes of their
+   records (12 nb floats each, the registers' layout). Host scratch, grow-only. g_skin_live: this replay evaluated it */
+static uint8_t *g_sres; static uint32_t g_capsres;
+static uint32_t *g_swo; static uint32_t g_capswo;     /* skeleton -> its in-between world matrices in g_skw */
+static float *g_skw; static uint32_t g_capskw;
+static uint32_t *g_pofs; static uint32_t g_cappofs;   /* record -> its palette in g_pout (UINT32_MAX: none) */
+static float *g_pout; static uint32_t g_cappout;
+static int g_skin_live;
+/* one record's palette from the world matrices w (nbones): interp_skin_palette on the record's copied bones / inverse
+   binds. The matrices written (nb when it succeeds), or INTERP_PAL_REFUSED / _NONFINITE */
+static int ip_rec_palette(const Frame *f, const SkPal *r, const float *w, int nbones, float *out) {
+    uint16_t bones[INTERP_PALETTE_MAX];
+    float ib[INTERP_PALETTE_MAX * 12];
+    int nb = r->nb <= INTERP_PALETTE_MAX ? r->nb : INTERP_PALETTE_MAX;
+    memcpy(bones, f->skb + r->bones, (size_t)nb * sizeof *bones);
+    if (r->ib) memcpy(ib, f->skb + r->ib, (size_t)nb * 12 * sizeof(float));
+    return interp_skin_palette(r->kind, nb, bones, r->ib ? ib : NULL, w, nbones, out);
+}
+/* evaluate at alpha: every LERPED skeleton (interp_skel_eval_ex), then every palette record of one that a draw took
+   (finite and in range). Any failure snaps the whole skeleton for this replay, and all of it is done before the first
+   draw is patched [A8]. Counted per skeleton (once per replay) */
+static __attribute__((noinline)) void ip_skin_eval(Frame *c, const Frame *p, float alpha, IpRc *rc) {
+    g_sres = ip_grow(g_sres, &g_capsres, c->nsks, sizeof *g_sres);
+    g_swo = ip_grow(g_swo, &g_capswo, c->nsks, sizeof *g_swo);
+    uint32_t nw = 0;
+    for (uint32_t i = 0; i < c->nsks; i++) {
+        g_sres[i] = c->spr[i].res;
+        g_swo[i] = nw;
+        if (g_sres[i] == INTERP_SKIN_LERPED) nw += (uint32_t)c->sks[i].nbones * 12u;
+    }
+    g_skw = ip_grow(g_skw, &g_capskw, nw, sizeof *g_skw);
+    for (uint32_t i = 0; i < c->nsks; i++) {
+        if (g_sres[i] != INTERP_SKIN_LERPED) continue;
+        const SkPair *q = &c->spr[i];
+        InterpSkel sk;
+        ip_skin_sk(c, &c->sks[i], p, &p->sks[q->prev], &sk);
+        if (interp_skel_eval_ex(&sk, c->skbn + q->bone0, &q->info, alpha, g_skw + g_swo[i]) & INTERP_CUT_NONFINITE)
+            g_sres[i] = INTERP_SKIN_SNAP_EVAL_NONFINITE;
+    }
+    g_pofs = ip_grow(g_pofs, &g_cappofs, c->nskp, sizeof *g_pofs);
+    uint32_t np = 0;
+    for (uint32_t k = 0; k < c->nskp; k++) {
+        const SkPal *r = &c->skp[k];
+        g_pofs[k] = UINT32_MAX;
+        if (r->status != INTERP_PALCAP_OK || r->verb || !r->ndraw || r->skel < 0 || g_sres[r->skel] != INTERP_SKIN_LERPED) continue;
+        g_pofs[k] = np;
+        np += 12u * r->nb;
+    }
+    g_pout = ip_grow(g_pout, &g_cappout, np, sizeof *g_pout);
+    for (uint32_t k = 0; k < c->nskp; k++) {
+        const SkPal *r = &c->skp[k];
+        if (g_pofs[k] == UINT32_MAX || g_sres[r->skel] != INTERP_SKIN_LERPED) continue;
+        if (ip_rec_palette(c, r, g_skw + g_swo[r->skel], c->sks[r->skel].nbones, g_pout + g_pofs[k]) != r->nb)
+            g_sres[r->skel] = INTERP_SKIN_SNAP_EVAL_NONFINITE;
+    }
+    for (uint32_t i = 0; i < c->nsks; i++)
+        if (g_sres[i] != 0xFF) rc->skin[g_sres[i]]++;
+    g_skin_live = 1;
+}
+/* ALBW_INTERP_VERIFY, per paired replay: an alpha 0 record consistency check. For each LERPED skeleton the alpha 0
+   evaluation (interp_skel_eval_ex at alpha 0 is a copy of the previous snapshot's world matrices) rebuilds every current
+   record a draw took that has a twin in the previous frame's skeleton (same mesh, sub-mesh or bone, path, start register;
+   a twin a draw took there), and the result must equal, bit for bit, the floats the previous frame drew there; a twin
+   whose kind or matrix count differs fails. Both sides come from the paired previous skeleton, so it checks the current
+   records' static bones / inverse binds / kind against the previous frame's and the snapshots against what was drawn, not
+   which previous skeleton the pairing chose (an address reused by another instance of the same mesh passes) and not the
+   interpolation */
+static uint64_t g_skv_checked, g_skv_failed;
+static int32_t *g_vbh; static uint32_t g_capvbh;   /* previous skeleton -> its first record (bucket list) */
+static int32_t *g_vbn; static uint32_t g_capvbn;
+static __attribute__((noinline)) void ip_skin_verify(const Frame *c, const Frame *p) {
+    g_vbh = ip_grow(g_vbh, &g_capvbh, p->nsks, sizeof *g_vbh);
+    g_vbn = ip_grow(g_vbn, &g_capvbn, p->nskp, sizeof *g_vbn);
+    for (uint32_t i = 0; i < p->nsks; i++) g_vbh[i] = -1;
+    for (uint32_t k = p->nskp; k-- > 0;) {
+        const SkPal *r = &p->skp[k];
+        if (r->status != INTERP_PALCAP_OK || r->verb || r->claim < 0 || !r->ndraw || r->skel < 0) continue;
+        g_vbn[k] = g_vbh[r->skel];
+        g_vbh[r->skel] = (int32_t)k;
+    }
+    static float *w0;
+    static uint32_t capw0, *wo, capwo;
+    wo = ip_grow(wo, &capwo, c->nsks, sizeof *wo);
+    uint32_t nw = 0;
+    for (uint32_t i = 0; i < c->nsks; i++) {
+        wo[i] = nw;
+        if (c->spr[i].res == INTERP_SKIN_LERPED) nw += (uint32_t)c->sks[i].nbones * 12u;
+    }
+    w0 = ip_grow(w0, &capw0, nw, sizeof *w0);
+    for (uint32_t i = 0; i < c->nsks; i++) {
+        const SkPair *q = &c->spr[i];
+        if (q->res != INTERP_SKIN_LERPED) continue;
+        InterpSkel sk;
+        ip_skin_sk(c, &c->sks[i], p, &p->sks[q->prev], &sk);
+        interp_skel_eval_ex(&sk, c->skbn + q->bone0, &q->info, 0.0f, w0 + wo[i]);   /* alpha 0: the previous W */
+    }
+    float pal[INTERP_PALETTE_MAX * 12];
+    for (uint32_t k = 0; k < c->nskp; k++) {
+        const SkPal *r = &c->skp[k];
+        if (r->status != INTERP_PALCAP_OK || r->verb || r->claim < 0 || !r->ndraw || r->skel < 0) continue;
+        const SkPair *q = &c->spr[r->skel];
+        if (q->res != INTERP_SKIN_LERPED) continue;
+        int32_t t = g_vbh[q->prev];
+        while (t >= 0) {
+            const SkPal *o = &p->skp[t];
+            if (o->mesh == r->mesh && o->idx == r->idx && o->path == r->path && o->start == r->start) break;
+            t = g_vbn[t];
+        }
+        if (t < 0) continue;   /* no twin drawn in the previous frame: nothing to compare */
+        const IpClaim *cl = &p->claim[p->skp[t].claim];
+        int ok = p->skp[t].kind == r->kind && p->skp[t].nb == r->nb;   /* the same sub-mesh's static data changed: a failure */
+        int n = ok ? ip_rec_palette(c, r, w0 + wo[r->skel], c->sks[r->skel].nbones, pal) : -1;
+        ok = ok && n == r->nb && 3 * n == cl->count;
+        for (uint32_t g = 0; ok && g < cl->nseg; g++) {
+            const IpSeg *sg = &p->seg[cl->seg0 + g];
+            ok = !memcmp(p->arena + sg->voff, pal + 4 * (sg->reg - cl->reg), (size_t)sg->count * 4 * sizeof(float));
+        }
+        g_skv_checked++;
+        if (ok) continue;
+        g_skv_failed++;
+        if (ip_log_due(g_skv_failed))
+            fprintf(stderr, "interp-verify-fail: submission %u: skin: skeleton %#x record %u (mesh %#x %s %u, c%u, %u "
+                    "matrices) rebuilt at alpha 0 is not the previous frame's palette (alpha 0 record check)\n",
+                    (unsigned)c->submission_id, c->sks[r->skel].skel, (unsigned)k, r->mesh, r->path ? "bone" : "sub-mesh",
+                    (unsigned)r->idx, (unsigned)r->start, (unsigned)r->nb);
+    }
+}
 
 /* a span over registers no other span of the patch writes. 0: refused (room or an overlap) - two scopes claim the same
    registers, so the draw has no consistent patch: rc->span_conflict, and the whole replay is refused (INTERP_FB_PATCH),
@@ -1851,6 +2507,20 @@ static __attribute__((noinline)) const InterpPatch *ip_patch_for(const Frame *f,
         rc->model[g_mres[mv]]++;
         if (f->mkey[f->mval[mv].key].nval > 1) rc->model_multi++;
         if (g_mres[mv] == INTERP_MODEL_LERPED && ip_span_add(&pt, rc, g_mout[mv], f->mkey[f->mval[mv].key].reg, 3)) t[1] = mv;
+    }
+    /* palette scope: a record of a skeleton lerped in this replay - its rebuilt palette over c[start .. start + 3 nb - 1],
+       the record in the key (draws sharing a VSF block and camera but not a palette never share an upload) */
+    int32_t pr = g_skin_live ? f->nsc[(size_t)i * IP_SCOPE_COUNT + IP_SCOPE_PALETTE] : -1;
+    if (pr >= 0) {
+        const SkPal *r = &f->skp[pr];
+        rc->skin_draws++;
+        if (g_pofs[pr] != UINT32_MAX && g_sres[r->skel] == INTERP_SKIN_LERPED &&
+            ip_span_add(&pt, rc, g_pout + g_pofs[pr], r->start, 3 * r->nb)) {
+            t[7] = pr;
+            rc->skin_draws_patched++;
+        } else {
+            rc->skin_draws_verbatim++;
+        }
     }
     const CNode *cn = &f->cnode[i];
     if (cn->kind == CN_H3D) {
@@ -1998,6 +2668,8 @@ __attribute__((noinline)) int interp_submission_seal(uintptr_t top_display) {
     if (f->alen > g_perf.arena_bytes_max) g_perf.arena_bytes_max = f->alen;
     if (f->vlen > g_perf.vtx_bytes_max) g_perf.vtx_bytes_max = f->vlen;
     if (f->ilen > g_perf.idx_bytes_max) g_perf.idx_bytes_max = f->ilen;
+    if (f->nsks > g_perf.skel_per_frame_max) g_perf.skel_per_frame_max = f->nsks;
+    if (f->sklen > 8 && f->sklen > g_perf.skin_bytes_max) g_perf.skin_bytes_max = f->sklen;
     /* rotate: the old previous frame is dropped (its texture references released) */
     if (g_prev >= 0) ip_frame_clear(&g_fr[g_prev]);
     g_prev = g_curr;
@@ -2100,7 +2772,8 @@ __attribute__((noinline)) InterpStatus interp_replay_frame(float alpha, int out_
     InterpFallback g = ip_gens_check(f);
     if (g) return ip_replay_fail(g, why);
     /* below 1: paired with the previous frame, or snapped (the current frame as at alpha 1, the reason counted). A paired
-       replay interpolates the Phase 1 scopes (model matrices, cameras, NormMtx, effects cameras, fragment lights);
+       replay interpolates the Phase 1 scopes (model matrices, cameras, NormMtx, effects cameras, fragment lights,
+       skinned palettes);
        everything else, and every snapped replay, is the current frame verbatim */
     InterpAdmit admit = ip_admit(f, alpha);
     Frame *pf = admit == INTERP_ADMIT_PAIRED ? &g_fr[g_prev] : NULL;
@@ -2114,6 +2787,18 @@ __attribute__((noinline)) InterpStatus interp_replay_frame(float alpha, int out_
         ip_model_eval(f, pf, alpha);
         ip_cam_pair(f, pf);
         ip_cam_eval(f, pf, alpha);
+        /* the palette scope (2F.2): paired and prepared once per pair, evaluated per replay (not in a main-camera cut,
+           E13; not at all under the kill switch ALBW_INTERP_SKIN=0) */
+        uint64_t tk = ip_now_ns();
+        g_skin_live = 0;
+        if (interp_skin_wanted()) {
+            ip_skin_pair(f, pf);
+            if (ip_verify()) ip_skin_verify(f, pf);
+            if (!g_cam_cut) ip_skin_eval(f, pf, alpha, &rc);
+            uint64_t dk = ip_now_ns() - tk;
+            g_perf.skin_ns += dk;
+            ip_ring_put(INTERP_PCT_SKIN, dk);
+        }
         for (uint32_t i = 0; i < f->ncinst; i++) {
             rc.cam[g_cr[i]]++;
             if ((int32_t)i == f->cmain) rc.cam_main[g_cr[i]]++;
@@ -2273,6 +2958,10 @@ __attribute__((noinline)) InterpStatus interp_replay_frame(float alpha, int out_
         g_perf.fl_not_main += rc.fl_not_main;
         g_perf.texgen_cam += rc.texgen_cam;
         g_perf.vertl += rc.vertl;
+        for (int k = 0; k < INTERP_SKIN_COUNT; k++) g_perf.skin[k] += rc.skin[k];
+        g_perf.skin_draws += rc.skin_draws;
+        g_perf.skin_draws_patched += rc.skin_draws_patched;
+        g_perf.skin_draws_verbatim += rc.skin_draws_verbatim;
     }
     else if (admit != INTERP_ADMIT_IDENTITY) g_perf.snapped++;
     g_last_admit = admit;
@@ -2339,6 +3028,41 @@ void interp_perf_reset(void) {
     memset(g_ring, 0, sizeof g_ring);
 }
 
+/* the palette scope's line (ALBW_INTERP_PERF and the final producer report): the walk (frames walked: palette claims,
+   their draws, skeletons invalidated by reason), the pairing (once per frame pair: skeletons with a claimed draw by
+   result, the cut bits, the prepared pairs' InterpSkelInfo counters), the paired replays (skeletons by their result in
+   each replay, palette draws patched / left current, the scope's CPU percentiles) and the op pool's size (palette tags
+   share it with the canonical ops) */
+static void ip_skin_line(FILE *fp, const InterpPerf *p) {
+    fprintf(fp, "interp-perf: skin scope: claims %llu orphans %llu | draws %llu stale %llu | overwrite-by-model %llu"
+            " bone-range-verbatim %llu | invalid:", (unsigned long long)p->pal_tags, (unsigned long long)p->pal_orphans,
+            (unsigned long long)p->pal_owned, (unsigned long long)p->pal_stale, (unsigned long long)p->pal_overwrite_model,
+            (unsigned long long)p->pal_bone_range);
+    for (int i = INTERP_SKIN_SNAP_BOUNDS; i <= INTERP_SKIN_SNAP_BONE_RANGE; i++)
+        fprintf(fp, " %s %llu", SKIN_NAME[i], (unsigned long long)p->skin_inval[i]);
+    fprintf(fp, " | pairs:");
+    for (int i = 0; i < INTERP_SKIN_COUNT; i++)
+        if (p->skin_pair[i] || i <= INTERP_SKIN_SNAP_IDENTITY || i == INTERP_SKIN_SNAP_CUT)
+            fprintf(fp, " %s %llu", SKIN_NAME[i], (unsigned long long)p->skin_pair[i]);
+    fprintf(fp, " | replays:");
+    for (int i = 0; i < INTERP_SKIN_COUNT; i++)
+        if (p->skin[i] || i <= INTERP_SKIN_SAME || i == INTERP_SKIN_SNAP_CUT || i == INTERP_SKIN_SNAP_EVAL_NONFINITE)
+            fprintf(fp, " %s %llu", SKIN_NAME[i], (unsigned long long)p->skin[i]);
+    fprintf(fp, " | palette draws %llu patched %llu verbatim %llu", (unsigned long long)p->skin_draws,
+            (unsigned long long)p->skin_draws_patched, (unsigned long long)p->skin_draws_verbatim);
+    fprintf(fp, " | cut bits:");
+    for (int k = 0; k < INTERP_SKIN_CUT_BITS; k++)
+        if (p->skin_cut_bits[k]) fprintf(fp, " %s %llu", CUT_BIT_NAME[k], (unsigned long long)p->skin_cut_bits[k]);
+    fprintf(fp, " mode2 %llu | ssc %llu uframe %llu collapsed %llu vroot-fallback %llu callback roots %llu world %llu cut %llu",
+            (unsigned long long)p->skin_mode2, (unsigned long long)p->skin_ssc, (unsigned long long)p->skin_ssc_uframe,
+            (unsigned long long)p->skin_collapsed, (unsigned long long)p->skin_vroot_fallback,
+            (unsigned long long)p->skin_cb_root, (unsigned long long)p->skin_cb_world, (unsigned long long)p->skin_cb_cut);
+    const int k = INTERP_PCT_SKIN;
+    fprintf(fp, " | skin %.3f / %.3f / %.3f ms (n %llu, total %.3f ms) | ops pooled %llu\n", (double)p->p50[k] / 1e6,
+            (double)p->p95[k] / 1e6, (double)p->p99[k] / 1e6, (unsigned long long)p->pct_samples[k],
+            (double)p->skin_ns / 1e6, (unsigned long long)render_stats().ops_pooled);
+}
+
 void interp_perf_report(FILE *fp) {
     if (!fp) return;
     InterpPerf pv;
@@ -2362,7 +3086,7 @@ void interp_perf_report(FILE *fp) {
             (unsigned long long)p->tex_retired, (unsigned long long)p->tex_deleted, (unsigned long long)p->retire_deferred,
             (unsigned long long)p->fences, (unsigned long long)p->null_fence_grace);
     static const char *const PCT_NAME[INTERP_PCT_COUNT] = {"submit", "seal", "replay", "gpu", "present", "guest-delay",
-                                                           "scope-walk", "scope-eval"};
+                                                           "scope-walk", "scope-eval", "skin"};
     fprintf(fp, "interp-perf: p50 / p95 / p99 (ms):");
     for (int i = 0; i < INTERP_PCT_COUNT; i++)
         if (p->pct_samples[i])
@@ -2393,6 +3117,15 @@ void interp_perf_report(FILE *fp) {
     fprintf(fp, " (several matrices %llu)", (unsigned long long)p->model_multi);
     if (mt) fprintf(fp, " | match %.2f%%\n", 100.0 * (double)(p->model[INTERP_MODEL_LERPED] + p->model[INTERP_MODEL_SAME]) / (double)mt);
     else fprintf(fp, " | match -\n");
+    /* skinned-palette scope (Wave 2F.2), capture side: snapshots and palette records of the captured submissions */
+    fprintf(fp, "interp-perf: skin capture: skeletons %llu records %llu refused", (unsigned long long)p->skel_caps,
+            (unsigned long long)p->pal_caps);
+    for (int i = 1; i < INTERP_PALCAP_COUNT; i++) fprintf(fp, " %s %llu", PALCAP_NAME[i], (unsigned long long)p->pal_refused[i]);
+    fprintf(fp, " dropped %llu | per submission max: skeletons %llu bones %llu store %llu KiB | model-multi %llu res-multi %llu\n",
+            (unsigned long long)p->pal_budget_dropped, (unsigned long long)p->skel_per_frame_max,
+            (unsigned long long)p->nbones_max, (unsigned long long)(p->skin_bytes_max >> 10),
+            (unsigned long long)p->skin_model_multi, (unsigned long long)p->skin_res_multi);
+    ip_skin_line(fp, p);
     /* camera / NormMtx / effects / light scopes (Wave 2E): per paired replay, camera instances by result (the main one
        apart), replays a main-camera cut left canonical, and the draws each scope patched or left current, by reason */
     fprintf(fp, "interp-perf: camera scope: instances");
@@ -2470,8 +3203,14 @@ int interp_debug_frame_info(int which, InterpFrameInfo *out) {
     out->model_keys = f->nmkey;
     out->model_values = f->nmval;
     out->model_draws = f->mdraws;
+    out->skels = f->nsks;
+    out->pal_records = f->nskp;
+    out->skin_bytes = f->sklen > 8 ? f->sklen : 0;
     out->cam_main = -1;
     if (f->scoped) {
+        for (uint32_t i = 0; i < f->nsks; i++) out->skels_valid += f->sks[i].why == 0;
+        out->pal_claims = f->pclaims;
+        out->pal_draws = f->pdraws;
         for (uint32_t t = 0; t < f->nctgt; t++) out->cam_targets += f->ctgt[t].ninst > 0;
         out->cam_instances = f->ncinst;
         out->cam_main = f->cmain;
@@ -2481,6 +3220,75 @@ int interp_debug_frame_info(int which, InterpFrameInfo *out) {
         out->light_groups = f->nlgrp;
         out->light_values = f->nlval;
         out->nrm_cands = f->ncand;
+    }
+    return 1;
+}
+static const Frame *ip_frame_which(int which) {
+    int idx = which == 0 ? g_curr : which == 1 ? g_prev : g_build;
+    return idx < 0 || g_fr[idx].state == FR_EMPTY ? NULL : &g_fr[idx];
+}
+int interp_debug_skin_skel(int which, uint32_t i, InterpSkinSkelInfo *out) {
+    memset(out, 0, sizeof *out);
+    const Frame *f = ip_frame_which(which);
+    if (!f || i >= f->nsks) return 0;
+    const SkSkel *e = &f->sks[i];
+    out->skel = e->skel;
+    out->model = e->model;
+    out->res = e->res;
+    out->nbones = e->nbones;
+    out->mode = e->mode;
+    out->flags = e->flags;
+    out->parent = (const uint16_t *)(const void *)(f->skb + e->parent);
+    out->rec = f->skb + e->rec;
+    out->w = (const float *)(const void *)(f->skb + e->w);
+    out->model_mtx = e->model ? e->model_mtx : NULL;
+    out->pair = -1;
+    out->prev_ix = -1;
+    out->cut_bone = -1;
+    if (f->scoped) {
+        out->why = (InterpSkinResult)e->why;
+        out->draws = e->ndraw;
+    }
+    if (f->spair_ok && i < f->capspr && f->spr[i].res != 0xFF) {
+        const SkPair *q = &f->spr[i];
+        out->pair = q->res;
+        out->prev_ix = q->prev;
+        out->cut_bits = q->bits;
+        out->cut_bone = q->info.cut_bone;
+    }
+    return 1;
+}
+#ifdef ALBW_TEST_HOOKS
+int interp_debug_skin_poke_w(int which, uint32_t i, uint32_t k, float v) {
+    Frame *f = (Frame *)ip_frame_which(which);
+    if (!f || i >= f->nsks || k >= (uint32_t)f->sks[i].nbones * 12u) return 0;
+    memcpy(f->skb + f->sks[i].w + k * sizeof(float), &v, sizeof v);
+    return 1;
+}
+#endif
+int interp_debug_skin_pal(int which, uint32_t i, InterpSkinPalInfo *out) {
+    memset(out, 0, sizeof *out);
+    const Frame *f = ip_frame_which(which);
+    if (!f || i >= f->nskp) return 0;
+    const SkPal *r = &f->skp[i];
+    out->skel_ix = r->skel;
+    out->skel = r->skel_addr;
+    out->mesh = r->mesh;
+    out->res = r->res;
+    out->model = r->model;
+    out->tag_off = r->tag_off;
+    out->idx = r->idx;
+    out->path = r->path;
+    out->kind = r->kind;
+    out->start = r->start;
+    out->nb = r->nb;
+    out->status = (InterpPalCap)r->status;
+    out->bones = r->bones ? (const uint16_t *)(const void *)(f->skb + r->bones) : NULL;
+    out->inv_bind = r->ib ? (const float *)(const void *)(f->skb + r->ib) : NULL;
+    if (f->scoped) {
+        out->claimed = r->claimed;
+        out->draws = r->ndraw;
+        out->verbatim = r->verb;
     }
     return 1;
 }
@@ -2545,16 +3353,53 @@ InterpProdAction interp_producer_classify(uint32_t id, int top_fresh, uintptr_t 
 }
 
 static int ip_verify(void) { return g_force_verify >= 0 ? g_force_verify : g_verify_on; }
+/* frame_rate 120 (interp_subframes_enable): the schedule owns the present's replay */
+static int g_sub_on;           /* in-between pictures handed to plat_end_frame's schedule */
+static int g_sub_enabled_here; /* ... and interp_subframes_enable turned frame interpolation on (ALBW_INTERP had not) */
+static float g_sub_alpha;      /* the schedule's alpha for the next sealed frame (0: no replay for presentation) */
 static float ip_present_alpha(void) {
 #ifdef ALBW_ANDROID
     (void)g_force_alpha;   /* set by interp_debug_set_present_alpha, never used here */
+    (void)g_sub_alpha;
     return 0.0f;   /* no debug present on Android (PR #104 F3) */
 #else
+    if (g_sub_on) return g_sub_alpha;
     return g_force_alpha >= 0.0f ? g_force_alpha : g_present_alpha;
 #endif
 }
+int interp_subframes_enable(int on) {
+#ifdef ALBW_ANDROID
+    (void)on;
+    (void)g_sub_on;
+    (void)g_sub_enabled_here;
+    return 0;
+#else
+    if (on) g_sub_req = 1;   /* (ip_cfg_load's first run: the debug switches are not "ignored") */
+    ip_cfg_load();
+    if (on && !g_sub_on) {
+        g_sub_on = 1;
+        g_sub_alpha = 0.0f;
+        if (g_enabled <= 0) {
+            g_sub_enabled_here = 1;
+            interp_set_enabled(1);
+        }
+    } else if (!on && g_sub_on) {
+        g_sub_on = 0;
+        g_sub_alpha = 0.0f;
+        g_present_tex = 0;
+        if (g_sub_enabled_here) {
+            g_sub_enabled_here = 0;
+            interp_set_enabled(0);
+            interp_reset();   /* the retained frames and their GL objects go (retirement queue) */
+        }
+    }
+    return 1;
+#endif
+}
+void interp_subframe_alpha(float a) { g_sub_alpha = a > 0.0f && a < 1.0f ? a : 0.0f; }
 static float g_force_perf_alpha = -1.0f;   /* interp_debug_set_perf_alpha (< 0: ALBW_INTERP_PERF_ALPHA's) */
-static float ip_perf_alpha(void) { return g_force_perf_alpha >= 0.0f ? g_force_perf_alpha : g_perf_alpha; }
+/* (not with frame_rate 120's schedule: it owns the present's replay) */
+static float ip_perf_alpha(void) { return g_sub_on ? 0.0f : g_force_perf_alpha >= 0.0f ? g_force_perf_alpha : g_perf_alpha; }
 static int ip_probe(void) {
     return ip_verify() || ip_present_alpha() > 0.0f || ip_perf_alpha() > 0.0f ||
            (g_force_probe >= 0 ? g_force_probe : g_perf_on > 0);
@@ -2773,6 +3618,13 @@ static __attribute__((noinline)) void ip_present_replay(float alpha, int counted
         return;
     }
     InterpAdmit ad = interp_last_admit();
+    if (g_sub_on && ad != INTERP_ADMIT_PAIRED) {   /* frame_rate 120: a snapped replay is the canonical picture itself */
+        g_prod.present_snap_held++;
+        if (ip_log_due(g_prod.present_snap_held))
+            fprintf(stderr, "interp-present: submission %u: snapped at alpha %.3f (%s): the canonical picture alone\n",
+                    (unsigned)id, (double)alpha, interp_admit_name(ad));
+        return;
+    }
     g_prod.present_admit[ad]++;
     g_prod.presented++;
     if (ad >= INTERP_ADMIT_SNAP_NO_PREV && ip_log_due(g_prod.present_admit[ad]))
@@ -2933,11 +3785,13 @@ __attribute__((noinline)) void interp_producer_present(void) {
 void interp_producer_stats(InterpProducerStats *out) {
     if (!out) return;
     *out = g_prod;
+    out->skin_checked = g_skv_checked;
+    out->skin_failed = g_skv_failed;
     for (int i = 0; i < INTERP_CFG_EVENT_COUNT; i++) out->cfg_events[i] = __atomic_load_n(&g_cfg_ev[i], __ATOMIC_RELAXED);
 }
 
 const char *interp_producer_verify_status(const InterpProducerStats *s) {
-    if (s->mismatched) return "FAIL";
+    if (s->mismatched || s->skin_failed) return "FAIL";   /* a failed skin check is a failure: never PASS (A9) */
     if (s->read_errors || s->unpresented || !s->identical) return "INCOMPLETE";
     return "PASS";
 }
@@ -2950,9 +3804,10 @@ const char *interp_producer_hash_status(const InterpProducerStats *s) {
 static void ip_summary(FILE *fp, const InterpProducerStats *s, const char *tag) {
     if (g_enabled > 0 && ip_verify())
         fprintf(fp, "interp-producer: %sverify-summary verified=%llu mismatched=%llu read-failed=%llu unpresented=%llu "
-                "probe-fallbacks=%llu status=%s\n", tag, (unsigned long long)s->identical, (unsigned long long)s->mismatched,
-                (unsigned long long)s->read_errors, (unsigned long long)s->unpresented,
-                (unsigned long long)(s->probes - s->probe_replayed), interp_producer_verify_status(s));
+                "probe-fallbacks=%llu skin=%llu/%llu status=%s\n", tag, (unsigned long long)s->identical,
+                (unsigned long long)s->mismatched, (unsigned long long)s->read_errors, (unsigned long long)s->unpresented,
+                (unsigned long long)(s->probes - s->probe_replayed), (unsigned long long)s->skin_checked,
+                (unsigned long long)s->skin_failed, interp_producer_verify_status(s));
     if (g_hash_path)
         fprintf(fp, "interp-producer: %shash-summary lines=%llu read-failed=%llu write-failed=%llu unpresented=%llu status=%s\n",
                 tag, (unsigned long long)s->hashed, (unsigned long long)s->hash_read_failed,
@@ -2973,10 +3828,12 @@ void interp_producer_report(FILE *fp) {
     for (int i = 1; i < INTERP_FB_COUNT; i++)
         if (s.fallback[i]) fprintf(fp, " %s %llu", FB_NAME[i], (unsigned long long)s.fallback[i]);
     if (s.present_replays) {
-        fprintf(fp, " | debug present: replays %llu published %llu fallbacks %llu other-top %llu |", (unsigned long long)s.present_replays,
-                (unsigned long long)s.presented, (unsigned long long)s.present_fallbacks, (unsigned long long)s.present_other_top);
+        fprintf(fp, " | %s: replays %llu published %llu fallbacks %llu other-top %llu |", g_sub_on ? "120 Hz present" : "debug present",
+                (unsigned long long)s.present_replays, (unsigned long long)s.presented, (unsigned long long)s.present_fallbacks,
+                (unsigned long long)s.present_other_top);
         for (int i = 0; i < INTERP_ADMIT_COUNT; i++)
             if (s.present_admit[i]) fprintf(fp, " %s %llu", ADMIT_NAME[i], (unsigned long long)s.present_admit[i]);
+        if (s.present_snap_held) fprintf(fp, " snapped-held %llu", (unsigned long long)s.present_snap_held);
     }
     if (s.perf_replays) {
         fprintf(fp, " | perf-alpha probe: replays %llu replayed %llu |", (unsigned long long)s.perf_replays,
@@ -2997,5 +3854,10 @@ void interp_producer_final_report(FILE *fp) {
     InterpProducerStats s;
     interp_producer_stats(&s);
     ip_summary(fp, &s, "final ");
+    if (g_enabled > 0) {   /* the palette scope's line: every gate run's log shows it */
+        InterpPerf pv;
+        interp_perf_get(&pv);
+        ip_skin_line(fp, &pv);
+    }
     fflush(fp);
 }

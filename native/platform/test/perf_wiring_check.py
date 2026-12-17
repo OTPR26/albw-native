@@ -116,6 +116,61 @@ else:
         fails.append("M104: present_now must run interp_producer_present() between the end of the PS_SCANOUT "
                      "scope and plat_end_frame()")
 
+# P2-1 (frame interpolation Phase 2, frame_rate 120): plat_sub_present draws the tick's second (canonical) composite
+# after perf_present_begin stamped the present, so that composite's time is the present's (swap_ms): plat_composite
+# must not open the PS_COMPOSITE scope for it (g_comp_repeat), or frame n's render time would count work after its
+# own end, twice
+pc = body(plat, "static void plat_composite(const Layout *l)")
+if not pc or not re.search(r"if \(!g_comp_repeat\) albw_perf_scope_begin\(PS_COMPOSITE\);", pc) \
+        or not re.search(r"if \(!g_comp_repeat\) albw_perf_scope_end\(PS_COMPOSITE\);", pc):
+    fails.append("P2-1: plat_composite must leave the PS_COMPOSITE scope out for the repeat composite (g_comp_repeat)")
+psp = body(plat, "static __attribute__((noinline)) void plat_sub_present(")
+if not psp or "g_comp_repeat = 1;" not in psp:
+    fails.append("P2-1: plat_sub_present must draw its composite with g_comp_repeat set")
+if not re.search(r"perf_present_begin\(\);\s*if \(g_sub_tick\) plat_sub_present\(last\);[^\n]*\n\s*SDL_GL_SwapWindow\(last\);", pef):
+    fails.append("P2-1: plat_end_frame must run plat_sub_present between perf_present_begin and the primary swap")
+# P2-2: the repeat composite draws what the tick's first composite decided, calling nothing that counts per call:
+# update_ui_banner_text spends the title toast's frame budget (update_ui.c toast_frames), so twice a tick would end it
+# early. The repeat branch of menu_update_banner draws the text the first composite kept
+mc = read("native/platform/menu.c")
+mub = body(mc, "static MENU_NOINLINE void menu_update_banner(")
+rep = re.search(r"if \(g_comp_repeat\) \{(.*?)\n    \}", mub or "", re.S)
+if not rep or "update_ui_banner_text" in rep.group(1) or "goto draw" not in rep.group(1):
+    fails.append("P2-2: menu_update_banner's g_comp_repeat branch must draw the kept text without update_ui_banner_text")
+# P2-3 (Codex F9): ui_osd_draw runs in both composites of a frame_rate 120 tick. Its per-tick bookkeeping - the
+# save-state note, the toast prune - must run in the first one only. The FPS pill counts every picture but game frames
+# only in the first composite (pace_rate_note's repeat = g_comp_repeat), or it would read about 120 FPS for 60 game
+# frames (PR #157 r2: it shows both, "60.0 FPS | 120 Hz")
+osd = body(read("native/platform/ui_draw.c"), "static UI_DRAW_NOINLINE void ui_osd_draw(")
+m = re.search(r"if \(!g_comp_repeat\) \{", osd or "")
+once = body(osd[m.start():], "if (!g_comp_repeat)") if m else None
+if not once or "albw_ss_note_seq()" not in once or "g_osd_count = live;" not in once \
+        or (osd or "").count("pace_rate_note(&g_osd_rate, now, g_comp_repeat);") != 1 or "pace_rate_note" in once:
+    fails.append("P2-3: ui_osd_draw must call pace_rate_note(&g_osd_rate, now, g_comp_repeat) once, outside "
+                 "if (!g_comp_repeat), and read the save-state note and prune the toasts under it only")
+# P2-4 (Codex F4): plat_init takes the DRM lease after plat_set_windows applied the swap intervals; the schedule's
+# eligibility (plat_sub_window_ok: no 2:1 schedule with a lease) must be applied again once the lease is up
+pin = body(plat, "int plat_init(") or ""
+if not re.search(r"plat_lease_init\(\);\s*\n\s*if \(g_lease && plat_frame_rate\(\) == 120\) plat_apply_vsync\(\);", pin):
+    fails.append("P2-4: plat_init must re-apply vsync (frame_rate 120's eligibility) after a successful plat_lease_init")
+# P2-5 (Codex F5): a minimized or hidden top window shows nothing: no replay asked for it (plat_sub_alpha) and no
+# in-between picture presented (plat_sub_show)
+for head in ("static void plat_sub_alpha(void)", "static __attribute__((noinline)) int plat_sub_show(void)"):
+    b = body(plat, head)
+    if not b or "plat_sub_top_shown()" not in b:
+        fails.append("P2-5: %s must check plat_sub_top_shown() (minimized / hidden top window)" % head)
+# P2-6 (Codex F8): ALBW_RENDER_EARLY=0 runs no frame interpolation producer, so no in-between picture can be made:
+# frame_rate 120 asks albw_gfx_render_early_enabled() (only then: frame_rate 60 calls nothing new)
+fra = body(plat, "static __attribute__((noinline)) void plat_frame_rate_apply(") or ""
+if not re.search(r"int interp = on && albw_gfx_render_early_enabled\(\);", fra):
+    fails.append("P2-6: plat_frame_rate_apply must turn interpolation on for frame_rate 120 only with the early-render "
+                 "producer (albw_gfx_render_early_enabled)")
+# P2-7 (Codex F2): a driver that runs an adaptive interval for the 2:1 schedule (asked for plain 1) is not eligible
+pav = body(plat, "static void plat_apply_vsync(void) {") or ""
+if "plat_sub_apply(mode, hz, adaptive ? 0 : got);" not in pav or "try_adaptive && SDL_GL_SetSwapInterval(-want)" not in pav:
+    fails.append("P2-7: plat_apply_vsync must try adaptive only where pace_vsync_ask allows it and hand the schedule an "
+                 "adaptive interval as refused")
+
 # R4-6: both smoke scripts ask for a 1 s summary window and wait for the summary as well as the screenshot
 sh = read("tools/smoke_release.sh")
 ps = read("tools/smoke_release_windows.ps1")

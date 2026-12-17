@@ -102,6 +102,11 @@
  *      frame exactly, E13) and snaps keep the current values with their reason counted; the replay's register and
  *      fragment-lighting caches are keyed by the patch; render_replay_draw refuses a malformed patch
  *      (INTERP_FB_PATCH); C after a patched B is unchanged; ALBW_INTERP_PERF_ALPHA replays without compositing.
+ *  32. frame_rate 120's in-between pictures (Phase 2, interp_subframes_enable / interp_subframe_alpha): enabling turns
+ *      interpolation (and its model tags) on when ALBW_INTERP did not; the schedule alone decides the present's replay
+ *      (0: none, ALBW_INTERP_ALPHA ignored meanwhile, alpha 1 counts as none); only a paired replay is handed to the
+ *      composite (a snapped one: the canonical picture alone, counted); VERIFY compares first; disabling turns it off
+ *      again and drops the retained frames - not when ALBW_INTERP had turned it on.
  */
 #define _GNU_SOURCE
 #include "../render.h"
@@ -5245,6 +5250,135 @@ static void present_alpha_env_child(void) {
 }
 static void test_present_alpha_env(void) { run_child(present_alpha_env_child); }
 
+/* 32. frame_rate 120 (Phase 2): the schedule's in-between pictures */
+static void subframes_child(void) {
+    InterpProducerStats s0, s1;
+    InterpFrameInfo fi;
+    unsetenv("ALBW_INTERP");
+    unsetenv("ALBW_INTERP_ALPHA");
+    unsetenv("ALBW_INTERP_HASH");
+    unsetenv("ALBW_INTERP_VERIFY");
+    interp_debug_cfg_reload();
+    interp_debug_set_present_alpha(-1.0f);
+    interp_debug_set_producer_modes(0, 0, NULL);
+    CHECK(!interp_enabled() && !interp_tags_wanted() && !interp_producer_wanted());
+    /* on: interpolation and its tags, the producer brackets */
+    CHECK(interp_subframes_enable(1) == 1);
+    CHECK(interp_enabled() && interp_tags_wanted() && interp_producer_wanted());
+    CHECK(interp_subframes_enable(1) == 1 && interp_enabled());   /* idempotent */
+    /* the schedule's alpha alone: none yet, so no replay for presentation */
+    interp_producer_stats(&s0);
+    prod_frame(0, 1);
+    interp_producer_stats(&s1);
+    CHECK(s1.present_replays == s0.present_replays && interp_present_take() == 0);
+    render_frame_end();
+    /* ALBW_INTERP_ALPHA (here its debug setter) is ignored while the schedule owns the present */
+    interp_debug_set_present_alpha(0.75f);
+    interp_producer_stats(&s0);
+    prod_frame(0, 1);
+    interp_producer_stats(&s1);
+    CHECK(s1.present_replays == s0.present_replays && interp_present_take() == 0);
+    render_frame_end();
+    interp_debug_set_present_alpha(-1.0f);
+    /* ... and so is ALBW_INTERP_PERF_ALPHA's non-presenting probe */
+    interp_debug_set_perf_alpha(0.5f);
+    interp_producer_stats(&s0);
+    prod_frame(0, 1);
+    interp_producer_stats(&s1);
+    CHECK(s1.perf_replays == s0.perf_replays && s1.probes == s0.probes && interp_present_take() == 0);
+    render_frame_end();
+    interp_debug_set_perf_alpha(-1.0f);
+    /* alpha 1 is the canonical picture: no replay */
+    interp_subframe_alpha(1.0f);
+    interp_producer_stats(&s0);
+    prod_frame(0, 1);
+    interp_producer_stats(&s1);
+    CHECK(s1.present_replays == s0.present_replays && interp_present_take() == 0);
+    render_frame_end();
+    /* 0.5 with no previous frame (interp_reset): a snapped replay, the canonical picture itself - not handed to the
+       composite, counted */
+    interp_reset();
+    interp_subframe_alpha(0.5f);
+    interp_producer_stats(&s0);
+    prod_frame(0, 1);
+    interp_producer_stats(&s1);
+    CHECK(interp_last_admit() == INTERP_ADMIT_SNAP_NO_PREV);
+    CHECK(s1.present_replays == s0.present_replays + 1 && s1.presented == s0.presented);
+    CHECK(s1.present_snap_held == s0.present_snap_held + 1);
+    CHECK(s1.present_admit[INTERP_ADMIT_SNAP_NO_PREV] == s0.present_admit[INTERP_ADMIT_SNAP_NO_PREV]);
+    CHECK(interp_present_take() == 0);
+    render_frame_end();
+    /* paired: handed to the composite, once */
+    interp_producer_stats(&s0);
+    prod_frame(0, 1);
+    interp_producer_stats(&s1);
+    CHECK(interp_last_admit() == INTERP_ADMIT_PAIRED);
+    CHECK(s1.presented == s0.presented + 1 && s1.present_admit[INTERP_ADMIT_PAIRED] == s0.present_admit[INTERP_ADMIT_PAIRED] + 1);
+    unsigned t = interp_present_take();
+    CHECK(t != 0 && t < MAXN && tex_content(t) == tex_content(g_scr_tex[0]));
+    CHECK(interp_present_take() == 0);
+    CHECK(report_has("120 Hz present: replays") && report_has("snapped-held 1"));
+    render_frame_end();
+    /* a dropped tick (alpha 0 again): no replay */
+    interp_subframe_alpha(0.0f);
+    interp_producer_stats(&s0);
+    prod_frame(0, 1);
+    interp_producer_stats(&s1);
+    CHECK(s1.present_replays == s0.present_replays && interp_present_take() == 0);
+    render_frame_end();
+    /* VERIFY: the alpha 1 compare first, then the schedule's paired present */
+    interp_subframe_alpha(0.5f);
+    interp_debug_set_producer_modes(1, 0, NULL);
+    interp_producer_stats(&s0);
+    prod_frame(0, 1);
+    interp_producer_stats(&s1);
+    CHECK(s1.identical == s0.identical + 1 && s1.mismatched == s0.mismatched);
+    CHECK(interp_last_admit() == INTERP_ADMIT_PAIRED && interp_present_take() != 0);
+    render_frame_end();
+    interp_debug_set_producer_modes(0, 0, NULL);
+    /* off: interpolation off again (it was the schedule's), the retained frames dropped, the debug present back */
+    CHECK(interp_subframes_enable(0) == 1);
+    CHECK(!interp_enabled() && !interp_tags_wanted() && !interp_producer_wanted());
+    CHECK(!interp_debug_frame_info(0, &fi) || !fi.valid);
+    CHECK(interp_present_take() == 0);
+    interp_set_enabled(1);
+    interp_debug_set_present_alpha(0.5f);
+    prod_frame(0, 1);
+    render_frame_end();
+    (void)interp_present_take();
+    interp_producer_stats(&s0);
+    prod_frame(0, 1);
+    interp_producer_stats(&s1);
+    CHECK(s1.present_replays == s0.present_replays + 1 && interp_present_take() != 0);   /* ALBW_INTERP_ALPHA's again */
+    render_frame_end();
+    interp_debug_set_present_alpha(-1.0f);
+    /* interpolation already on (ALBW_INTERP): the schedule's off leaves it on */
+    CHECK(interp_subframes_enable(1) == 1 && interp_subframes_enable(0) == 1);
+    CHECK(interp_enabled() && interp_tags_wanted());
+}
+static void test_subframes(void) { run_child(subframes_child); }
+/* 32 (review): ALBW_INTERP_VERIFY without ALBW_INTERP is reported ignored at the first read - and stays off when
+   frame_rate 120 turns interpolation on later (the Esc menu), as the ignored ALPHA switches do */
+static void subframes_verify_ignored_child(void) {
+    InterpProducerStats s0, s1;
+    unsetenv("ALBW_INTERP");
+    unsetenv("ALBW_INTERP_ALPHA");
+    unsetenv("ALBW_INTERP_HASH");
+    setenv("ALBW_INTERP_VERIFY", "1", 1);
+    interp_debug_cfg_reload();
+    interp_debug_set_present_alpha(-1.0f);
+    interp_debug_set_producer_modes(-1, 0, NULL);   /* the environment's VERIFY (read now: "ignored") */
+    CHECK(!interp_producer_wanted());
+    CHECK(interp_subframes_enable(1) == 1 && interp_enabled());
+    interp_producer_stats(&s0);
+    prod_frame(0, 1);
+    interp_producer_stats(&s1);
+    CHECK(s1.probes == s0.probes && s1.identical == s0.identical && s1.mismatched == s0.mismatched);
+    render_frame_end();
+    unsetenv("ALBW_INTERP_VERIFY");
+}
+static void test_subframes_verify_ignored(void) { run_child(subframes_verify_ignored_child); }
+
 /* issue #102 (1) on the internal-scale and widescreen paths (GPT 6.3 Astra review of #136, F2): a shown display whose
    image is re-created by render_set_scale / render_set_widescreen and gets no framebuffer. Its picture was not carried
    across: not shown, not scanned out, until a copy into a working image succeeds. A later rescale that succeeds does
@@ -5325,8 +5459,9 @@ static void test_producer_wiring(void) {
  * interpolated matrices renders, and every mismatch exactly what the current frame rendered (its reason counted). */
 #define TM_REG 25   /* UnivReg[0]: an unskinned model's world matrix (render/h3d.c's DefaultShader layout) */
 enum { TS_END = 0, TS_TAG, TS_TAG_POST, TS_TAG_OTHER, TS_VSF, TS_VSF_DIRECT, TS_DRAW, TS_DRAW_GR, TS_DRAW_EFT, TS_H3D,
-       TS_FLENV, TS_FLPOS, TS_RTT_BEGIN, TS_RTT_END };
+       TS_FLENV, TS_FLPOS, TS_RTT_BEGIN, TS_RTT_END, TS_PAL, TS_VSB, TS_DRAW_VAR };
 typedef struct { int k; uint32_t model, res; int reg; const float *m; } TStep;
+static void tp_step(const TStep *s);   /* TS_PAL (section 32): model = the palette descriptor, reg = its start register */
 #define S_DRAW {TS_DRAW, 0, 0, 0, NULL}   /* a draw of the model program (RPROG_H3D_DEFAULT) */
 #define S_GR {TS_DRAW_GR, 0, 0, 0, NULL}   /* a draw of another program */
 #define S_H3D {TS_H3D, 0, 0, 0, NULL}      /* a model mesh through the render/h3d.c extension */
@@ -5390,6 +5525,9 @@ static void tm_steps(const TStep *s) {
             render_set_target((uintptr_t)g_rtt, RFMT_RGBA8, 0, 0, 64, 64);
             render_set_viewport(0, 0, 64, 64);
             break;
+        case TS_PAL: tp_step(s); break;
+        case TS_VSB: render_set_vs_bool((uint16_t)s->res); break;   /* res: the bool mask (the immediate API) */
+        case TS_DRAW_VAR: render_set_program_variant(RPROG_H3D_DEFAULT, s->reg); render_draw(RPRIM_STRIP, 0, 4); break;
         case TS_RTT_END: {   /* back on the main target, sampling the pass (so it is in the top output's closure) */
             render_set_target((uintptr_t)g_main, RFMT_RGBA8, (uintptr_t)g_depth, RDEPTH_D24S8, TOP_W, TOP_H);
             render_set_viewport(0, 0, TOP_W, TOP_H);
@@ -7141,6 +7279,1617 @@ static void perf_alpha_child(void) {
 }
 static void test_perf_alpha(void) { run_child(perf_alpha_child); }
 
+/* ================================================================== 32. skinned-palette scope (Phase 1, Wave 2F.2)
+ * sdk/h3d.c records a post-write palette tag (render/h3d.h H3D_TAG_PALETTE) right after each bone-palette write of
+ * 005683D0 / 00568224. When the kick executes it inside a capture, render/h3d.c reads the skeleton, model, mesh, sub-mesh
+ * and inverse binds from game memory - each read range-checked first against the readable game memory - and the frame's
+ * skin store (beside the arena) keeps one snapshot per skeleton and one palette record per tag. Synthetic game memory:
+ * a block mapped at a low fixed address (game addresses are 32-bit) holding skeletons (header, parents, bone records,
+ * world matrices), models, ResModels with their inverse-bind tables and meshes with sub-meshes, laid out as
+ * func_00676BF4 / 005683D0 read them. A TS_PAL step writes a palette as 005683D0 computes it (recorded float ops in
+ * rec_floats' 16-register chunks), then its packed tag (S2: capture only; the walk ignores palette tags). */
+#define TP_MAP 0x00400000u           /* the synthetic game memory block */
+#define TP_TAIL 0x00010000u          /* its last 64 KiB: PROT_NONE in the committed-range case (any page size up to 64K) */
+static uint8_t *g_tpm;                /* NULL: not mapped (the section is skipped) */
+static uint32_t g_tp_top;            /* bump allocator (offset) */
+/* sdk/memory.c's committed heap range as the test sets it (render/h3d.c's weak default reports none) */
+static uint8_t *g_tp_heap;
+static uint32_t g_tp_heap_committed;
+int albw_mem_ss_region(int i, uint8_t **base, uint32_t *committed) {
+    if (i != 0 || !g_tp_heap) return -1;
+    *base = g_tp_heap;
+    *committed = g_tp_heap_committed;
+    return 0;
+}
+static void tp_map(void) {
+    if (g_tpm) return;
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+    /* below 4 GiB, clear of the other fixtures (0x2000xxxx, 0x30000000.., 0x3C000000, 0x50000000..) */
+    static const uintptr_t hints[] = {0x40000000u, 0x58000000u, 0x70000000u, 0x0C000000u};
+    for (unsigned k = 0; k < sizeof hints / sizeof hints[0] && !g_tpm; k++) {
+        void *p = mmap((void *)hints[k], TP_MAP, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (p == MAP_FAILED) continue;
+        if ((uintptr_t)p != hints[k]) { munmap(p, TP_MAP); continue; }   /* an old kernel ignored the flag */
+        g_tpm = p;
+    }
+#ifdef __linux__
+    CHECK(g_tpm != NULL);   /* never skipped on Linux (adjudication 2F.2 Codex 8), as h3d_fixture_init */
+#endif
+    if (!g_tpm) printf("interp_sandbox_test: no fixed low block for the palette-scope game memory: section 32 skipped\n");
+}
+static uint32_t tp_addr(uint32_t off) { return (uint32_t)(uintptr_t)g_tpm + off; }
+static void *tp_ptr(uint32_t a) { return (void *)(uintptr_t)a; }
+static void tp_reset(void) {
+    memset(g_tpm, 0, g_tp_top);
+    g_tp_top = 0x100;   /* game address 0 of the block is never handed out */
+    h3d_debug_set_game_range((uintptr_t)g_tpm, (uintptr_t)g_tpm + TP_MAP - TP_TAIL);
+    g_tp_heap = NULL;
+}
+static uint32_t tp_alloc(uint32_t n) {
+    uint32_t at = (g_tp_top + 15u) & ~15u;
+    if (at + n > TP_MAP - TP_TAIL) { fprintf(stderr, "FAIL: palette fixture out of memory\n"); g_failures++; abort(); }
+    g_tp_top = at + n;
+    return tp_addr(at);
+}
+static void tp_w32(uint32_t a, uint32_t v) { memcpy(tp_ptr(a), &v, 4); }
+static void tp_w16(uint32_t a, uint16_t v) { memcpy(tp_ptr(a), &v, 2); }
+static uint32_t tp_r32(uint32_t a) { uint32_t v; memcpy(&v, tp_ptr(a), 4); return v; }
+static void tp_mat(float m[12], float yaw, float tx, float ty, float tz, float sx) {
+    tm_mtx(m, yaw, tx, ty, tz);
+    for (int r = 0; r < 3; r++) m[r * 4] *= sx;
+}
+/* a skeleton instance (func_00676BF4): bone b's parent b - 1 (bone 0 the root), world matrices from seed */
+static uint32_t tp_skel_at(int nbones, int mode, float seed, uint32_t w_at) {
+    uint32_t sk = tp_alloc(0x18), par = tp_alloc(2u * (uint32_t)nbones), rec = tp_alloc(0x40u * (uint32_t)nbones);
+    uint32_t w = w_at ? w_at : tp_alloc(0x30u * (uint32_t)nbones);
+    *(uint8_t *)tp_ptr(sk + 1) = (uint8_t)mode;
+    tp_w32(sk + 4, par);
+    tp_w32(sk + 8, (uint32_t)nbones);
+    tp_w32(sk + 0xC, rec);
+    tp_w32(sk + 0x14, w);
+    for (int b = 0; b < nbones; b++) {
+        tp_w16(par + 2u * (uint32_t)b, b ? (uint16_t)(b - 1) : 0xFFFFu);
+        InterpBoneRec br;
+        memset(&br, 0, sizeof br);
+        br.flags = mode == 1 ? INTERP_BONEREC_SSC : 0;
+        br.s[0] = br.s[1] = br.s[2] = 1.0f;
+        tp_mat(br.local, 0.05f * (float)b, 0.0f, 0.5f, 0.0f, 1.0f);
+        memcpy(tp_ptr(rec + 0x40u * (uint32_t)b), &br, sizeof br);
+        float m[12];
+        tp_mat(m, seed + 0.1f * (float)b, (float)b * 0.25f, seed, 0.5f * (float)b, 1.0f + 0.01f * (float)b);
+        memcpy(tp_ptr(w + 0x30u * (uint32_t)b), m, sizeof m);
+    }
+    return sk;
+}
+static uint32_t tp_skel(int nbones, int mode, float seed) { return tp_skel_at(nbones, mode, seed, 0); }
+static uint32_t tp_model(float seed) {   /* a model instance: its world matrix at +0x104 */
+    uint32_t m = tp_alloc(0x104 + 48);
+    float w[12];
+    tp_mat(w, seed, 1.0f, 2.0f, 3.0f, 1.0f);
+    memcpy(tp_ptr(m + 0x104), w, sizeof w);
+    return m;
+}
+static uint32_t tp_res(int nbones) {   /* a ResModel: +0x70 its skeleton's bones, 0x64 each, inverse bind at +0x2C */
+    uint32_t r = tp_alloc(0x80), tbl = tp_alloc(0x64u * (uint32_t)nbones);
+    tp_w32(r + 0x70, tbl);
+    for (int b = 0; b < nbones; b++) {
+        float m[12];
+        tp_mat(m, -0.2f * (float)b, -0.5f * (float)b, -1.0f, 0.25f, 1.0f / (1.0f + 0.01f * (float)b));
+        memcpy(tp_ptr(tbl + 0x64u * (uint32_t)b + 0x2C), m, sizeof m);
+    }
+    return r;
+}
+typedef struct { uint8_t kind; uint16_t nb; uint16_t bones[20]; } TPSub;
+static uint32_t tp_mesh(uint32_t res, int nsub, const TPSub *sub) {   /* a ResMesh: +0x10 sub-meshes (0x34), +0x14 count, +0x2C res */
+    uint32_t me = tp_alloc(0x38), sm = tp_alloc(0x34u * (uint32_t)(nsub ? nsub : 1));
+    tp_w32(me + 0x10, sm);
+    tp_w32(me + 0x14, (uint32_t)nsub);
+    tp_w32(me + 0x2C, res);
+    for (int s = 0; s < nsub; s++) {
+        uint32_t a = sm + 0x34u * (uint32_t)s;
+        *(uint8_t *)tp_ptr(a) = sub[s].kind;
+        tp_w16(a + 2, sub[s].nb);
+        for (int i = 0; i < 20; i++) tp_w16(a + 4 + 2u * (uint32_t)i, sub[s].bones[i]);
+    }
+    return me;
+}
+static void tp_mtx34_mul(const float *a, const float *b, float *o) {   /* sdk/h3d.c mtx34_mul, verbatim */
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 4; j++) o[i * 4 + j] = a[i * 4] * b[j] + a[i * 4 + 1] * b[4 + j] + a[i * 4 + 2] * b[8 + j];
+        o[i * 4 + 3] += a[i * 4 + 3];
+    }
+}
+/* the palette 005683D0 (path 0, sub-mesh idx) / 00568224 (path 1, bone idx) writes, from game memory; returns nb.
+   A bone past the skeleton reads zeros here (the game reads whatever lies there) */
+static int tp_palette(uint32_t sk, uint32_t mesh, int idx, int path, float *pal, int *kind_out) {
+    uint32_t w = tp_r32(sk + 0x14), nbones = tp_r32(sk + 8);
+    float z[12] = {0};
+#define TP_W(b) ((uint32_t)(b) < nbones ? (const float *)tp_ptr(w + 0x30u * (uint32_t)(b)) : z)
+    *kind_out = 0;
+    if (path) { memcpy(pal, TP_W(idx), 48); return 1; }
+    uint32_t sm = tp_r32(mesh + 0x10) + 0x34u * (uint32_t)idx;
+    uint8_t kind = *(const uint8_t *)tp_ptr(sm);
+    uint16_t nb;
+    memcpy(&nb, tp_ptr(sm + 2), 2);
+    *kind_out = kind & 3;
+    uint16_t b0;
+    memcpy(&b0, tp_ptr(sm + 4), 2);
+    if (!(kind & 3)) { memcpy(pal, TP_W(b0), 48); return 1; }
+    if (nb > 20) nb = 20;
+    uint32_t tbl = tp_r32(tp_r32(mesh + 0x2C) + 0x70);
+    for (int i = 0; i < nb; i++) {
+        uint16_t b;
+        memcpy(&b, tp_ptr(sm + 4 + 2u * (uint32_t)i), 2);
+        float wm[12];
+        memcpy(wm, TP_W(b), 48);
+        if (kind & 1) {
+            float ib[12];
+            if (b < nbones) memcpy(ib, tp_ptr(tbl + 0x64u * b + 0x2C), 48);
+            else memset(ib, 0, sizeof ib);   /* (past the skeleton: the game reads whatever lies there) */
+            tp_mtx34_mul(wm, ib, pal + 12 * i);
+        } else {
+            memcpy(pal + 12 * i, wm, 48);
+        }
+    }
+#undef TP_W
+    return nb;
+}
+/* a palette write and its tag. kind / nb -1: what 005683D0 writes; zero: write zeros (a skeleton the test made unreadable);
+   skew: one float of the written palette off by 1 (the skeleton changed between the write and the tag: a stale write);
+   nowrite: the tag alone; badver: a tag of another layout version */
+typedef struct { uint32_t skel, mesh, model; int idx, path, kind, nb, zero, skew, nowrite, badver; } TPal;
+static TPal g_tpal[64];
+static float g_tp_last[20 * 12];   /* the floats the last tp_emit wrote */
+static void tp_emit(const TPal *t, int start) {
+    float pal[20 * 12];
+    memset(pal, 0, sizeof pal);
+    int kind = 0, nb = t->zero ? (t->nb > 0 ? t->nb : 1) : tp_palette(t->skel, t->mesh, t->idx, t->path, pal, &kind);
+    if (t->skew) pal[5] += 1.0f;
+    memcpy(g_tp_last, pal, sizeof pal);
+    for (int count = t->nowrite ? 0 : 3 * (nb > 20 ? 20 : nb), reg = start, at = 0; count > 0;) {   /* rec_floats' split: <= 16 per op */
+        int n = count > 16 ? 16 : count;
+        tm_vsf(reg, pal + 4 * at, n);
+        reg += n; at += n; count -= n;
+    }
+    ROp op;
+    h3d_pal_tag_pack(&op, start, t->skel, t->mesh, t->model, (unsigned)t->idx, (unsigned)(t->nb >= 0 ? t->nb : nb),
+                     (unsigned)(t->kind >= 0 ? t->kind : kind), (unsigned)t->path);
+    if (t->badver) op.u.ext.c = (op.u.ext.c & 0x00FFFFFFu) | 2u << 24;
+    render_exec_op(&op);
+}
+static void tp_step(const TStep *s) { tp_emit(&g_tpal[s->model], s->reg); }
+#define S_PAL(i, start) {TS_PAL, (i), 0, (start), NULL}
+static TPal tp_pal(uint32_t skel, uint32_t mesh, uint32_t model, int idx, int path) {
+    TPal t = {skel, mesh, model, idx, path, -1, -1, 0, 0, 0, 0};
+    return t;
+}
+/* a captured frame opened and closed by hand (tm_body's frame around the caller's writes) */
+static void tp_begin(void) {
+    interp_submission_begin(g_tm_id++);
+    render_fill(g_main, sizeof g_main, 0x101010FFu, 32);
+    render_fill(g_depth, sizeof g_depth, 0x00FFFFFFu, 32);
+    render_set_target((uintptr_t)g_main, RFMT_RGBA8, (uintptr_t)g_depth, RDEPTH_D24S8, TOP_W, TOP_H);
+    render_set_viewport(0, 0, TOP_W, TOP_H);
+    RFragState *f = render_frag_state();
+    f->depth_test = 1; f->depth_func = 1; f->depth_write = 1; f->blend_enable = 0;
+    render_frag_dirty();
+    render_set_texconfig(0, 0);
+    geometry();
+}
+static int tp_end(void) {
+    render_set_program_variant(RPROG_H3D_DEFAULT, 0);
+    render_draw(RPRIM_STRIP, 0, 4);
+    render_transfer(g_main, TOP_W, TOP_H, RFMT_RGBA8, g_disp_top, TOP_W, TOP_H, RFMT_RGBA8, 0, 0);
+    int ok = interp_submission_seal((uintptr_t)g_disp_top);
+    render_frame_end();
+    return ok;
+}
+/* one captured frame of steps; 1: sealed eligible */
+static int tp_frame(const TStep *s) { return tm_frame(g_tm_id++, s); }
+static InterpSkinPalInfo tp_rec(int which, uint32_t i) {
+    InterpSkinPalInfo r;
+    if (!interp_debug_skin_pal(which, i, &r)) r.status = INTERP_PALCAP_COUNT;   /* (none) */
+    return r;
+}
+
+static void test_pal_tag_layout(void) {
+    ROp op;
+    H3dPalTag t;
+    h3d_pal_tag_pack(&op, 84, 0x40001230u, 0x40004560u, 0x40007890u, 0xFFFFu, 20, 3, 1);
+    CHECK(op.type == ROP_EXT && op.u.ext.kind == H3D_INTERP_TAG && op.flags == (H3D_TAG_PALETTE | H3D_TAG_POST));
+    CHECK(op.unit == 84 && op.u.ext.a == 0x40001230u && op.u.ext.b == 0x40004560u);
+    CHECK(op.u.ext.c == (0xFFFFu | 20u << 16 | 3u << 21 | 1u << 23 | 1u << 24));
+    uint32_t mb;
+    memcpy(&mb, &op.u.ext.f[0], 4);
+    CHECK(mb == 0x40007890u);
+    CHECK(h3d_pal_tag_unpack(&op, &t) == 1);
+    CHECK(t.skel == 0x40001230u && t.mesh == 0x40004560u && t.model == 0x40007890u && t.idx == 0xFFFF && t.nb == 20);
+    CHECK(t.kind == 3 && t.path == 1 && t.ver == 1 && t.start == 84);
+    h3d_pal_tag_pack(&op, 25, 1, 2, 0, 3, 1, 0, 0);
+    CHECK(h3d_pal_tag_unpack(&op, &t) == 1 && t.idx == 3 && t.nb == 1 && t.kind == 0 && t.path == 0 && t.model == 0 && t.start == 25);
+    /* not a palette tag of this layout: a model tag, a pre-write one, another version */
+    ROp m;
+    tm_tag_op(&m, TA, TRA, TM_REG);
+    CHECK(h3d_pal_tag_unpack(&m, &t) == 0);
+    ROp pre = op;
+    pre.flags = H3D_TAG_PALETTE;
+    CHECK(h3d_pal_tag_unpack(&pre, &t) == 0);
+    ROp v2 = op;
+    v2.u.ext.c = (v2.u.ext.c & 0x00FFFFFFu) | 2u << 24;
+    CHECK(h3d_pal_tag_unpack(&v2, &t) == 0);
+    /* equal tags share one op-pool entry */
+    RStats s0 = render_stats();
+    uint32_t words[8];
+    h3d_pal_tag_pack(&op, 40, 0x40001230u, 0x40004560u, 0x40007890u, 5, 6, 1, 0);
+    for (int i = 0; i < 4; i++) CHECK(render_rec(words + 2 * i, &op) == words + 2 * i + 2);
+    RStats s1 = render_stats();
+    CHECK(s1.ops_pooled <= s0.ops_pooled + 1);
+}
+
+/* a skeleton with a smooth palette written, tagged and drawn (or the same without the tags) */
+static void scen_pal_inert(int tags) {
+    tp_reset();
+    uint32_t sk = tp_skel(8, 0, 0.3f), res = tp_res(8), md = tp_model(0.2f);
+    TPSub sub[1] = {{1, 6, {0, 1, 2, 3, 4, 5}}};
+    uint32_t me = tp_mesh(res, 1, sub);
+    g_tpal[0] = tp_pal(sk, me, md, 0, 0);
+    g_tpal[1] = tp_pal(sk, me, md, 3, 1);
+    float pal[20 * 12];
+    int kind = 0, nb = tp_palette(sk, me, 0, 0, pal, &kind);
+    float b3[12];
+    memcpy(b3, tp_ptr(tp_r32(sk + 0x14) + 3 * 0x30), 48);
+    const TStep with[] = {S_PAL(0, 25), S_DRAW, S_H3D, S_PAL(1, 25), S_DRAW, S_END};
+    const TStep without[] = {{TS_VSF, 0, 16, 25, pal}, {TS_VSF, 0, 2, 41, pal + 64}, S_DRAW, S_H3D, {TS_VSF, 0, 0, 25, b3},
+                             S_DRAW, S_END};
+    CHECK(nb == 6 && kind == 1);
+    interp_set_enabled(tags >= 2);   /* 2: inside a capture too */
+    if (tags >= 2) interp_submission_begin(3990);
+    tm_body(tags ? with : without);
+    if (tags >= 2) {
+        InterpFrameInfo fi;
+        CHECK(interp_debug_frame_info(2, &fi) && fi.pal_records == 2 && fi.skels == 1);
+        CHECK(interp_submission_seal((uintptr_t)g_disp_top) == 1);
+    }
+    render_frame_end();
+}
+static void test_pal_tags_inert(void) {
+    DResult r[3];
+    diff_run(scen_pal_inert, 3, r);
+    diff_same(r, 3, "palette scope: tag ops are inert");
+}
+
+static void test_pal_capture_kinds(void) {
+    tp_reset();
+    uint32_t ska = tp_skel(24, 0, 0.1f), skb = tp_skel(6, 1, -0.4f), resa = tp_res(24), resb = tp_res(6);
+    uint32_t ma = tp_model(0.5f), mb = tp_model(-0.5f);
+    TPSub sa[6] = {{0, 5, {3, 9, 9, 9, 9}},
+                   {1, 6, {0, 1, 2, 3, 4, 5}},
+                   {2, 6, {6, 7, 8, 9, 10, 11}},
+                   {3, 20, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}},
+                   {1, 1, {23}},
+                   {5, 22, {4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23}}};   /* kind 1 (byte 5), 22 capped */
+    TPSub sb[1] = {{1, 6, {5, 4, 3, 2, 1, 0}}};
+    uint32_t mea = tp_mesh(resa, 6, sa), meb = tp_mesh(resb, 1, sb);
+    for (int i = 0; i < 6; i++) g_tpal[i] = tp_pal(ska, mea, ma, i, 0);
+    g_tpal[6] = tp_pal(ska, mea, ma, 7, 1);   /* 00568224: the cull bone 7 */
+    g_tpal[7] = tp_pal(skb, meb, mb, 0, 0);
+    static const int want_nb[8] = {1, 6, 6, 20, 1, 20, 1, 6}, want_kind[8] = {0, 1, 2, 3, 1, 1, 0, 1};
+    const TStep st[] = {S_PAL(0, 25), S_DRAW, S_PAL(1, 25), S_DRAW, S_PAL(2, 25), S_DRAW, S_PAL(3, 25), S_DRAW,
+                        S_PAL(4, 25), S_PAL(5, 25), S_DRAW, S_PAL(6, 25), S_DRAW, S_PAL(7, 40), S_DRAW, S_END};
+    InterpPerf q0, q1;
+    interp_perf_get(&q0);
+    /* inside the capture: each record's tag_off names its tag op, the frame's last op when the handler ran */
+    interp_submission_begin(g_tm_id++);
+    tm_body(st);
+    {
+        InterpFrameInfo fb;
+        CHECK(interp_debug_frame_info(2, &fb) && fb.pal_records == 8 && fb.skels == 2);
+        uint32_t last = 0;
+        for (uint32_t i = 0; i < 8; i++) {
+            InterpSkinPalInfo r = tp_rec(2, i);
+            CHECK(r.tag_off > last);
+            last = r.tag_off;
+            const uint8_t *ar = interp_cap_arena();
+            ROp op;
+            memset(&op, 0, sizeof op);
+            if (ar && r.tag_off) memcpy(&op, ar + r.tag_off, offsetof(ROp, u) + sizeof op.u.ext);
+            H3dPalTag t;
+            CHECK(h3d_pal_tag_unpack(&op, &t) == 1 && t.skel == g_tpal[i].skel && t.idx == (uint16_t)g_tpal[i].idx);
+        }
+    }
+    CHECK(interp_submission_seal((uintptr_t)g_disp_top) == 1);
+    render_frame_end();
+    interp_perf_get(&q1);
+    CHECK(q1.skel_caps == q0.skel_caps + 2 && q1.pal_caps == q0.pal_caps + 8);
+    InterpFrameInfo fi;
+    CHECK(interp_debug_frame_info(0, &fi) && fi.pal_records == 8 && fi.skels == 2 && fi.skin_bytes > 0);
+    /* the snapshots: by value, as game memory held them */
+    InterpSkinSkelInfo a, b;
+    CHECK(interp_debug_skin_skel(0, 0, &a) && interp_debug_skin_skel(0, 1, &b));
+    CHECK(a.skel == ska && a.nbones == 24 && a.mode == 0 && a.model == ma && a.res == resa && a.flags == 0);
+    CHECK(b.skel == skb && b.nbones == 6 && b.mode == 1 && b.model == mb && b.res == resb && b.flags == 0);
+    CHECK(a.w && !memcmp(a.w, tp_ptr(tp_r32(ska + 0x14)), 24 * 48));
+    CHECK(a.rec && !memcmp(a.rec, tp_ptr(tp_r32(ska + 0xC)), 24 * 0x40));
+    CHECK(a.parent && !memcmp(a.parent, tp_ptr(tp_r32(ska + 4)), 24 * 2));
+    CHECK(a.model_mtx && !memcmp(a.model_mtx, tp_ptr(ma + 0x104), 48));
+    CHECK(b.w && !memcmp(b.w, tp_ptr(tp_r32(skb + 0x14)), 6 * 48) && b.model_mtx && !memcmp(b.model_mtx, tp_ptr(mb + 0x104), 48));
+    /* the records: one per tag, the bones / inverse binds 005683D0 used; rebuilding the palette from the snapshot gives
+       exactly the floats written (the walk's validation, S3) */
+    for (uint32_t i = 0; i < 8; i++) {
+        InterpSkinPalInfo r = tp_rec(0, i);
+        const TPal *t = &g_tpal[i];
+        CHECK(r.status == INTERP_PALCAP_OK && r.skel_ix == (i == 7 ? 1 : 0) && r.skel == t->skel && r.mesh == t->mesh);
+        CHECK(r.model == t->model && r.res == (i == 7 ? resb : resa) && r.path == t->path && r.idx == t->idx);
+        CHECK(r.nb == want_nb[i] && r.kind == want_kind[i] && r.start == (i == 7 ? 40 : 25));
+        CHECK(r.bones != NULL);
+        if (!r.bones) continue;
+        uint32_t tbl = tp_r32((i == 7 ? resb : resa) + 0x70);
+        const TPSub *ss = i == 7 ? &sb[0] : i == 6 ? NULL : &sa[i];
+        for (int k = 0; k < r.nb; k++) {
+            uint16_t want = ss ? ss->bones[k] : 7;
+            CHECK(r.bones[k] == want);
+            if (r.kind & 1) CHECK(r.inv_bind && !memcmp(r.inv_bind + 12 * k, tp_ptr(tbl + 0x64u * want + 0x2C), 48));
+        }
+        if (!(r.kind & 1)) CHECK(r.inv_bind == NULL);
+        const InterpSkinSkelInfo *sn = r.skel_ix == 1 ? &b : &a;
+        float re[20 * 12], ref[20 * 12];
+        int kind = 0;
+        CHECK(tp_palette(t->skel, t->mesh, t->idx, t->path, ref, &kind) == r.nb);
+        CHECK(interp_skin_palette(r.kind, r.nb, r.bones, r.inv_bind, sn->w, sn->nbones, re) == r.nb);
+        CHECK(!memcmp(re, ref, (size_t)r.nb * 48));
+    }
+    /* by value: game memory changing after the capture does not reach the snapshot */
+    if (a.w) {
+        float before[12];
+        memcpy(before, a.w, 48);
+        float *gw = tp_ptr(tp_r32(ska + 0x14));
+        gw[3] += 1.0f;
+        CHECK(!memcmp(a.w, before, 48));
+        gw[3] -= 1.0f;
+    }
+    /* the next submission snapshots again, once per skeleton */
+    CHECK(tp_frame(st) == 1);
+    CHECK(interp_debug_frame_info(0, &fi) && fi.pal_records == 8 && fi.skels == 2);
+    /* a tag outside any capture records nothing */
+    tm_canonical(st);
+    CHECK(interp_debug_frame_info(0, &fi) && fi.pal_records == 8);
+}
+
+static void test_pal_bounds(void) {
+    tp_reset();
+    uint32_t sk = tp_skel(4, 0, 0.0f), res = tp_res(8), md = tp_model(0.0f);
+    TPSub sub[2] = {{1, 2, {0, 7}}, {1, 2, {0, 1}}};
+    uint32_t me = tp_mesh(res, 2, sub);
+    /* a skeleton header of garbage, one with garbage pointers, a bad address, bone counts 0 / 2000, mode 3 */
+    uint32_t bad = tp_alloc(0x18);
+    for (int k = 0; k < 6; k++) tp_w32(bad + 4u * (uint32_t)k, 0xDEADBEEFu);
+    uint32_t badp = tp_alloc(0x18);
+    for (int k = 0; k < 6; k++) tp_w32(badp + 4u * (uint32_t)k, 0xDEADBEEFu);
+    *(uint8_t *)tp_ptr(badp + 1) = 0;
+    tp_w32(badp + 8, 4);
+    uint32_t nb0 = tp_skel(4, 0, 0.0f), nb2k = tp_skel(4, 0, 0.0f), m3 = tp_skel(4, 0, 0.0f);
+    tp_w32(nb0 + 8, 0);
+    tp_w32(nb2k + 8, 2000);
+    *(uint8_t *)tp_ptr(m3 + 1) = 3;
+    /* the mesh side: outside the range, a sub-mesh index past its count, a garbage sub-mesh table, a garbage
+       inverse-bind table, a non-finite inverse bind */
+    uint32_t me_badsub = tp_mesh(res, 1, sub);
+    tp_w32(me_badsub + 0x10, 0xDEADBEE0u);
+    uint32_t res_bad = tp_alloc(0x80);
+    tp_w32(res_bad + 0x70, 0xDEADBEE0u);
+    uint32_t me_badres = tp_mesh(res_bad, 2, sub);
+    uint32_t res_nan = tp_res(8);
+    float nanv = NAN;
+    memcpy(tp_ptr(tp_r32(res_nan + 0x70) + 0x64u * 1 + 0x2C + 4 * 5), &nanv, 4);
+    uint32_t me_nan = tp_mesh(res_nan, 2, sub);
+    int n = 0;
+    struct { TPal t; InterpPalCap want; int snap; } c[32];
+#define TPC(skel_, mesh_, model_, idx_, path_, kind_, nb_, zero_, want_, snap_) \
+    do { c[n].t = (TPal){(skel_), (mesh_), (model_), (idx_), (path_), (kind_), (nb_), (zero_), 0, 0, 0}; c[n].want = (want_); c[n].snap = (snap_); n++; } while (0)
+    TPC(bad, me, md, 1, 0, 1, 2, 1, INTERP_PALCAP_BOUNDS, 0);
+    TPC(badp, me, md, 1, 0, 1, 2, 1, INTERP_PALCAP_BOUNDS, 0);
+    TPC(0xDEADBEE0u, me, md, 1, 0, 1, 2, 1, INTERP_PALCAP_BOUNDS, 0);
+    TPC(nb0, me, md, 1, 0, 1, 2, 1, INTERP_PALCAP_BOUNDS, 0);
+    TPC(nb2k, me, md, 1, 0, 1, 2, 1, INTERP_PALCAP_BOUNDS, 0);
+    TPC(m3, me, md, 1, 0, 1, 2, 1, INTERP_PALCAP_BOUNDS, 0);
+    TPC(sk, me, 0xDEADBEE0u, 1, 0, 1, 2, 1, INTERP_PALCAP_BOUNDS, 0);           /* the model outside */
+    TPC(sk, 0x00001000u, md, 1, 0, 1, 2, 1, INTERP_PALCAP_BOUNDS, 1);           /* the mesh outside: skeleton fine */
+    TPC(sk, me, md, 2, 0, 1, 2, 1, INTERP_PALCAP_BOUNDS, 1);                    /* sub-mesh 2 of 2 */
+    TPC(sk, me_badsub, md, 0, 0, 1, 2, 1, INTERP_PALCAP_BOUNDS, 1);
+    TPC(sk, me_badres, md, 1, 0, 1, 2, 1, INTERP_PALCAP_BOUNDS, 1);             /* the inverse-bind table */
+    TPC(sk, me_nan, md, 1, 0, -1, -1, 0, INTERP_PALCAP_BOUNDS, 1);              /* a NaN inverse bind */
+    TPC(sk, me, md, 1, 0, 2, -1, 0, INTERP_PALCAP_KIND, 1);                     /* the tag says rigid, the sub-mesh smooth */
+    TPC(sk, me, md, 1, 0, -1, 3, 0, INTERP_PALCAP_KIND, 1);                     /* ... 3 matrices, the sub-mesh 2 */
+    TPC(sk, me, md, 0, 0, -1, -1, 0, INTERP_PALCAP_BONE_RANGE, 1);              /* bones [0, 7] of 4 */
+    TPC(sk, me, md, 0xFFFF, 1, -1, -1, 0, INTERP_PALCAP_BONE_RANGE, 1);         /* 00568224's cull bone 0xFFFF */
+    TPC(sk, me, md, 1, 0, -1, -1, 0, INTERP_PALCAP_OK, 1);                      /* and a good one */
+    TPC(sk, me, md, 1, 0, -1, 21, 1, INTERP_PALCAP_BOUNDS, 0);                  /* a malformed tag: 21 matrices */
+    TStep st[40];
+    int k = 0;
+    for (int i = 0; i < n; i++) {
+        g_tpal[i] = c[i].t;
+        st[k++] = (TStep)S_PAL(i, 25);
+    }
+    st[k++] = (TStep)S_DRAW;
+    st[k] = (TStep)S_END;
+    CHECK(tp_frame(st) == 1);   /* no fault; the frame stays eligible */
+    InterpFrameInfo fi;
+    CHECK(interp_debug_frame_info(0, &fi) && fi.pal_records == (uint32_t)n && fi.skels == 1);
+    for (int i = 0; i < n; i++) {
+        InterpSkinPalInfo r = tp_rec(0, (uint32_t)i);
+        if (r.status != c[i].want || (r.skel_ix >= 0) != c[i].snap)
+            fprintf(stderr, "  pal_bounds case %d: status %s skel %d (want %s, snapshot %d)\n", i, interp_palcap_name(r.status),
+                    r.skel_ix, interp_palcap_name(c[i].want), c[i].snap);
+        CHECK(r.status == c[i].want && (r.skel_ix >= 0) == c[i].snap);
+        if (r.status != INTERP_PALCAP_OK) CHECK(r.bones == NULL && r.inv_bind == NULL);
+    }
+    /* [A1] the readable range is the COMMITTED heap (albw_mem_ss_region), not a reservation: a skeleton whose world
+       matrices end exactly at the committed end is read; one bone more would cross into the PROT_NONE tail: refused,
+       no fault */
+    tp_reset();
+    h3d_debug_set_game_range(0, 0);
+    g_tp_heap = g_tpm;
+    g_tp_heap_committed = TP_MAP - TP_TAIL;
+    CHECK(mprotect(g_tpm + TP_MAP - TP_TAIL, TP_TAIL, PROT_NONE) == 0);
+    const int N = 5;
+    uint32_t wend = tp_addr(TP_MAP - TP_TAIL - 0x30u * (uint32_t)N);
+    uint32_t ske = tp_skel_at(N, 0, 0.2f, wend), res2 = tp_res(N);
+    TPSub s1[1] = {{2, 2, {0, 4}}};
+    uint32_t me2 = tp_mesh(res2, 1, s1);
+    g_tpal[0] = tp_pal(ske, me2, 0, 0, 0);
+    g_tpal[1] = tp_pal(ske, me2, 0, 0, 0);
+    g_tpal[1].zero = 1;
+    g_tpal[1].kind = 2;
+    g_tpal[1].nb = 2;
+    const TStep sa[] = {S_PAL(0, 25), S_DRAW, S_END};
+    CHECK(tp_frame(sa) == 1);
+    CHECK(tp_rec(0, 0).status == INTERP_PALCAP_OK);
+    tp_w32(ske + 8, (uint32_t)N + 1);   /* W would cross into the tail */
+    const TStep sb2[] = {S_PAL(1, 25), S_DRAW, S_END};
+    CHECK(tp_frame(sb2) == 1);
+    CHECK(tp_rec(0, 0).status == INTERP_PALCAP_BOUNDS && tp_rec(0, 0).skel_ix < 0);
+    CHECK(interp_debug_frame_info(0, &fi) && fi.skels == 0);
+    /* ... and without any range (the render tests' weak default, a game without its memory): nothing is read */
+    g_tp_heap = NULL;
+    tp_w32(ske + 8, (uint32_t)N);
+    CHECK(tp_frame(sa) == 1);
+    CHECK(tp_rec(0, 0).status == INTERP_PALCAP_BOUNDS && tp_rec(0, 0).skel_ix < 0);
+    CHECK(mprotect(g_tpm + TP_MAP - TP_TAIL, TP_TAIL, PROT_READ | PROT_WRITE) == 0);
+    tp_reset();
+#undef TPC
+}
+
+/* fill the building frame's arena with ordinary float writes until it holds about `target` bytes */
+static void tp_fill_arena(size_t target) {
+    static float v[64];
+    InterpFrameInfo fb;
+    for (int i = 0; interp_debug_frame_info(2, &fb) && fb.arena_bytes < target; i++) {
+        v[0] = (float)i;
+        tm_vsf(8, v, 16);
+    }
+}
+static void pal_budget_child(void) {
+    /* a 4 MiB arena (ALBW_INTERP_ARENA_MB=4): the skin store gets 512 KiB of its own; skin data before or after a large
+       ordinary capture never makes the frame overflow */
+    setenv("ALBW_INTERP", "1", 1);
+    setenv("ALBW_INTERP_ARENA_MB", "4", 1);
+    interp_debug_cfg_reload();
+    interp_set_enabled(1);
+    tp_reset();
+    uint32_t big[5];
+    TPSub sub[1] = {{2, 1, {1023}}};
+    uint32_t res = tp_res(1);
+    uint32_t me = tp_mesh(res, 1, sub);
+    for (int i = 0; i < 5; i++) {
+        big[i] = tp_skel(1024, 0, (float)i);
+        g_tpal[i] = tp_pal(big[i], me, 0, 0, 0);
+    }
+    const TStep skin[] = {S_PAL(0, 25), S_PAL(1, 25), S_PAL(2, 25), S_PAL(3, 25), S_PAL(4, 25), S_DRAW, S_END};
+    for (int order = 0; order < 2; order++) {
+        tp_begin();
+        if (order) tp_fill_arena((size_t)3800 << 10);
+        tm_steps(skin);
+        if (!order) tp_fill_arena((size_t)3800 << 10);
+        int ok = tp_end();
+        InterpFrameInfo fi;
+        CHECK(interp_debug_frame_info(0, &fi));
+        if (!ok) fprintf(stderr, "  pal_budget order %d: not eligible (%s), arena %zu\n", order, interp_fallback_name(fi.why), fi.arena_bytes);
+        CHECK(ok == 1 && fi.why != INTERP_FB_OVERFLOW);
+        CHECK(fi.arena_bytes >= ((size_t)3800 << 10) && fi.arena_bytes <= ((size_t)4 << 20));
+        CHECK(fi.skels == 4 && fi.pal_records == 5 && fi.skin_bytes <= ((size_t)512 << 10));
+        for (uint32_t i = 0; i < 5; i++) {
+            InterpSkinPalInfo r = tp_rec(0, i);
+            CHECK(r.status == (i < 4 ? INTERP_PALCAP_OK : INTERP_PALCAP_BUDGET) && (r.skel_ix >= 0) == (i < 4));
+        }
+    }
+}
+static void test_pal_budget(void) {
+    tp_reset();
+    /* 513 skeletons: the 513th refused (BUDGET, no snapshot), the frame still eligible */
+    TPSub sub[1] = {{0, 1, {0}}};
+    uint32_t res = tp_res(1), me = tp_mesh(res, 1, sub);
+    static TPal many[513];
+    for (int i = 0; i < 513; i++) many[i] = tp_pal(tp_skel(1, 0, (float)i * 0.01f), me, 0, 0, 0);
+    InterpPerf q0, q1;
+    interp_perf_get(&q0);
+    tp_begin();
+    for (int i = 0; i < 513; i++) tp_emit(&many[i], 25);
+    CHECK(tp_end() == 1);
+    interp_perf_get(&q1);
+    InterpFrameInfo fi;
+    CHECK(interp_debug_frame_info(0, &fi) && fi.skels == INTERP_SKIN_MAX_SKELS && fi.pal_records == 513);
+    CHECK(tp_rec(0, 511).status == INTERP_PALCAP_OK && tp_rec(0, 512).status == INTERP_PALCAP_BUDGET && tp_rec(0, 512).skel_ix < 0);
+    CHECK(q1.skel_caps == q0.skel_caps + 512 && q1.pal_refused[INTERP_PALCAP_BUDGET] == q0.pal_refused[INTERP_PALCAP_BUDGET] + 1);
+    /* the record array's cap: tags past it are only counted (no record, no claim later) */
+    tp_reset();
+    uint32_t sk = tp_skel(2, 0, 0.0f);
+    res = tp_res(2);
+    me = tp_mesh(res, 1, sub);
+    TPal one = tp_pal(sk, me, 0, 0, 0);
+    interp_perf_get(&q0);
+    tp_begin();
+    for (unsigned i = 0; i < INTERP_SKIN_MAX_RECS + 1; i++) tp_emit(&one, 25);
+    CHECK(tp_end() == 1);
+    interp_perf_get(&q1);
+    CHECK(interp_debug_frame_info(0, &fi) && fi.pal_records == INTERP_SKIN_MAX_RECS && fi.skels == 1);
+    CHECK(q1.pal_budget_dropped == q0.pal_budget_dropped + 1);
+    run_child(pal_budget_child);
+}
+
+static void test_pal_identity_multi(void) {
+    tp_reset();
+    uint32_t sk = tp_skel(4, 0, 0.0f), r1 = tp_res(4), r2 = tp_res(4), ma = tp_model(0.3f), mb = tp_model(-0.3f);
+    TPSub sub[1] = {{1, 2, {0, 1}}};
+    uint32_t m1 = tp_mesh(r1, 1, sub), m2 = tp_mesh(r2, 1, sub);
+    g_tpal[0] = tp_pal(sk, m1, ma, 0, 0);
+    g_tpal[1] = tp_pal(sk, m1, mb, 0, 0);
+    g_tpal[2] = tp_pal(sk, m2, ma, 0, 0);
+    g_tpal[3] = tp_pal(sk, m1, 0, 0, 0);
+    struct { int a, b; unsigned flags; uint32_t model; } cs[] = {
+        {0, 1, INTERP_SKEL_MODEL_MULTI, 0}, {1, 0, INTERP_SKEL_MODEL_MULTI, 0},   /* two models: either order */
+        {0, 2, INTERP_SKEL_RES_MULTI, 0}, {2, 0, INTERP_SKEL_RES_MULTI, 0},       /* two ResModels: either order */
+        {3, 0, 0, 1}, {0, 3, 0, 1},   /* an unknown model and a known one: the known one, no flag */
+    };
+    for (unsigned i = 0; i < sizeof cs / sizeof cs[0]; i++) {
+        InterpPerf q0, q1;
+        interp_perf_get(&q0);
+        const TStep st[] = {S_PAL(cs[i].a, 25), S_DRAW, S_PAL(cs[i].b, 25), S_DRAW, S_PAL(cs[i].a, 25), S_DRAW, S_END};
+        CHECK(tp_frame(st) == 1);
+        interp_perf_get(&q1);
+        InterpSkinSkelInfo s;
+        InterpFrameInfo fi;
+        CHECK(interp_debug_frame_info(0, &fi) && fi.skels == 1 && fi.pal_records == 3);
+        CHECK(interp_debug_skin_skel(0, 0, &s));
+        if (s.flags != cs[i].flags) fprintf(stderr, "  pal_identity case %u: flags %u (want %u)\n", i, s.flags, cs[i].flags);
+        CHECK(s.flags == cs[i].flags);
+        CHECK(q1.skin_model_multi - q0.skin_model_multi == (uint64_t)((cs[i].flags & INTERP_SKEL_MODEL_MULTI) != 0));
+        CHECK(q1.skin_res_multi - q0.skin_res_multi == (uint64_t)((cs[i].flags & INTERP_SKEL_RES_MULTI) != 0));
+        if (cs[i].model) CHECK(s.model == ma && s.model_mtx && !memcmp(s.model_mtx, tp_ptr(ma + 0x104), 48));
+        for (uint32_t k = 0; k < 3; k++) CHECK(tp_rec(0, k).status == INTERP_PALCAP_OK && tp_rec(0, k).skel_ix == 0);
+    }
+}
+
+static void pal_kill_switch_child(void) {
+    setenv("ALBW_INTERP", "1", 1);
+    setenv("ALBW_INTERP_SKIN", "0", 1);
+    interp_debug_cfg_reload();
+    CHECK(interp_tags_wanted() == 1 && interp_skin_tags_wanted() == 0 && interp_skin_wanted() == 0);
+    tp_reset();
+    uint32_t sk = tp_skel(4, 0, 0.0f), res = tp_res(4);
+    TPSub sub[1] = {{1, 2, {0, 1}}};
+    g_tpal[0] = tp_pal(sk, tp_mesh(res, 1, sub), 0, 0, 0);
+    const TStep st[] = {S_PAL(0, 25), S_DRAW, S_END};
+    InterpFrameInfo fi;
+    CHECK(tp_frame(st) == 1);   /* (a tag in the stream anyway: the handler records nothing) */
+    CHECK(interp_debug_frame_info(0, &fi) && fi.pal_records == 0 && fi.skels == 0 && fi.skin_bytes == 0);
+    setenv("ALBW_INTERP_SKIN", "1", 1);
+    interp_debug_cfg_reload();
+    CHECK(interp_skin_tags_wanted() == 1 && interp_skin_wanted() == 1);
+    CHECK(tp_frame(st) == 1);
+    CHECK(interp_debug_frame_info(0, &fi) && fi.pal_records == 1 && fi.skels == 1);
+    unsetenv("ALBW_INTERP_SKIN");
+    unsetenv("ALBW_INTERP");
+    interp_debug_cfg_reload();
+    CHECK(interp_skin_tags_wanted() == 0 && interp_skin_wanted() == 0);
+    interp_set_enabled(1);   /* frame_rate 120 / interp_set_enabled turn the tags on, palette tags included */
+    CHECK(interp_skin_tags_wanted() == 1 && interp_skin_wanted() == 1);
+}
+static void test_pal_kill_switch(void) { run_child(pal_kill_switch_child); }
+
+/* ---------------------------------------------------------------- S3: the walk (claims, validation, overwrite / vertex-light
+ * / bone-range rules) and the pairing with the previous frame. Each case captures two frames and runs one paired replay
+ * (alpha 0.5): both frames are walked, and the current frame's skeletons are paired with the previous frame's. */
+#define S_VSB(mask) {TS_VSB, 0, (mask), 0, NULL}
+#define S_DRAWV(var) {TS_DRAW_VAR, 0, 0, (var), NULL}
+static void tp_pose(uint32_t sk, float seed) {   /* rewrite a skeleton's world matrices: a rigid pose (scale 1) from seed */
+    uint32_t w = tp_r32(sk + 0x14), nb = tp_r32(sk + 8);
+    for (uint32_t b = 0; b < nb; b++) {
+        float m[12];
+        tp_mat(m, seed + 0.1f * (float)b, 0.25f * (float)b, seed, 0.5f * (float)b, 1.0f);
+        memcpy(tp_ptr(w + 0x30u * b), m, sizeof m);
+    }
+}
+static void tp_replay_at(float alpha, int line) {   /* a paired replay of the last two captured frames */
+    InterpFallback why = INTERP_FB_NONE;
+    InterpStatus s = run_b_at(alpha, &why);
+    if (s != INTERP_REPLAYED || why != INTERP_FB_NONE || interp_last_admit() != INTERP_ADMIT_PAIRED) {
+        fprintf(stderr, "FAIL %s:%d: no paired replay (%s, %s)\n", __FILE__, line, interp_fallback_name(why),
+                interp_admit_name(interp_last_admit()));
+        g_failures++;
+    }
+    render_frame_end();
+}
+#define tp_replay() tp_replay_at(0.5f, __LINE__)
+/* prev / curr frames of the same steps, the skeletons posed from seeds s0 / s1 before each, then the paired replay */
+static void tp_two(const TStep *prev, const TStep *curr, const uint32_t *sk, int nsk, float s0, float s1, int line) {
+    for (int i = 0; i < nsk; i++) tp_pose(sk[i], s0 + 0.2f * (float)i);
+    if (tm_frame(g_tm_id++, prev) != 1) { fprintf(stderr, "FAIL %s:%d: previous frame not eligible\n", __FILE__, line); g_failures++; }
+    for (int i = 0; i < nsk; i++) tp_pose(sk[i], s1 + 0.2f * (float)i);
+    if (tm_frame(g_tm_id++, curr) != 1) { fprintf(stderr, "FAIL %s:%d: current frame not eligible\n", __FILE__, line); g_failures++; }
+    tp_replay_at(0.5f, line);
+}
+#define TP_TWO(p, c, sk, nsk, s0, s1) tp_two((p), (c), (sk), (nsk), (s0), (s1), __LINE__)
+static InterpSkinSkelInfo tp_sk(int which, uint32_t i) {
+    InterpSkinSkelInfo s;
+    if (!interp_debug_skin_skel(which, i, &s)) { s.why = INTERP_SKIN_COUNT; s.pair = -2; }
+    return s;
+}
+static void tp_pdelta(const InterpPerf *a, const InterpPerf *b, uint64_t inval[INTERP_SKIN_COUNT], uint64_t pair[INTERP_SKIN_COUNT]) {
+    for (int k = 0; k < INTERP_SKIN_COUNT; k++) {
+        inval[k] = b->skin_inval[k] - a->skin_inval[k];
+        pair[k] = b->skin_pair[k] - a->skin_pair[k];
+    }
+}
+static int tp_only(const uint64_t *r, int which, uint64_t n) {   /* n of `which`, nothing else */
+    for (int k = 0; k < INTERP_SKIN_COUNT; k++)
+        if (r[k] != (k == which ? n : 0)) return 0;
+    return 1;
+}
+static void tp_why(InterpSkinSkelInfo s, InterpSkinResult why, int pair, int line) {
+    if (s.why != why || s.pair != pair) {
+        fprintf(stderr, "FAIL %s:%d: skeleton walk %s pair %s (want %s / %s)\n", __FILE__, line,
+                interp_skin_result_name(s.why), s.pair >= 0 ? interp_skin_result_name((InterpSkinResult)s.pair) : "-",
+                interp_skin_result_name(why), pair >= 0 ? interp_skin_result_name((InterpSkinResult)pair) : "-");
+        g_failures++;
+    }
+}
+#define TP_WHY(s, why, pair) tp_why((s), (why), (pair), __LINE__)
+
+static void test_pal_validate(void) {
+    tp_reset();
+    uint32_t sk = tp_skel(24, 0, 0.1f), res = tp_res(24), md = tp_model(0.5f);
+    TPSub sa[5] = {{0, 5, {3, 9, 9, 9, 9}},
+                   {1, 6, {0, 1, 2, 3, 4, 5}},
+                   {2, 6, {6, 7, 8, 9, 10, 11}},
+                   {3, 20, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}},
+                   {1, 20, {4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23}}};
+    uint32_t me = tp_mesh(res, 5, sa);
+    for (int i = 0; i < 5; i++) g_tpal[i] = tp_pal(sk, me, md, i, 0);
+    g_tpal[5] = tp_pal(sk, me, md, 7, 1);   /* 00568224's cull bone */
+    /* every kind; nb 20 over 16/16/16/12-register ops (4 segments); a palette drawn twice; another start register */
+    const TStep st[] = {S_PAL(0, 25), S_DRAW, S_PAL(1, 25), S_DRAW, S_PAL(2, 40), S_DRAW, S_PAL(3, 25), S_DRAW,
+                        S_PAL(4, 25), S_DRAW, S_DRAW, S_PAL(5, 25), S_DRAW, S_END};
+    static const uint32_t want_draws[6] = {1, 1, 1, 1, 2, 1};
+    InterpPerf q0, q1, q2;
+    interp_perf_get(&q0);
+    TP_TWO(st, st, &sk, 1, 0.1f, 0.15f);
+    interp_perf_get(&q1);
+    uint64_t inval[INTERP_SKIN_COUNT], pair[INTERP_SKIN_COUNT];
+    tp_pdelta(&q0, &q1, inval, pair);
+    CHECK(q1.pal_tags - q0.pal_tags == 12 && q1.pal_owned - q0.pal_owned == 14);   /* two frames walked */
+    CHECK(q1.pal_orphans == q0.pal_orphans && q1.pal_stale == q0.pal_stale && q1.pal_overwrite_model == q0.pal_overwrite_model);
+    CHECK(tp_only(inval, 0, 0) && tp_only(pair, INTERP_SKIN_LERPED, 1));
+    for (int w = 0; w < 2; w++) {
+        InterpFrameInfo fi;
+        CHECK(interp_debug_frame_info(w, &fi) && fi.scoped && fi.pal_claims == 6 && fi.pal_draws == 7 && fi.skels_valid == 1);
+        for (uint32_t i = 0; i < 6; i++) {
+            InterpSkinPalInfo r = tp_rec(w, i);
+            CHECK(r.status == INTERP_PALCAP_OK && r.claimed == 1 && r.draws == want_draws[i] && r.verbatim == 0);
+        }
+    }
+    InterpSkinSkelInfo s = tp_sk(0, 0);
+    TP_WHY(s, INTERP_SKIN_LERPED, INTERP_SKIN_LERPED);
+    CHECK(s.draws == 7 && s.prev_ix == 0 && s.cut_bits == 0);
+    CHECK(tp_sk(1, 0).why == INTERP_SKIN_LERPED && tp_sk(1, 0).pair == -1);   /* the previous frame is not paired as current */
+    /* another replay of the same pair: paired and prepared once */
+    tp_replay_at(0.75f, __LINE__);
+    interp_perf_get(&q2);
+    CHECK(!memcmp(q2.skin_pair, q1.skin_pair, sizeof q1.skin_pair) && q2.pal_tags == q1.pal_tags);
+    /* the next frame, the same pose: bit-identical */
+    CHECK(tm_frame(g_tm_id++, st) == 1);
+    tp_replay();
+    TP_WHY(tp_sk(0, 0), INTERP_SKIN_LERPED, INTERP_SKIN_SAME);
+}
+
+static void test_pal_mismatch_stale(void) {
+    tp_reset();
+    uint32_t sk[2] = {tp_skel(8, 0, 0.2f), tp_skel(8, 0, 0.4f)}, res = tp_res(8);
+    TPSub sub[1] = {{1, 6, {0, 1, 2, 3, 4, 5}}};
+    uint32_t me = tp_mesh(res, 1, sub);
+    g_tpal[0] = tp_pal(sk[0], me, 0, 0, 0);
+    g_tpal[0].skew = 1;   /* the skeleton moved between the palette write and its tag */
+    g_tpal[1] = tp_pal(sk[1], me, 0, 0, 0);
+    const TStep st[] = {S_PAL(0, 25), S_DRAW, S_PAL(1, 25), S_DRAW, S_END};
+    InterpPerf q0, q1;
+    interp_perf_get(&q0);
+    TP_TWO(st, st, sk, 2, 0.2f, 0.25f);
+    interp_perf_get(&q1);
+    uint64_t inval[INTERP_SKIN_COUNT], pair[INTERP_SKIN_COUNT];
+    tp_pdelta(&q0, &q1, inval, pair);
+    CHECK(tp_only(inval, INTERP_SKIN_SNAP_MISMATCH, 2));
+    CHECK(pair[INTERP_SKIN_SNAP_MISMATCH] == 1 && pair[INTERP_SKIN_LERPED] == 1);
+    TP_WHY(tp_sk(0, 0), INTERP_SKIN_SNAP_MISMATCH, INTERP_SKIN_SNAP_MISMATCH);
+    TP_WHY(tp_sk(0, 1), INTERP_SKIN_LERPED, INTERP_SKIN_LERPED);
+    CHECK(tp_rec(0, 0).claimed == 1 && tp_rec(0, 0).draws == 1);   /* the draw took the claim: it shows the stale write */
+    InterpFrameInfo fi;
+    CHECK(interp_debug_frame_info(0, &fi) && fi.skels_valid == 1);
+    /* stale: a write the op stream does not show (the immediate API) between the palette and its draw - the draw is not
+       the palette's (counted). It reads the palette's registers (an unskinned draw: c25..c27 of the palette at c25), so it
+       shows them as the current frame wrote them: the skeleton snaps (adjudication 2F.2 Opus 1, never a partial skeleton) */
+    static const float junk[12] = {9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9};
+    g_tpal[0].skew = 0;
+    const TStep sst[] = {S_PAL(0, 25), {TS_VSF_DIRECT, 0, 0, 30, junk}, S_DRAW, S_PAL(1, 25), S_DRAW, S_END};
+    interp_perf_get(&q0);
+    TP_TWO(sst, sst, sk, 2, 0.2f, 0.25f);
+    interp_perf_get(&q1);
+    tp_pdelta(&q0, &q1, inval, pair);
+    CHECK(q1.pal_stale - q0.pal_stale == 2 && q1.pal_owned - q0.pal_owned == 2 && tp_only(inval, INTERP_SKIN_SNAP_MISMATCH, 2));
+    CHECK(tp_rec(0, 0).claimed == 1 && tp_rec(0, 0).draws == 0 && tp_rec(0, 1).draws == 1);
+    TP_WHY(tp_sk(0, 0), INTERP_SKIN_SNAP_MISMATCH, -1);   /* no claimed draw: not paired */
+    TP_WHY(tp_sk(0, 1), INTERP_SKIN_LERPED, INTERP_SKIN_LERPED);
+    /* the palette at c40: an unskinned stale draw reads none of it (c25..c27 only) - not the skeleton's, nothing snaps;
+       a skinned one (-ss) reads it - the skeleton snaps */
+    const TStep nst[] = {S_PAL(0, 40), {TS_VSF_DIRECT, 0, 0, 45, junk}, S_DRAW, S_PAL(1, 25), S_DRAW, S_END};
+    const TStep kst[] = {S_PAL(0, 40), {TS_VSF_DIRECT, 0, 0, 45, junk}, S_DRAWV(H3D_VARIANT(H3D_SKIN_SS, 0, 0)), S_PAL(1, 25),
+                         S_DRAW, S_END};
+    for (int k = 0; k < 2; k++) {
+        interp_perf_get(&q0);
+        TP_TWO(k ? kst : nst, k ? kst : nst, sk, 2, 0.2f, 0.25f);
+        interp_perf_get(&q1);
+        tp_pdelta(&q0, &q1, inval, pair);
+        CHECK(q1.pal_stale - q0.pal_stale == 2 && tp_only(inval, k ? INTERP_SKIN_SNAP_MISMATCH : 0, k ? 2 : 0));
+        TP_WHY(tp_sk(0, 0), k ? INTERP_SKIN_SNAP_MISMATCH : INTERP_SKIN_LERPED, -1);
+        TP_WHY(tp_sk(0, 1), INTERP_SKIN_LERPED, INTERP_SKIN_LERPED);
+    }
+}
+
+static void test_pal_overwritten(void) {
+    tp_reset();
+    uint32_t sk = tp_skel(24, 0, 0.1f), res = tp_res(24);
+    TPSub sub[1] = {{3, 20, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}}};
+    uint32_t me = tp_mesh(res, 1, sub);
+    g_tpal[0] = tp_pal(sk, me, 0, 0, 0);
+    static const float junk[12] = {7, 7, 7, 7};
+    /* c79 written between the palette (c25..c84) and its draw: the draw mixes the palette with another write */
+    const TStep before[] = {S_PAL(0, 25), {TS_VSF, 0, 1, 79, junk}, S_DRAW, S_END};
+    InterpPerf q0, q1;
+    interp_perf_get(&q0);
+    TP_TWO(before, before, &sk, 1, 0.1f, 0.12f);
+    interp_perf_get(&q1);
+    uint64_t inval[INTERP_SKIN_COUNT], pair[INTERP_SKIN_COUNT];
+    tp_pdelta(&q0, &q1, inval, pair);
+    CHECK(tp_only(inval, INTERP_SKIN_SNAP_OVERWRITTEN, 2));
+    CHECK(tp_rec(0, 0).claimed == 1 && tp_rec(0, 0).draws == 0);
+    /* (no draw took a claim of it: not paired, and its draws show the current palette either way) */
+    CHECK(tp_sk(0, 0).why == INTERP_SKIN_SNAP_OVERWRITTEN);
+    /* the same write after the palette's draw, then a draw that still reads the palette's registers (an unskinned one:
+       c25..c27; a skinned one: any): that draw shows the current palette while the first is patched - the skeleton snaps
+       (adjudication 2F.2 Opus 1, never a partial skeleton) */
+    const TStep after[] = {S_PAL(0, 25), S_DRAW, {TS_VSF, 0, 1, 79, junk}, S_DRAW, S_END};
+    const TStep afterk[] = {S_PAL(0, 25), S_DRAW, {TS_VSF, 0, 1, 79, junk}, S_DRAWV(H3D_VARIANT(H3D_SKIN_SS, 0, 0)), S_END};
+    for (int k = 0; k < 2; k++) {
+        interp_perf_get(&q0);
+        TP_TWO(k ? afterk : after, k ? afterk : after, &sk, 1, 0.1f, 0.12f);
+        interp_perf_get(&q1);
+        tp_pdelta(&q0, &q1, inval, pair);
+        CHECK(tp_only(inval, INTERP_SKIN_SNAP_OVERWRITTEN, 2) && tp_only(pair, INTERP_SKIN_SNAP_OVERWRITTEN, 1));
+        CHECK(tp_rec(0, 0).draws == 1);
+        TP_WHY(tp_sk(0, 0), INTERP_SKIN_SNAP_OVERWRITTEN, INTERP_SKIN_SNAP_OVERWRITTEN);
+    }
+    /* an untagged matrix over c25..c27 after the palette's draw (the wall strip, func_00171510), then an unskinned draw:
+       it reads only that matrix, none of the palette - nothing */
+    float y[12];
+    tm_mtx(y, 0.5f, 1.0f, 2.0f, 3.0f);
+    const TStep wall[] = {S_PAL(0, 25), S_DRAW, {TS_VSF, 0, 0, 25, y}, S_DRAW, S_END};
+    interp_perf_get(&q0);
+    TP_TWO(wall, wall, &sk, 1, 0.1f, 0.12f);
+    interp_perf_get(&q1);
+    tp_pdelta(&q0, &q1, inval, pair);
+    CHECK(tp_only(inval, 0, 0) && tp_only(pair, INTERP_SKIN_LERPED, 1));
+    TP_WHY(tp_sk(0, 0), INTERP_SKIN_LERPED, INTERP_SKIN_LERPED);
+}
+
+static void test_pal_overwrite_model(void) {
+    tp_reset();
+    uint32_t sk = tp_skel(8, 0, 0.1f), res = tp_res(8);
+    TPSub sub[1] = {{1, 6, {0, 1, 2, 3, 4, 5}}};
+    uint32_t me = tp_mesh(res, 1, sub);
+    g_tpal[0] = tp_pal(sk, me, 0, 0, 0);
+    float y[12];
+    tm_mtx(y, 0.5f, 1.0f, 2.0f, 3.0f);
+    /* a sub-mesh that writes its palette and draws nothing (blob 0), then an unskinned model's tagged matrix at the same
+       register and its draw: no snap (counted) */
+    const TStep st[] = {S_PAL(0, 25), {TS_TAG, TA, TRA, 25, NULL}, {TS_VSF, 0, 0, 25, y}, S_DRAW, S_END};
+    InterpPerf q0, q1;
+    interp_perf_get(&q0);
+    TP_TWO(st, st, &sk, 1, 0.1f, 0.12f);
+    interp_perf_get(&q1);
+    uint64_t inval[INTERP_SKIN_COUNT], pair[INTERP_SKIN_COUNT];
+    tp_pdelta(&q0, &q1, inval, pair);
+    CHECK(tp_only(inval, 0, 0) && q1.pal_overwrite_model - q0.pal_overwrite_model == 2);
+    CHECK(q1.model_owned - q0.model_owned == 2 && tp_rec(0, 0).claimed == 1 && tp_rec(0, 0).draws == 0);
+    CHECK(tp_sk(0, 0).why == INTERP_SKIN_LERPED);
+    /* the same matrix written untagged (the wall strip's h3d_rec_matrix34: the draw takes no model claim) and an unskinned
+       draw: it reads only that matrix, none of the palette left - not the skeleton's, nothing snaps (adjudication 2F.2
+       Opus 3); a skinned draw reads the rest of the palette - overwritten before its draw, the skeleton snaps */
+    const TStep un[] = {S_PAL(0, 25), {TS_VSF, 0, 0, 25, y}, S_DRAW, S_END};
+    const TStep unk[] = {S_PAL(0, 25), {TS_VSF, 0, 0, 25, y}, S_DRAWV(H3D_VARIANT(H3D_SKIN_SS, 0, 0)), S_END};
+    interp_perf_get(&q0);
+    TP_TWO(un, un, &sk, 1, 0.1f, 0.12f);
+    interp_perf_get(&q1);
+    tp_pdelta(&q0, &q1, inval, pair);
+    CHECK(tp_only(inval, 0, 0) && q1.pal_overwrite_model == q0.pal_overwrite_model);
+    CHECK(tp_sk(0, 0).why == INTERP_SKIN_LERPED);
+    interp_perf_get(&q0);
+    TP_TWO(unk, unk, &sk, 1, 0.1f, 0.12f);
+    interp_perf_get(&q1);
+    tp_pdelta(&q0, &q1, inval, pair);
+    CHECK(tp_only(inval, INTERP_SKIN_SNAP_OVERWRITTEN, 2) && q1.pal_overwrite_model == q0.pal_overwrite_model);
+}
+
+static void test_pal_vertl_overlap(void) {
+    tp_reset();
+    uint32_t sk = tp_skel(24, 0, 0.1f), res = tp_res(24);
+    TPSub sub[4] = {{1, 20, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}},
+                    {1, 6, {0, 1, 2, 3, 4, 5}},
+                    {1, 19, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18}},
+                    {1, 18, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17}}};
+    uint32_t me = tp_mesh(res, 4, sub);
+    for (int i = 0; i < 4; i++) g_tpal[i] = tp_pal(sk, me, 0, i, 0);
+    /* vertex lights (b12) with i0.x = 0 (render.c never uploads i0): one light, c79..c84 */
+    struct { int pal, vsb, variant; InterpSkinResult why; } cs[] = {
+        {0, 0x1000, 0, INTERP_SKIN_SNAP_VERTL},                                  /* c25..c84 */
+        {1, 0x1000, 0, INTERP_SKIN_LERPED},                                      /* c25..c42 */
+        {2, 0x1000, 0, INTERP_SKIN_SNAP_VERTL},                                  /* c25..c81 */
+        {3, 0x1000, 0, INTERP_SKIN_LERPED},                                      /* c25..c78 */
+        {0, 0, 0, INTERP_SKIN_LERPED},                                           /* no b12 */
+        {0, 0x1000, H3D_VARIANT(H3D_SKIN_ANY, H3D_LIGHT_NL, 0), INTERP_SKIN_LERPED},   /* a variant without lights */
+        {0, 0x1000, H3D_VARIANT(H3D_SKIN_ANY, H3D_LIGHT_HS, 0), INTERP_SKIN_LERPED},   /* ... hemisphere only */
+        {0, 0x1022, H3D_VARIANT(H3D_SKIN_SS, H3D_LIGHT_ANY, 1), INTERP_SKIN_SNAP_VERTL},
+    };
+    for (unsigned i = 0; i < sizeof cs / sizeof cs[0]; i++) {
+        const TStep st[] = {S_VSB((uint32_t)cs[i].vsb), S_PAL(cs[i].pal, 25), S_DRAWV(cs[i].variant), S_VSB(0), S_END};
+        InterpPerf q0, q1;
+        interp_perf_get(&q0);
+        TP_TWO(st, st, &sk, 1, 0.1f, 0.12f);
+        interp_perf_get(&q1);
+        uint64_t inval[INTERP_SKIN_COUNT], pair[INTERP_SKIN_COUNT];
+        tp_pdelta(&q0, &q1, inval, pair);
+        InterpSkinSkelInfo s = tp_sk(0, 0);
+        if (s.why != cs[i].why) fprintf(stderr, "  pal_vertl case %u: %s\n", i, interp_skin_result_name(s.why));
+        CHECK(s.why == cs[i].why && tp_rec(0, 0).draws == 1);
+        CHECK(tp_only(inval, cs[i].why == INTERP_SKIN_LERPED ? 0 : (int)cs[i].why, cs[i].why == INTERP_SKIN_LERPED ? 0 : 2));
+        CHECK(tp_only(pair, (int)cs[i].why, 1));
+    }
+}
+
+static void test_pal_list_null(void) {
+    tp_reset();
+    uint32_t sk[2] = {tp_skel(4, 0, 0.1f), tp_skel(4, 0, 0.3f)}, res = tp_res(4);
+    TPSub sub[1] = {{1, 6, {0, 1, 2, 3, 3, 3}}};
+    uint32_t me = tp_mesh(res, 1, sub);
+    g_tpal[0] = tp_pal(sk[0], me, 0, 1, 1);   /* 00568224, list NULL: its matrix, no draw */
+    g_tpal[1] = tp_pal(sk[1], me, 0, 2, 1);   /* the next list mesh's matrix (another skeleton) and its draw */
+    g_tpal[2] = tp_pal(sk[1], me, 0, 0, 0);   /* ... or a palette of another skeleton over it */
+    const TStep a[] = {S_PAL(0, 25), S_PAL(1, 25), S_DRAW, S_END};
+    const TStep b[] = {S_PAL(0, 25), S_PAL(2, 25), S_DRAW, S_END};
+    const TStep *cs[2] = {a, b};
+    for (int i = 0; i < 2; i++) {
+        InterpPerf q0, q1;
+        interp_perf_get(&q0);
+        TP_TWO(cs[i], cs[i], sk, 2, 0.1f, 0.12f);
+        interp_perf_get(&q1);
+        uint64_t inval[INTERP_SKIN_COUNT], pair[INTERP_SKIN_COUNT];
+        tp_pdelta(&q0, &q1, inval, pair);
+        CHECK(tp_only(inval, 0, 0) && tp_only(pair, INTERP_SKIN_LERPED, 1));
+        CHECK(tp_rec(0, 0).claimed == 1 && tp_rec(0, 0).draws == 0 && tp_rec(0, 1).draws == 1);
+        TP_WHY(tp_sk(0, 0), INTERP_SKIN_LERPED, -1);
+        TP_WHY(tp_sk(0, 1), INTERP_SKIN_LERPED, INTERP_SKIN_LERPED);
+    }
+}
+
+static void test_pal_bone_range_record(void) {
+    tp_reset();
+    uint32_t sk = tp_skel(4, 0, 0.1f), res = tp_res(4);
+    TPSub sub[2] = {{1, 2, {0, 1}}, {0, 1, {9}}};
+    uint32_t me = tp_mesh(res, 2, sub);
+    g_tpal[0] = tp_pal(sk, me, 0, 0xFFFF, 1);   /* 00568224's cull bone 0xFFFF: one matrix, no blending */
+    g_tpal[1] = tp_pal(sk, me, 0, 0, 0);
+    g_tpal[2] = tp_pal(sk, me, 0, 1, 0);        /* a kind-0 single matrix past the skeleton */
+    const TStep st[] = {S_PAL(0, 25), S_DRAW, S_PAL(1, 25), S_DRAW, S_PAL(2, 40), S_DRAW, S_END};
+    InterpPerf q0, q1;
+    interp_perf_get(&q0);
+    TP_TWO(st, st, &sk, 1, 0.1f, 0.12f);
+    interp_perf_get(&q1);
+    uint64_t inval[INTERP_SKIN_COUNT], pair[INTERP_SKIN_COUNT];
+    tp_pdelta(&q0, &q1, inval, pair);
+    CHECK(tp_only(inval, 0, 0) && tp_only(pair, INTERP_SKIN_LERPED, 1) && q1.pal_bone_range - q0.pal_bone_range == 4);
+    InterpSkinPalInfo r0 = tp_rec(0, 0), r1 = tp_rec(0, 1), r2 = tp_rec(0, 2);
+    CHECK(r0.status == INTERP_PALCAP_BONE_RANGE && r0.verbatim == 1 && r0.claimed == 1 && r0.draws == 1);
+    CHECK(r2.status == INTERP_PALCAP_BONE_RANGE && r2.verbatim == 1 && r2.draws == 1);
+    CHECK(r1.status == INTERP_PALCAP_OK && r1.verbatim == 0 && r1.draws == 1);
+    TP_WHY(tp_sk(0, 0), INTERP_SKIN_LERPED, INTERP_SKIN_LERPED);
+}
+
+static void test_pal_bone_range_mixed(void) {
+    tp_reset();
+    uint32_t sk = tp_skel(8, 0, 0.1f), res = tp_res(8);
+    TPSub sub[2] = {{1, 3, {3, 7, 0xFFFF}}, {1, 2, {3, 7}}};
+    uint32_t me = tp_mesh(res, 2, sub);
+    g_tpal[0] = tp_pal(sk, me, 0, 0, 0);
+    g_tpal[1] = tp_pal(sk, me, 0, 1, 0);
+    const TStep st[] = {S_PAL(0, 25), S_DRAW, S_PAL(1, 25), S_DRAW, S_END};
+    InterpPerf q0, q1;
+    interp_perf_get(&q0);
+    TP_TWO(st, st, &sk, 1, 0.1f, 0.12f);
+    interp_perf_get(&q1);
+    uint64_t inval[INTERP_SKIN_COUNT], pair[INTERP_SKIN_COUNT];
+    tp_pdelta(&q0, &q1, inval, pair);
+    /* a palette blending a bone past the skeleton with two others: the whole skeleton snaps, also its [3, 7] palette */
+    CHECK(tp_only(inval, INTERP_SKIN_SNAP_BONE_RANGE, 2) && tp_only(pair, INTERP_SKIN_SNAP_BONE_RANGE, 1));
+    CHECK(q1.pal_bone_range == q0.pal_bone_range);
+    CHECK(tp_rec(0, 0).status == INTERP_PALCAP_BONE_RANGE && tp_rec(0, 0).verbatim == 0);
+    CHECK(tp_rec(0, 1).status == INTERP_PALCAP_OK && tp_rec(0, 1).draws == 1);
+    TP_WHY(tp_sk(0, 0), INTERP_SKIN_SNAP_BONE_RANGE, INTERP_SKIN_SNAP_BONE_RANGE);
+}
+
+static void test_pal_orphans(void) {
+    tp_reset();
+    uint32_t sk[3] = {tp_skel(8, 0, 0.1f), tp_skel(8, 0, 0.3f), tp_skel(8, 0, 0.5f)}, res = tp_res(8);
+    TPSub sub[1] = {{1, 6, {0, 1, 2, 3, 4, 5}}};
+    uint32_t me = tp_mesh(res, 1, sub);
+    g_tpal[0] = tp_pal(sk[0], me, 0, 0, 0);   /* a palette with no draw */
+    g_tpal[1] = tp_pal(sk[1], me, 0, 0, 0);   /* a tag of another layout version after an untagged write: no record, no claim */
+    g_tpal[1].nowrite = g_tpal[1].badver = 1;
+    g_tpal[2] = tp_pal(sk[2], me, 0, 0, 0);   /* a tag with no write right before it */
+    g_tpal[2].nowrite = 1;
+    static const float junk[12] = {3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3};
+    /* the unknown tag ends the active claim (its write is not the first palette's): no OVERWRITTEN for sk[0] */
+    const TStep a[] = {S_PAL(0, 25), {TS_VSF, 0, 0, 25, junk}, S_PAL(1, 25), S_DRAW, S_END};
+    InterpPerf q0, q1;
+    interp_perf_get(&q0);
+    TP_TWO(a, a, sk, 3, 0.1f, 0.12f);
+    interp_perf_get(&q1);
+    uint64_t inval[INTERP_SKIN_COUNT], pair[INTERP_SKIN_COUNT];
+    tp_pdelta(&q0, &q1, inval, pair);
+    CHECK(tp_only(inval, 0, 0) && q1.pal_orphans - q0.pal_orphans == 2 && q1.pal_tags - q0.pal_tags == 2);
+    CHECK(tp_sk(0, 0).why == INTERP_SKIN_LERPED);
+    /* a tag that finds no write: its skeleton's draws cannot be told apart - the skeleton snaps */
+    const TStep b[] = {S_PAL(0, 25), S_DRAW, S_PAL(2, 25), S_DRAW, S_END};
+    interp_perf_get(&q0);
+    TP_TWO(b, b, sk, 3, 0.1f, 0.12f);
+    interp_perf_get(&q1);
+    tp_pdelta(&q0, &q1, inval, pair);
+    CHECK(tp_only(inval, INTERP_SKIN_SNAP_MISMATCH, 2) && q1.pal_orphans - q0.pal_orphans == 2);
+    CHECK(tp_rec(0, 1).status == INTERP_PALCAP_OK && tp_rec(0, 1).claimed == 0 && tp_sk(0, 1).why == INTERP_SKIN_SNAP_MISMATCH);
+    CHECK(tp_rec(0, 0).draws == 1 && tp_only(pair, INTERP_SKIN_LERPED, 1));   /* the second draw takes nothing */
+}
+
+static void test_skel_identity_reuse(void) {
+    tp_reset();
+    uint32_t sk = tp_skel(8, 0, 0.1f), r1 = tp_res(8), r2 = tp_res(8), ma = tp_model(0.3f), mb = tp_model(-0.3f);
+    TPSub sub[1] = {{1, 2, {0, 1}}};
+    uint32_t m1 = tp_mesh(r1, 1, sub), m2 = tp_mesh(r2, 1, sub);
+    g_tpal[0] = tp_pal(sk, m1, ma, 0, 0);
+    g_tpal[1] = tp_pal(sk, m2, ma, 0, 0);   /* another ResModel */
+    g_tpal[2] = tp_pal(sk, m1, mb, 0, 0);   /* another model */
+    g_tpal[3] = tp_pal(sk, m1, 0, 0, 0);    /* the model unknown */
+    const TStep s0[] = {S_PAL(0, 25), S_DRAW, S_END}, s1[] = {S_PAL(1, 25), S_DRAW, S_END}, s2[] = {S_PAL(2, 25), S_DRAW, S_END};
+    const TStep s3[] = {S_PAL(3, 25), S_DRAW, S_END};
+    const TStep sm[] = {S_PAL(0, 25), S_DRAW, S_PAL(1, 25), S_DRAW, S_END};   /* two ResModels in one frame (RES_MULTI) */
+    uint32_t r3 = tp_res(8), r4 = tp_res(8);
+    g_tpal[4] = tp_pal(sk, tp_mesh(r3, 1, sub), ma, 0, 0);
+    g_tpal[5] = tp_pal(sk, tp_mesh(r4, 1, sub), ma, 0, 0);
+    g_tpal[6] = tp_pal(sk, m2, ma, 0, 0);
+    const TStep sd[] = {S_PAL(4, 25), S_DRAW, S_PAL(5, 25), S_DRAW, S_END};   /* two other ResModels (adjudication 2F.2 Codex 3) */
+    const TStep so[] = {S_PAL(6, 25), S_DRAW, S_PAL(4, 25), S_DRAW, S_END};   /* one shared with sm (r2), one not */
+    uint32_t par = tp_r32(sk + 4);
+    for (int c = 0; c < 11; c++) {
+        const TStep *p = s0, *q = s0;
+        InterpSkinResult want = INTERP_SKIN_SNAP_IDENTITY;
+        tp_pose(sk, 0.1f);
+        CHECK(tm_frame(g_tm_id++, c >= 7 ? sm : s0) == 1);
+        tp_pose(sk, 0.12f);
+        switch (c) {
+        case 0: tp_w32(sk + 8, 7); break;                                    /* the bone count */
+        case 1: tp_w16(par + 2 * 5, 2); break;                               /* a parent */
+        case 2: *(uint8_t *)tp_ptr(sk + 1) = 1; break;                       /* the mode */
+        case 3: q = s1; break;                                               /* the ResModel */
+        case 4: q = s2; break;                                               /* the model */
+        case 5: q = s3; want = INTERP_SKIN_LERPED; break;                    /* an unknown model: no model check */
+        case 6: q = sm; break;                                               /* several ResModels now, one before */
+        case 7: q = sm; want = INTERP_SKIN_LERPED; break;                    /* several at both ends */
+        case 8: break;                                                       /* one now, several before */
+        case 9: q = sd; break;                                               /* several at both ends, disjoint */
+        case 10: q = so; want = INTERP_SKIN_LERPED; break;                   /* several at both ends, one shared */
+        }
+        (void)p;
+        CHECK(tm_frame(g_tm_id++, q) == 1);
+        tp_replay();
+        InterpSkinSkelInfo s = tp_sk(0, 0);
+        if (s.pair != (int)want) fprintf(stderr, "  skel_identity case %d: %s\n", c, s.pair >= 0 ? interp_skin_result_name((InterpSkinResult)s.pair) : "-");
+        CHECK(s.why == INTERP_SKIN_LERPED && s.pair == (int)want);
+        CHECK(s.prev_ix == (want == INTERP_SKIN_LERPED ? 0 : -1));
+        tp_w32(sk + 8, 8);
+        tp_w16(par + 2 * 5, 4);
+        *(uint8_t *)tp_ptr(sk + 1) = 0;
+    }
+}
+
+static void test_skel_prev_invalid(void) {
+    tp_reset();
+    uint32_t sk[2] = {tp_skel(8, 0, 0.1f), tp_skel(8, 0, 0.5f)}, res = tp_res(8), md = tp_model(0.2f);
+    TPSub sub[1] = {{1, 2, {0, 1}}};
+    uint32_t me = tp_mesh(res, 1, sub);
+    g_tpal[0] = tp_pal(sk[0], me, md, 0, 0);
+    g_tpal[1] = tp_pal(sk[0], me, md, 0, 0);
+    g_tpal[1].skew = 1;
+    g_tpal[2] = tp_pal(sk[1], me, 0, 0, 0);
+    /* the previous frame's skeleton failed its walk: what it showed is not its snapshot */
+    const TStep bad[] = {S_PAL(1, 25), S_DRAW, S_END}, good[] = {S_PAL(0, 25), S_DRAW, S_END};
+    InterpPerf q0, q1;
+    interp_perf_get(&q0);
+    TP_TWO(bad, good, sk, 1, 0.1f, 0.12f);
+    interp_perf_get(&q1);
+    uint64_t inval[INTERP_SKIN_COUNT], pair[INTERP_SKIN_COUNT];
+    tp_pdelta(&q0, &q1, inval, pair);
+    CHECK(tp_only(inval, INTERP_SKIN_SNAP_MISMATCH, 1) && tp_only(pair, INTERP_SKIN_SNAP_PREV_INVALID, 1));
+    TP_WHY(tp_sk(0, 0), INTERP_SKIN_LERPED, INTERP_SKIN_SNAP_PREV_INVALID);
+    TP_WHY(tp_sk(1, 0), INTERP_SKIN_SNAP_MISMATCH, -1);
+    /* a skeleton the previous frame did not draw */
+    const TStep one[] = {S_PAL(0, 25), S_DRAW, S_END}, two[] = {S_PAL(0, 25), S_DRAW, S_PAL(2, 40), S_DRAW, S_END};
+    interp_perf_get(&q0);
+    TP_TWO(one, two, sk, 2, 0.1f, 0.12f);
+    interp_perf_get(&q1);
+    tp_pdelta(&q0, &q1, inval, pair);
+    CHECK(pair[INTERP_SKIN_SNAP_NO_PREV] == 1 && pair[INTERP_SKIN_LERPED] == 1);
+    TP_WHY(tp_sk(0, 1), INTERP_SKIN_LERPED, INTERP_SKIN_SNAP_NO_PREV);
+    /* a skeleton the previous frame snapshotted and validated but drew nothing of (its palette written, no draw): the
+       previous picture did not show that pose - no previous (adjudication 2F.2 Opus 2) */
+    const TStep undrawn[] = {S_PAL(0, 25), S_DRAW, S_PAL(2, 40), S_END};
+    interp_perf_get(&q0);
+    TP_TWO(undrawn, two, sk, 2, 0.1f, 0.12f);
+    interp_perf_get(&q1);
+    tp_pdelta(&q0, &q1, inval, pair);
+    CHECK(tp_only(inval, 0, 0) && pair[INTERP_SKIN_SNAP_NO_PREV] == 1 && pair[INTERP_SKIN_LERPED] == 1);
+    CHECK(tp_rec(1, 1).claimed == 1 && tp_rec(1, 1).draws == 0);
+    TP_WHY(tp_sk(1, 1), INTERP_SKIN_LERPED, -1);
+    TP_WHY(tp_sk(0, 1), INTERP_SKIN_LERPED, INTERP_SKIN_SNAP_NO_PREV);
+    /* the guards: a 10-unit jump of the whole skeleton under a still model cuts it (TELEPORT) */
+    interp_perf_get(&q0);
+    tp_pose(sk[0], 0.1f);
+    CHECK(tm_frame(g_tm_id++, one) == 1);
+    uint32_t w = tp_r32(sk[0] + 0x14);
+    for (uint32_t b = 0; b < 8; b++) {
+        float *m = tp_ptr(w + 0x30u * b);
+        m[3] += 10.0f;
+    }
+    CHECK(tm_frame(g_tm_id++, one) == 1);
+    tp_replay();
+    interp_perf_get(&q1);
+    tp_pdelta(&q0, &q1, inval, pair);
+    CHECK(tp_only(pair, INTERP_SKIN_SNAP_CUT, 1) && q1.skin_cut_bits[5] - q0.skin_cut_bits[5] == 1);   /* 0x20 */
+    InterpSkinSkelInfo s = tp_sk(0, 0);
+    TP_WHY(s, INTERP_SKIN_LERPED, INTERP_SKIN_SNAP_CUT);
+    CHECK((s.cut_bits & INTERP_CUT_TELEPORT) != 0);
+}
+
+/* ---------------------------------------------------------------- S4: the paired replay. Each LERPED skeleton is
+ * evaluated at alpha and every palette record of it rebuilt from the in-between skeleton before any draw is patched; a
+ * draw of a record of a lerped skeleton gets its palette as one more span (its own patch key), every other palette draw is
+ * the current frame's. The expected output is what canonical renders for the current frame with the interpolated palettes
+ * written: the palette rebuilt by the verbatim sdk/h3d.c product from interp_skel_eval_ex's in-between skeleton. */
+typedef struct { int nspan; uint8_t reg[INTERP_PATCH_SPANS], count[INTERP_PATCH_SPANS]; uint32_t key; float v[60 * 4]; } TPHook;
+static TPHook g_tph[16];
+static int g_tph_n;
+static void tp_patch_hook(int node, InterpPatch *pt) {   /* every replayed draw's patch, in draw order */
+    (void)node;
+    if (g_tph_n >= 16) return;
+    TPHook *h = &g_tph[g_tph_n++];
+    memset(h, 0, sizeof *h);
+    h->nspan = pt->nspan;
+    h->key = pt->vsf_key;
+    for (int k = 0; k < pt->nspan; k++) {
+        h->reg[k] = pt->span[k].reg;
+        h->count[k] = pt->span[k].count;
+        if (pt->span[k].reg == 25 && pt->span[k].count <= 60) memcpy(h->v, pt->span[k].v, (size_t)pt->span[k].count * 16);
+    }
+}
+typedef struct { uint64_t skin[INTERP_SKIN_COUNT], draws, patched, verbatim; } TPRep;
+static TPRep tp_rdelta(const InterpPerf *a, const InterpPerf *b) {
+    TPRep r;
+    for (int k = 0; k < INTERP_SKIN_COUNT; k++) r.skin[k] = b->skin[k] - a->skin[k];
+    r.draws = b->skin_draws - a->skin_draws;
+    r.patched = b->skin_draws_patched - a->skin_draws_patched;
+    r.verbatim = b->skin_draws_verbatim - a->skin_draws_verbatim;
+    return r;
+}
+/* the paired replay of the last two captured frames at alpha 0.5 (its output: want_top), then alpha 1 right after it (the
+   current frame exactly, nothing counted: a patched upload never leaks into it). Returns the alpha 0.5 replay's counts */
+static TPRep tp_replays(uint64_t want_top, uint64_t curr_top, int line) {
+    InterpPerf a, b, c;
+    interp_perf_get(&a);
+    g_tph_n = 0;
+    interp_debug_set_patch_hook(tp_patch_hook);
+    InterpFallback why = INTERP_FB_NONE;
+    InterpStatus s = run_b_at(0.5f, &why);
+    interp_debug_set_patch_hook(NULL);
+    if (s != INTERP_REPLAYED || why != INTERP_FB_NONE || interp_last_admit() != INTERP_ADMIT_PAIRED) {
+        fprintf(stderr, "FAIL %s:%d: no paired replay (%s, %s)\n", __FILE__, line, interp_fallback_name(why),
+                interp_admit_name(interp_last_admit()));
+        g_failures++;
+    }
+    if (tex_content(render_replay_disp_tex(0)) != want_top) {
+        fprintf(stderr, "FAIL %s:%d: the alpha 0.5 replay is not the expected frame\n", __FILE__, line);
+        g_failures++;
+    }
+    interp_perf_get(&b);
+    s = run_b_at(1.0f, &why);
+    if (s != INTERP_REPLAYED || interp_last_admit() != INTERP_ADMIT_IDENTITY || tex_content(render_replay_disp_tex(0)) != curr_top) {
+        fprintf(stderr, "FAIL %s:%d: the alpha 1 replay after it is not the current frame\n", __FILE__, line);
+        g_failures++;
+    }
+    interp_perf_get(&c);
+    TPRep r = tp_rdelta(&a, &b), z = tp_rdelta(&b, &c);
+    static const TPRep zero;
+    if (memcmp(&z, &zero, sizeof z)) {
+        fprintf(stderr, "FAIL %s:%d: the alpha 1 replay counted palette results\n", __FILE__, line);
+        g_failures++;
+    }
+    render_frame_end();
+    return r;
+}
+#define TP_REPLAYS(w, c) tp_replays((w), (c), __LINE__)
+static void tp_save_w(uint32_t sk, float *dst) { memcpy(dst, tp_ptr(tp_r32(sk + 0x14)), 0x30u * tp_r32(sk + 8)); }
+/* the palette of sub-mesh idx (path 0) / bone idx (path 1) at alpha between the previous world matrices w0 and the
+   skeleton's current ones (records, parents and the model as in game memory now): interp_skel_prepare_ex / eval_ex, then
+   005683D0's own product (tp_palette) on the in-between skeleton. -1: the pair cuts or the evaluation fails */
+static int tp_ipal(uint32_t sk, const float *w0, uint32_t model, uint32_t mesh, int idx, int path, float alpha, float *pal) {
+    uint32_t nb = tp_r32(sk + 8), w1 = tp_r32(sk + 0x14);
+    const float *m = model ? (const float *)tp_ptr(model + 0x104) : NULL;
+    const InterpBoneRec *rec = tp_ptr(tp_r32(sk + 0xC));
+    InterpSkel s = {(int)nb, *(const uint8_t *)tp_ptr(sk + 1), tp_ptr(tp_r32(sk + 4)), w0, tp_ptr(w1), rec, rec, m, m};
+    static InterpBone bones[64];
+    InterpSkelInfo info;
+    if (nb > 64 || INTERP_IS_CUT(interp_skel_prepare_ex(&s, bones, &info))) return -1;
+    uint32_t wa = tp_alloc(0x30u * nb);
+    if (interp_skel_eval_ex(&s, bones, &info, alpha, tp_ptr(wa))) return -1;
+    tp_w32(sk + 0x14, wa);
+    int kind = 0, n = tp_palette(sk, mesh, idx, path, pal, &kind);
+    tp_w32(sk + 0x14, w1);
+    return n;
+}
+/* steps writing nb palette matrices at start (rec_floats' chunks; no tag) */
+static void tp_want(TStep *st, int *n, int start, const float *pal, int nb) {
+    for (int count = 3 * nb, reg = start, at = 0; count > 0;) {
+        int k = count > 16 ? 16 : count;
+        st[(*n)++] = (TStep){TS_VSF, 0, (uint32_t)k, reg, pal + 4 * at};
+        reg += k; at += k; count -= k;
+    }
+}
+
+static void test_pal_patch_paired(void) {
+    tp_reset();
+    uint32_t sk = tp_skel(8, 0, 0.1f), res = tp_res(8), md = tp_model(0.5f);
+    TPSub sub[2] = {{1, 6, {0, 1, 2, 3, 4, 5}}, {2, 4, {4, 5, 6, 7}}};
+    uint32_t me = tp_mesh(res, 2, sub);
+    g_tpal[0] = tp_pal(sk, me, md, 0, 0);
+    g_tpal[1] = tp_pal(sk, me, md, 1, 0);
+    const TStep st[] = {S_PAL(0, 25), S_DRAW, S_PAL(1, 25), S_DRAW, S_END};
+    float w0[8 * 12], p0[6 * 12], p1[4 * 12];
+    tp_pose(sk, 0.1f);
+    CHECK(tp_frame(st) == 1);
+    tp_save_w(sk, w0);
+    tp_pose(sk, 0.3f);
+    CHECK(tp_ipal(sk, w0, md, me, 0, 0, 0.5f, p0) == 6 && tp_ipal(sk, w0, md, me, 1, 0, 0.5f, p1) == 4);
+    /* only c[start .. start + 3 nb - 1] is patched: the second draw keeps the current first palette's tail (c37..c42) */
+    float c0[6 * 12];
+    int kind = 0;
+    CHECK(tp_palette(sk, me, 0, 0, c0, &kind) == 6);
+    TStep want[20];
+    int n = 0;
+    tp_want(want, &n, 25, p0, 6);
+    want[n++] = (TStep)S_DRAW;
+    tp_want(want, &n, 25, c0, 6);
+    tp_want(want, &n, 25, p1, 4);
+    want[n++] = (TStep)S_DRAW;
+    want[n++] = (TStep)S_END;
+    uint64_t want_top = tm_canonical(want), curr_top = tm_canonical(st);
+    CHECK(want_top != curr_top);
+    CHECK(tp_frame(st) == 1 && top_now() == curr_top);
+    TPRep r = TP_REPLAYS(want_top, curr_top);
+    CHECK(tp_only(r.skin, INTERP_SKIN_LERPED, 1) && r.draws == 2 && r.patched == 2 && r.verbatim == 0);
+    /* each palette draw: one span, exactly the palette's registers and the interpolated palette */
+    int seen = 0;
+    for (int k = 0; k < g_tph_n; k++) {
+        if (!g_tph[k].nspan) continue;
+        const float *wv = seen ? p1 : p0;
+        int nb = seen ? 4 : 6;
+        CHECK(seen < 2 && g_tph[k].nspan == 1 && g_tph[k].reg[0] == 25 && g_tph[k].count[0] == 3 * nb);
+        CHECK(!memcmp(g_tph[k].v, wv, (size_t)nb * 48));
+        seen++;
+    }
+    CHECK(seen == 2);
+    /* the same pose again: bit-identical, nothing patched */
+    CHECK(tp_frame(st) == 1);
+    r = TP_REPLAYS(curr_top, curr_top);
+    CHECK(tp_only(r.skin, INTERP_SKIN_SAME, 1) && r.draws == 2 && r.patched == 0 && r.verbatim == 2);
+}
+
+static void test_pal_snap_whole(void) {
+    tp_reset();
+    uint32_t a = tp_skel(8, 0, 0.1f), b = tp_skel(8, 0, 0.4f), res = tp_res(8);
+    TPSub sub[2] = {{1, 6, {0, 1, 2, 3, 4, 5}}, {1, 3, {5, 6, 7}}};
+    uint32_t me = tp_mesh(res, 2, sub);
+    g_tpal[0] = tp_pal(a, me, 0, 0, 0);
+    g_tpal[1] = tp_pal(a, me, 0, 1, 0);
+    g_tpal[2] = tp_pal(b, me, 0, 0, 0);
+    g_tpal[3] = g_tpal[1];
+    g_tpal[3].skew = 1;   /* the current frame's second palette of A is stale: A snaps, both of its draws */
+    const TStep sp[] = {S_PAL(0, 25), S_DRAW, S_PAL(1, 25), S_DRAW, S_PAL(2, 25), S_DRAW, S_END};
+    const TStep sc[] = {S_PAL(0, 25), S_DRAW, S_PAL(3, 25), S_DRAW, S_PAL(2, 25), S_DRAW, S_END};
+    float wb[8 * 12], pb[6 * 12];
+    tp_pose(a, 0.1f);
+    tp_pose(b, 0.4f);
+    CHECK(tp_frame(sp) == 1);
+    tp_save_w(b, wb);
+    tp_pose(a, 0.2f);
+    tp_pose(b, 0.5f);
+    CHECK(tp_ipal(b, wb, 0, me, 0, 0, 0.5f, pb) == 6);
+    TStep want[16];
+    int n = 0;
+    want[n++] = (TStep)S_PAL(0, 25);
+    want[n++] = (TStep)S_DRAW;
+    want[n++] = (TStep)S_PAL(3, 25);
+    want[n++] = (TStep)S_DRAW;
+    tp_want(want, &n, 25, pb, 6);
+    want[n++] = (TStep)S_DRAW;
+    want[n++] = (TStep)S_END;
+    uint64_t want_top = tm_canonical(want), curr_top = tm_canonical(sc);
+    CHECK(want_top != curr_top);
+    CHECK(tp_frame(sc) == 1);
+    TPRep r = TP_REPLAYS(want_top, curr_top);
+    CHECK(r.skin[INTERP_SKIN_SNAP_MISMATCH] == 1 && r.skin[INTERP_SKIN_LERPED] == 1);
+    CHECK(r.draws == 3 && r.patched == 1 && r.verbatim == 2);
+}
+
+static void test_pal_key_split(void) {
+    tp_reset();
+    uint32_t a = tp_skel(8, 0, 0.1f), b = tp_skel(8, 0, 0.1f), res = tp_res(8);
+    TPSub sub[1] = {{1, 6, {0, 1, 2, 3, 4, 5}}};
+    uint32_t me = tp_mesh(res, 1, sub);
+    g_tpal[0] = tp_pal(a, me, 0, 0, 0);
+    g_tpal[1] = tp_pal(b, me, 0, 0, 0);
+    const TStep st[] = {S_PAL(0, 25), S_DRAW, S_PAL(1, 25), S_DRAW, S_END};
+    float wa[8 * 12], wb[8 * 12], pa[6 * 12], pb[6 * 12];
+    tp_pose(a, 0.1f);
+    tp_pose(b, -0.2f);
+    CHECK(tp_frame(st) == 1);
+    tp_save_w(a, wa);
+    tp_save_w(b, wb);
+    tp_pose(a, 0.3f);   /* one current pose: both draws have one VSF block (and one camera) */
+    tp_pose(b, 0.3f);
+    CHECK(tp_ipal(a, wa, 0, me, 0, 0, 0.5f, pa) == 6 && tp_ipal(b, wb, 0, me, 0, 0, 0.5f, pb) == 6);
+    CHECK(memcmp(pa, pb, sizeof pa));
+    TStep want[16];
+    int n = 0;
+    tp_want(want, &n, 25, pa, 6);
+    want[n++] = (TStep)S_DRAW;
+    tp_want(want, &n, 25, pb, 6);
+    want[n++] = (TStep)S_DRAW;
+    want[n++] = (TStep)S_END;
+    uint64_t want_top = tm_canonical(want), curr_top = tm_canonical(st);
+    CHECK(tp_frame(st) == 1);
+    TPRep r = TP_REPLAYS(want_top, curr_top);
+    CHECK(tp_only(r.skin, INTERP_SKIN_LERPED, 2) && r.patched == 2);
+    uint32_t keys[2] = {0, 0};
+    int seen = 0;
+    for (int k = 0; k < g_tph_n; k++)
+        if (g_tph[k].nspan && seen < 2) keys[seen++] = g_tph[k].key;
+    CHECK(seen == 2 && keys[0] && keys[1] && keys[0] != keys[1]);
+}
+
+static void test_pal_main_cut(void) {
+    tc_fixtures();
+    tp_reset();
+    uint32_t sk = tp_skel(8, 0, 0.1f), res = tp_res(8);
+    TPSub sub[1] = {{1, 6, {0, 1, 2, 3, 4, 5}}};
+    g_tpal[0] = tp_pal(sk, tp_mesh(res, 1, sub), 0, 0, 0);
+    /* the main camera jumps 4 units (a shot change, E13): the replay is the current frame exactly, no palette patched */
+    const TStep sp[] = {S_CAM(g_ca0), S_PAL(0, 25), S_DRAW, S_END}, sc[] = {S_CAM(g_cat), S_PAL(0, 25), S_DRAW, S_END};
+    tp_pose(sk, 0.1f);
+    CHECK(tp_frame(sp) == 1);
+    tp_pose(sk, 0.3f);
+    uint64_t curr_top = tm_canonical(sc);
+    CHECK(tp_frame(sc) == 1);
+    InterpPerf a, b;
+    interp_perf_get(&a);
+    TPRep r = TP_REPLAYS(curr_top, curr_top);
+    interp_perf_get(&b);
+    CHECK(b.cam_frame_cut - a.cam_frame_cut == 1);
+    CHECK(tp_only(r.skin, INTERP_SKIN_LERPED, 0) && r.draws == 0 && r.patched == 0);
+    for (int k = 0; k < g_tph_n; k++) CHECK(g_tph[k].nspan == 0);
+}
+
+static void test_pal_cut_reason(void) {
+    tp_reset();
+    uint32_t a = tp_skel(8, 0, 0.1f), b = tp_skel(8, 0, 0.4f), res = tp_res(8);
+    TPSub sub[1] = {{1, 6, {0, 1, 2, 3, 4, 5}}};
+    uint32_t me = tp_mesh(res, 1, sub);
+    g_tpal[0] = tp_pal(a, me, 0, 0, 0);
+    g_tpal[1] = tp_pal(b, me, 0, 0, 0);
+    const TStep st[] = {S_PAL(0, 25), S_DRAW, S_PAL(1, 25), S_DRAW, S_END};
+    float wb[8 * 12], pb[6 * 12];
+    tp_pose(a, 0.1f);
+    tp_pose(b, 0.4f);
+    CHECK(tp_frame(st) == 1);
+    tp_save_w(b, wb);
+    tp_pose(b, 0.5f);
+    uint32_t w = tp_r32(a + 0x14);
+    for (uint32_t k = 0; k < 8; k++) ((float *)tp_ptr(w + 0x30u * k))[3] += 10.0f;   /* A jumps 10 units */
+    CHECK(tp_ipal(b, wb, 0, me, 0, 0, 0.5f, pb) == 6);
+    TStep want[16];
+    int n = 0;
+    want[n++] = (TStep)S_PAL(0, 25);
+    want[n++] = (TStep)S_DRAW;
+    tp_want(want, &n, 25, pb, 6);
+    want[n++] = (TStep)S_DRAW;
+    want[n++] = (TStep)S_END;
+    uint64_t want_top = tm_canonical(want), curr_top = tm_canonical(st);
+    CHECK(tp_frame(st) == 1);
+    InterpPerf q0, q1;
+    interp_perf_get(&q0);
+    TPRep r = TP_REPLAYS(want_top, curr_top);
+    interp_perf_get(&q1);
+    CHECK(r.skin[INTERP_SKIN_SNAP_CUT] == 1 && r.skin[INTERP_SKIN_LERPED] == 1 && r.patched == 1 && r.verbatim == 1);
+    CHECK(q1.skin_cut_bits[5] - q0.skin_cut_bits[5] == 1);   /* INTERP_CUT_TELEPORT (0x20) */
+    CHECK((tp_sk(0, 0).cut_bits & INTERP_CUT_TELEPORT) != 0);
+}
+
+/* bone 0 of a two-bone skeleton: scale 2, turned `deg` about y; bone 1 one unit above it */
+static void tp_ovf_pose(uint32_t sk, float deg) {
+    float m[12], l[12], c[12];
+    tm_mtx(m, deg * 3.14159265f / 180.0f, 0.0f, 0.0f, 1.0f);
+    for (int r = 0; r < 3; r++)
+        for (int k = 0; k < 3; k++) m[r * 4 + k] *= 2.0f;
+    tm_mtx(l, 0.0f, 0.0f, 1.0f, 0.0f);
+    tp_mtx34_mul(m, l, c);
+    uint32_t w = tp_r32(sk + 0x14);
+    memcpy(tp_ptr(w), m, 48);
+    memcpy(tp_ptr(w + 0x30), c, 48);
+}
+static void test_pal_eval_overflow(void) {
+    tp_reset();
+    uint32_t sk = tp_skel(2, 0, 0.0f), res = tp_res(2);
+    static const float ib[12] = {6e11f, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    memcpy(tp_ptr(tp_r32(res + 0x70) + 0x2C), ib, sizeof ib);   /* bone 0's inverse bind: x scale 6e11 */
+    TPSub sub[2] = {{1, 1, {1}}, {1, 1, {0}}};   /* bone 1's palette first (in range at every alpha), then bone 0's */
+    uint32_t me = tp_mesh(res, 2, sub);
+    g_tpal[0] = tp_pal(sk, me, 0, 0, 0);
+    g_tpal[1] = tp_pal(sk, me, 0, 1, 0);
+    const TStep st[] = {S_PAL(0, 25), S_DRAW, S_PAL(1, 25), S_DRAW, S_END};
+    float w0[2 * 12], pm[12];
+    tp_ovf_pose(sk, -45.0f);   /* |W0 x ib| about 8.5e11 at both ends, 1.2e12 at alpha 0.5 */
+    CHECK(tp_frame(st) == 1);
+    tp_save_w(sk, w0);
+    tp_ovf_pose(sk, 45.0f);
+    CHECK(tp_ipal(sk, w0, 0, me, 1, 0, 0.5f, pm) == 1 && fabsf(pm[0]) > 1e12f);
+    uint64_t curr_top = tm_canonical(st);
+    CHECK(tp_frame(st) == 1);
+    TPRep r = TP_REPLAYS(curr_top, curr_top);
+    CHECK(tp_only(r.skin, INTERP_SKIN_SNAP_EVAL_NONFINITE, 1) && r.draws == 2 && r.patched == 0 && r.verbatim == 2);
+    TP_WHY(tp_sk(0, 0), INTERP_SKIN_LERPED, INTERP_SKIN_LERPED);   /* valid and paired: the evaluation snapped it */
+    for (int k = 0; k < g_tph_n; k++) CHECK(g_tph[k].nspan == 0);
+}
+
+/* ALBW_INTERP_SKIN=0: no palette patched at replay (the stream may hold tags anyway); back on, the same scene lerps */
+static void pal_kill_switch_replay_child(void) {
+    setenv("ALBW_INTERP", "1", 1);
+    setenv("ALBW_INTERP_SKIN", "0", 1);
+    interp_debug_cfg_reload();
+    CHECK(interp_skin_wanted() == 0);
+    tp_reset();
+    uint32_t sk = tp_skel(8, 0, 0.1f), res = tp_res(8);
+    TPSub sub[1] = {{1, 6, {0, 1, 2, 3, 4, 5}}};
+    uint32_t me = tp_mesh(res, 1, sub);
+    g_tpal[0] = tp_pal(sk, me, 0, 0, 0);
+    const TStep st[] = {S_PAL(0, 25), S_DRAW, S_END};
+    tp_pose(sk, 0.1f);
+    CHECK(tp_frame(st) == 1);
+    tp_pose(sk, 0.3f);
+    uint64_t curr_top = tm_canonical(st);
+    CHECK(tp_frame(st) == 1);
+    TPRep r = TP_REPLAYS(curr_top, curr_top);
+    CHECK(tp_only(r.skin, INTERP_SKIN_LERPED, 0) && r.draws == 0 && r.patched == 0);
+    for (int k = 0; k < g_tph_n; k++) CHECK(g_tph[k].nspan == 0);
+    setenv("ALBW_INTERP_SKIN", "1", 1);
+    interp_debug_cfg_reload();
+    CHECK(interp_skin_wanted() == 1);
+    float w0[8 * 12], p0[6 * 12];
+    tp_pose(sk, 0.1f);
+    CHECK(tp_frame(st) == 1);
+    tp_save_w(sk, w0);
+    tp_pose(sk, 0.3f);
+    CHECK(tp_ipal(sk, w0, 0, me, 0, 0, 0.5f, p0) == 6);
+    TStep want[8];
+    int n = 0;
+    tp_want(want, &n, 25, p0, 6);
+    want[n++] = (TStep)S_DRAW;
+    want[n++] = (TStep)S_END;
+    uint64_t want_top = tm_canonical(want);
+    CHECK(tp_frame(st) == 1);
+    r = TP_REPLAYS(want_top, curr_top);
+    CHECK(tp_only(r.skin, INTERP_SKIN_LERPED, 1) && r.patched == 1);
+}
+static void test_pal_kill_switch_replay(void) { run_child(pal_kill_switch_replay_child); }
+
+/* ALBW_INTERP_VERIFY: each paired replay rebuilds, from the alpha 0 evaluation, every current record with a validated twin
+   in the previous frame and compares it with the floats the previous frame drew (an alpha 0 record / pairing consistency
+   check). A corrupted previous snapshot fails it, and the verdict is FAIL */
+static void pal_verify_endpoint_child(void) {
+    interp_debug_set_producer_modes(1, -1, NULL);
+    tp_reset();
+    uint32_t sk = tp_skel(8, 0, 0.1f), res = tp_res(8), md = tp_model(0.5f);
+    TPSub sub[2] = {{1, 6, {0, 1, 2, 3, 4, 5}}, {2, 3, {1, 2, 3}}};
+    uint32_t me = tp_mesh(res, 2, sub);
+    g_tpal[0] = tp_pal(sk, me, md, 0, 0);
+    g_tpal[1] = tp_pal(sk, me, md, 1, 0);
+    const TStep st[] = {S_PAL(0, 25), S_DRAW, S_PAL(1, 25), S_DRAW, S_END};
+    InterpProducerStats s0, s1, s2, s3;
+    tp_pose(sk, 0.1f);
+    CHECK(tp_frame(st) == 1);
+    tp_pose(sk, 0.2f);
+    CHECK(tp_frame(st) == 1);
+    interp_producer_stats(&s0);
+    tp_replay();
+    interp_producer_stats(&s1);
+    CHECK(s1.skin_checked - s0.skin_checked == 2 && s1.skin_failed == s0.skin_failed);
+    InterpFallback why = INTERP_FB_NONE;
+    CHECK(run_b_at(1.0f, &why) == INTERP_REPLAYED);   /* alpha 1: not paired, nothing checked */
+    render_frame_end();
+    interp_producer_stats(&s2);
+    CHECK(s2.skin_checked == s1.skin_checked && s2.skin_failed == s1.skin_failed);
+    InterpProducerStats z;
+    memset(&z, 0, sizeof z);
+    z.identical = 1;
+    z.skin_checked = 2;
+    CHECK(!strcmp(interp_producer_verify_status(&z), "PASS"));
+    z.skin_failed = 1;
+    CHECK(!strcmp(interp_producer_verify_status(&z), "FAIL"));
+    char *buf = NULL;
+    size_t len = 0;
+    FILE *m = open_memstream(&buf, &len);
+    CHECK(m != NULL);
+    if (m) {
+        interp_producer_report(m);
+        fclose(m);
+        CHECK(buf && strstr(buf, " skin=") && strstr(buf, "verify-summary"));
+        free(buf);
+    }
+    /* the current frame (walked, valid) gets one world-matrix float of bone 1 changed, then becomes the previous frame */
+    InterpSkinSkelInfo si = tp_sk(0, 0);
+    CHECK(si.why == INTERP_SKIN_LERPED && si.w);
+    if (si.w) CHECK(interp_debug_skin_poke_w(0, 0, 12 + 3, si.w[12 + 3] + 0.001f));
+    tp_pose(sk, 0.3f);
+    CHECK(tp_frame(st) == 1);
+    tp_replay();
+    interp_producer_stats(&s3);
+    CHECK(s3.skin_checked - s2.skin_checked == 2 && s3.skin_failed - s2.skin_failed == 2);   /* both use bone 1 */
+    CHECK(!strcmp(interp_producer_verify_status(&s3), "FAIL"));
+}
+static void test_pal_verify_endpoint(void) { run_child(pal_verify_endpoint_child); }
+
+/* adjudication 2F.2 (Codex 5, 6): VERIFY compares a current record only with a twin the previous frame DREW (a palette
+   written and superseded before any draw is not what the previous picture showed), and a twin whose kind changed (the
+   same mesh, sub-mesh and register) fails instead of dropping out of the comparison */
+static void pal_verify_twin_child(void) {
+    interp_debug_set_producer_modes(1, -1, NULL);
+    tp_reset();
+    uint32_t sk = tp_skel(8, 0, 0.1f), res = tp_res(8), md = tp_model(0.5f);
+    TPSub sub[2] = {{1, 6, {0, 1, 2, 3, 4, 5}}, {1, 3, {1, 2, 3}}};
+    uint32_t me = tp_mesh(res, 2, sub);
+    g_tpal[0] = tp_pal(sk, me, md, 0, 0);
+    g_tpal[1] = tp_pal(sk, me, md, 1, 0);
+    const TStep pv[] = {S_PAL(0, 25), S_PAL(1, 25), S_DRAW, S_END};   /* sub-mesh 0's palette never drawn */
+    const TStep st[] = {S_PAL(0, 25), S_DRAW, S_PAL(1, 25), S_DRAW, S_END};
+    InterpProducerStats s0, s1;
+    tp_pose(sk, 0.1f);
+    CHECK(tp_frame(pv) == 1);
+    tp_pose(sk, 0.2f);
+    CHECK(tp_frame(st) == 1);
+    interp_producer_stats(&s0);
+    tp_replay();
+    interp_producer_stats(&s1);
+    CHECK(tp_rec(1, 0).claimed == 1 && tp_rec(1, 0).draws == 0 && tp_rec(0, 0).draws == 1);
+    CHECK(s1.skin_checked - s0.skin_checked == 1 && s1.skin_failed == s0.skin_failed);
+    /* sub-mesh 0 turns rigid (kind 2) between two frames: its twin fails */
+    uint32_t sm0 = tp_r32(me + 0x10);
+    tp_pose(sk, 0.3f);
+    CHECK(tp_frame(st) == 1);
+    *(uint8_t *)tp_ptr(sm0) = 2;
+    tp_pose(sk, 0.4f);
+    CHECK(tp_frame(st) == 1);
+    interp_producer_stats(&s0);
+    tp_replay();
+    interp_producer_stats(&s1);
+    CHECK(tp_rec(0, 0).status == INTERP_PALCAP_OK && tp_rec(0, 0).draws == 1 && tp_sk(0, 0).pair == INTERP_SKIN_LERPED);
+    CHECK(s1.skin_checked - s0.skin_checked == 2 && s1.skin_failed - s0.skin_failed == 1);
+    *(uint8_t *)tp_ptr(sm0) = 1;
+}
+static void test_pal_verify_twin(void) { run_child(pal_verify_twin_child); }
+
+static void test_palette_scope_replay(void) {
+    tp_map();
+    if (!g_tpm) return;
+    interp_reset();
+    render_frame_end();
+    test_pal_patch_paired();
+    test_pal_snap_whole();
+    test_pal_key_split();
+    test_pal_main_cut();
+    test_pal_cut_reason();
+    test_pal_eval_overflow();
+    test_pal_kill_switch_replay();   /* forks */
+    test_pal_verify_endpoint();      /* forks */
+    test_pal_verify_twin();          /* forks */
+    h3d_debug_set_game_range(0, 0);
+    g_tp_heap = NULL;
+    interp_reset();
+    render_frame_end();
+}
+
+static void test_palette_scope_walk(void) {
+    tp_map();
+    if (!g_tpm) return;
+    interp_reset();
+    render_frame_end();
+    test_pal_validate();
+    test_pal_mismatch_stale();
+    test_pal_overwritten();
+    test_pal_overwrite_model();
+    test_pal_vertl_overlap();
+    test_pal_list_null();
+    test_pal_bone_range_record();
+    test_pal_bone_range_mixed();
+    test_pal_orphans();
+    test_skel_identity_reuse();
+    test_skel_prev_invalid();
+    h3d_debug_set_game_range(0, 0);
+    g_tp_heap = NULL;
+    interp_reset();
+    render_frame_end();
+}
+
+static void test_palette_scope_capture(void) {
+    test_pal_tag_layout();
+    tp_map();
+    if (!g_tpm) return;
+    interp_reset();
+    render_frame_end();
+    test_pal_tags_inert();   /* forks */
+    test_pal_capture_kinds();
+    test_pal_bounds();
+    test_pal_budget();       /* forks (the 4 MiB arena) */
+    test_pal_identity_multi();
+    test_pal_kill_switch();  /* forks */
+    h3d_debug_set_game_range(0, 0);
+    g_tp_heap = NULL;
+    interp_reset();
+    render_frame_end();
+}
+
 static char g_cache_paths[2][128];
 static void ps_case(void (*fn)(void), const char *name);
 static void oversized_index_case(void);
@@ -7258,6 +9007,8 @@ static int run_suite(void) {
     test_present_alpha();
     test_present_failed_copy();
     test_present_alpha_env();
+    test_subframes();       /* forks */
+    test_subframes_verify_ignored();   /* forks */
     test_final_canon_read_fallback();
     test_final_pending_unpresented();
     test_final_abandon_hash_line();
@@ -7275,6 +9026,9 @@ static int run_suite(void) {
     test_cam_scope_c();     /* forks */
     test_scope_review();
     test_perf_alpha();      /* forks */
+    test_palette_scope_capture();   /* section 32 (forks) */
+    test_palette_scope_walk();      /* section 32, S3 */
+    test_palette_scope_replay();    /* section 32, S4 (forks) */
     test_perf();
     ps_case(oversized_index_case, "oversized indexed draw");   /* forks */
     ps_case(midraw_wrap_case, "stream wrap inside a draw");

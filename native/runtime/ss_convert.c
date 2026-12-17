@@ -555,12 +555,26 @@ static const uint8_t *old_code(const Conv *c, uint32_t start, uint32_t *size) {
  * moved by an address-sized amount (call / jump targets, absolute addresses, the GOT base offset
  * `add $imm, %ebx` and GOT-relative data offsets: they all shift with the layout). A same-size
  * change of an instruction or a small constant can pass; it keeps the frame layout, which is
- * what resuming needs. */
+ * what resuming needs. The size of the stack frame and the places in it are no addresses: a
+ * difference there is never explained away (frame_operand). */
 static uint32_t g_same_code_fail;   /* ALBW_SS_CONVERT_LOG: where the last failed same_code stopped */
+/* does byte i lie in the immediate of `sub / add $imm32, %esp` (81 EC / 81 C4), or in a disp32(%esp)
+ * (modrm mod 2 rm 4, SIB 24)? plat_end_frame's `sub $0x82c, %esp` became $0x83c in a build where its
+ * size had not changed: the state was resumed in the wrong frame (stack smashing detected) */
+static int frame_operand(const uint8_t *o, uint32_t i) {
+    for (uint32_t j = i >= 3 ? i - 3 : 0; j <= i; j++) {
+        if (j < 2) continue;
+        if (o[j - 2] == 0x81 && (o[j - 1] == 0xEC || o[j - 1] == 0xC4)) return 1;
+        if (o[j - 1] == 0x24 && (o[j - 2] & 0xC7) == 0x84) return 1;
+    }
+    return 0;
+}
+
 static int same_code(const Conv *c, const uint8_t *o, const uint8_t *n, uint32_t len) {
     (void)c;
     for (uint32_t i = 0; i < len; i++) {
         if (o[i] == n[i]) continue;
+        if (frame_operand(o, i)) { g_same_code_fail = i; return 0; }
         /* a 32-bit field (call rel32, a GOT offset, an address) that moved: of the 4-byte windows
          * holding byte i, take the one with the smallest difference - the window on the field itself.
          * The first plausible window could start a byte or two early (a shifted delta can look small

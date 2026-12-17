@@ -49,7 +49,7 @@ def main():
         err = (res.stderr or '').strip()
         sys.stderr.write('fallthrough_bin: %s failed (exit %d) on %s%s\n' % (
             objdump, res.returncode, binary, ': ' + err if err else ''))
-        return 1
+        return 2   # the check did not run (1: it found functions without a return)
     dis = res.stdout
     fn = last = None
     hits = []

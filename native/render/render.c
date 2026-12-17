@@ -6154,6 +6154,14 @@ typedef struct {
 } RRState;
 typedef struct { float vsf[RENDER_VS_FLOATS * 4]; uint32_t vsb; } RRVsf;
 
+/* the variant cur_program built the draw's program from (interp.h; the palette scope's vertex-light test) */
+int render_cap_state_variant(const void *state_blk) {
+    int32_t v;
+    memcpy(&v, (const uint8_t *)state_blk + offsetof(RRState, prog_variant), sizeof v);
+    return v >= 0 && v < RENDER_PROG_VARIANTS ? v : 0;
+}
+size_t render_cap_state_size(void) { return sizeof(RRState); }
+
 static void rcap_state(RRState *st) {
     memset(st, 0, sizeof *st);
     memcpy(st->vp, R.vp, sizeof st->vp);

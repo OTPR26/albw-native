@@ -577,9 +577,7 @@ typedef struct {
 
 static UiOsdToast g_osd_toasts[UI_OSD_MAX];
 static int g_osd_count;
-static float g_osd_fps_val;
-static uint64_t g_osd_fps_t0;
-static int g_osd_fps_frames;
+static PaceRate g_osd_rate;   /* the FPS pill: game frames and pictures presented a second (pacing.h) */
 
 static UI_DRAW_NOINLINE void ui_osd_toast(const char *label, const char *value, int kind, int duration_ms) {
     if (!label) label = "";
@@ -636,43 +634,41 @@ static UI_DRAW_NOINLINE void ui_osd_draw(const Layout *l) {
                      !layout_separate_visible(&g_layout_cfg, SCREEN_TOP);
     if (!is_primary) return;
 
+    /* every picture presented counts once (frame_rate 120: the in-between one and the canonical one); game frames only
+       in the first composite of a tick (g_comp_repeat: the second one), so the pill reads "60.0 FPS | 120 Hz" */
     uint64_t now = plat_ticks_ns();
-    g_osd_fps_frames++;
-    if (!g_osd_fps_t0) g_osd_fps_t0 = now;
-    if (now - g_osd_fps_t0 >= 500000000ull) {
-        uint64_t dt = now - g_osd_fps_t0;
-        g_osd_fps_val = (float)((double)g_osd_fps_frames * 1e9 / (double)(dt ? dt : 1));
-        g_osd_fps_t0 = now;
-        g_osd_fps_frames = 0;
-    }
+    pace_rate_note(&g_osd_rate, now, g_comp_repeat);
+    /* once per tick: frame_rate 120's second composite (g_comp_repeat) draws what the first one read and kept */
+    if (!g_comp_repeat) {
 
-    /* Check save-state notification from savestate.c */
-    static uint32_t last_ss_seq;
-    static char last_ss_note[240];
-    if (albw_ss_note) {
-        uint32_t seq = albw_ss_note_seq();
-        const char *note = albw_ss_note();
-        if (note && ((seq != 0 && seq != last_ss_seq) || (seq == 0 && strcmp(note, last_ss_note) != 0))) {
-            last_ss_seq = seq;
-            snprintf(last_ss_note, sizeof last_ss_note, "%s", note);
-            if (note[0]) {
-                int is_err = ui_strcasestr(note, "cannot") || ui_strcasestr(note, "fail") ||
-                             ui_strcasestr(note, "error") || ui_strcasestr(note, "unavailable") ||
-                             ui_strcasestr(note, "no ");
-                ui_osd_toast("Save State", note, is_err ? 2 : 1, 2200);
+        /* Check save-state notification from savestate.c */
+        static uint32_t last_ss_seq;
+        static char last_ss_note[240];
+        if (albw_ss_note) {
+            uint32_t seq = albw_ss_note_seq();
+            const char *note = albw_ss_note();
+            if (note && ((seq != 0 && seq != last_ss_seq) || (seq == 0 && strcmp(note, last_ss_note) != 0))) {
+                last_ss_seq = seq;
+                snprintf(last_ss_note, sizeof last_ss_note, "%s", note);
+                if (note[0]) {
+                    int is_err = ui_strcasestr(note, "cannot") || ui_strcasestr(note, "fail") ||
+                                 ui_strcasestr(note, "error") || ui_strcasestr(note, "unavailable") ||
+                                 ui_strcasestr(note, "no ");
+                    ui_osd_toast("Save State", note, is_err ? 2 : 1, 2200);
+                }
             }
         }
-    }
 
-    /* Prune expired toasts */
-    int live = 0;
-    for (int i = 0; i < g_osd_count; i++) {
-        if (now < g_osd_toasts[i].expire_ns) {
-            if (live != i) g_osd_toasts[live] = g_osd_toasts[i];
-            live++;
+        /* Prune expired toasts */
+        int live = 0;
+        for (int i = 0; i < g_osd_count; i++) {
+            if (now < g_osd_toasts[i].expire_ns) {
+                if (live != i) g_osd_toasts[live] = g_osd_toasts[i];
+                live++;
+            }
         }
+        g_osd_count = live;
     }
-    g_osd_count = live;
 
     int show_fps = (g_layout_cfg.fps_mode == LAYOUT_FPS_OVERLAY);
     int show_zoom = (g_zoom_preview_active != 0);
@@ -688,10 +684,10 @@ static UI_DRAW_NOINLINE void ui_osd_draw(const Layout *l) {
 
     /* Corner FPS pill (top-right, tabular digits, color-coded) */
     if (show_fps) {
-        char fbuf[32];
-        snprintf(fbuf, sizeof fbuf, "%.1f FPS", g_osd_fps_val);
-        UiCol fcol = g_osd_fps_val >= 57.0f ? UI_COL_EMERALD :
-                     (g_osd_fps_val >= 45.0f ? UI_COL_GOLD : UI_COL_CRIMSON);
+        char fbuf[40];
+        float fps = g_osd_rate.tick_hz;
+        pace_rate_label(fbuf, sizeof fbuf, &g_osd_rate, g_sub.active);   /* frame_rate 120: "| 120 Hz" (60 while lost) */
+        UiCol fcol = fps >= 57.0f ? UI_COL_EMERALD : (fps >= 45.0f ? UI_COL_GOLD : UI_COL_CRIMSON);
         float tw = ui_text_width(fbuf, px);
         float pw = tw + 22.0f * dp;
         float ph = 26.0f * dp;

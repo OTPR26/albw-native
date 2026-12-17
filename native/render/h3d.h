@@ -16,6 +16,7 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "render.h"
 
@@ -40,10 +41,63 @@ enum {
                         ops right before it wrote. H3D_TAG_MODEL (registers unit .. unit + 2): the world matrix of
                         its owner a (game address: the model instance; 002C3870: its render object), which draws
                         resource b (the ResModel).
+                        H3D_TAG_PALETTE (always post-write, registers unit .. unit + 3 nb - 1): the bone palette
+                        005683D0 / 00568224 just wrote (h3d_pal_tag_pack below).
                         A static identity only (equal tags share one op-pool entry); recorded by sdk/h3d.c only while
-                        interp_tags_wanted() */
+                        interp_tags_wanted() (palette tags: interp_skin_tags_wanted()) */
 };
-enum { H3D_TAG_MODEL = 1, H3D_TAG_SCOPE = 0x7F, H3D_TAG_POST = 0x80 };
+enum { H3D_TAG_MODEL = 1, H3D_TAG_PALETTE = 2, H3D_TAG_SCOPE = 0x7F, H3D_TAG_POST = 0x80 };
+
+/* Frame interpolation, skinned-palette scope (Wave 2F.2; render/interp.h). The tag sdk/h3d.c records right after a
+ * palette write, one layout for sdk/h3d.c, render/h3d.c and the tests:
+ *   flags      H3D_TAG_PALETTE | H3D_TAG_POST
+ *   unit       the palette's start register (UnivReg location byte +2)
+ *   u.ext.a    skeleton instance (game address)
+ *   u.ext.b    ResMesh (game address)
+ *   u.ext.c    idx & 0xFFFF | nb << 16 | (kind & 3) << 21 | path << 23 | ver << 24
+ *              idx: the sub-mesh index (path 0, 005683D0) or the cull bone (path 1, 00568224: kind 0, nb 1);
+ *              nb: the matrices written (1 .. 20); ver: H3D_PAL_TAG_VER
+ *   u.ext.f[0] the model instance's address as u32 bits (0: unknown - no virtual root, no model identity check)
+ * Static identity only: equal tags share one op-pool entry, one per (skeleton, mesh, sub-mesh, model, register). */
+#define H3D_PAL_TAG_VER 1u
+typedef struct {
+    uint32_t skel, mesh, model;
+    uint16_t idx;
+    uint8_t start, nb, kind, path, ver;
+} H3dPalTag;
+static inline void h3d_pal_tag_pack(ROp *op, int start, uint32_t skel, uint32_t mesh, uint32_t model, unsigned idx,
+                                    unsigned nb, unsigned kind, unsigned path) {
+    memset(op, 0, sizeof *op);   /* zeroed padding: identical tags share one pool entry */
+    op->type = (uint16_t)ROP_EXT;
+    op->flags = H3D_TAG_PALETTE | H3D_TAG_POST;
+    op->unit = (uint8_t)start;
+    op->u.ext.kind = H3D_INTERP_TAG;
+    op->u.ext.a = skel;
+    op->u.ext.b = mesh;
+    op->u.ext.c = (idx & 0xFFFFu) | (nb & 0x1Fu) << 16 | (kind & 3u) << 21 | (path & 1u) << 23 | H3D_PAL_TAG_VER << 24;
+    memcpy(&op->u.ext.f[0], &model, sizeof model);
+}
+/* 1: op is a palette tag of this layout version (filled in), 0: anything else */
+static inline int h3d_pal_tag_unpack(const ROp *op, H3dPalTag *t) {
+    if (op->type != ROP_EXT || op->u.ext.kind != H3D_INTERP_TAG || (op->flags & H3D_TAG_SCOPE) != H3D_TAG_PALETTE ||
+        !(op->flags & H3D_TAG_POST) || op->u.ext.c >> 24 != H3D_PAL_TAG_VER)
+        return 0;
+    uint32_t c = op->u.ext.c;
+    t->skel = op->u.ext.a;
+    t->mesh = op->u.ext.b;
+    memcpy(&t->model, &op->u.ext.f[0], sizeof t->model);
+    t->idx = (uint16_t)(c & 0xFFFFu);
+    t->nb = (uint8_t)(c >> 16 & 0x1Fu);
+    t->kind = (uint8_t)(c >> 21 & 3u);
+    t->path = (uint8_t)(c >> 23 & 1u);
+    t->ver = (uint8_t)(c >> 24);
+    t->start = op->unit;
+    return 1;
+}
+#ifdef ALBW_TEST_HOOKS
+/* the palette capture's readable game memory [lo, hi) besides the committed heap / device ranges (0, 0: none) */
+void h3d_debug_set_game_range(uintptr_t lo, uintptr_t hi);
+#endif
 
 /* DefaultShader variant number = skin | light << 3 | program << 5 */
 enum { H3D_SKIN_ANY = 0, H3D_SKIN_RS = 1, H3D_SKIN_SS = 2, H3D_SKIN_S2 = 3, H3D_SKIN_U2 = 4 };

@@ -21,7 +21,9 @@
  *           (.cxi), must be decrypted (checked via the plaintext IVFC magic).
  * Save dir: env ALBW_SAVE_DIR (default $HOME/.local/share/albw-port/save):
  *             savedata/             archive 0x4 (SaveData) - the game's "Save_%d.bin" files etc.
- *             savedata.format       format info written by FormatSaveData; absent = not formatted
+ *             savedata.format       format info written by FormatSaveData; absent = not formatted, unless
+ *                                   savedata/ holds saves (then it is written again, never a reset)
+ *             backup/               copies of the saves (save_guard.h)
  *             extdata/<hi>_<lo>/    archive 0x6 (ExtSaveData), created on open
  *             sharedext/<hi>_<lo>/  archive 0x7 (SharedExtSaveData, e.g. f000000b gamecoin.dat)
  *             sdmc/                 archive 0x9 (SDMC)
@@ -1082,7 +1084,8 @@ const char *albw_save_root(void) {
 }
 
 static int rm_entry(const char *p, const struct stat *st, int flag, struct FTW *ftw) {
-    (void)st; (void)flag; (void)ftw;
+    (void)st; (void)flag;
+    if (ftw->level == 0) return 0;   /* dir itself stays (Windows' remove() refuses a folder: the format then failed) */
     return remove(p);
 }
 
@@ -1092,6 +1095,44 @@ static int wipe_dir(const char *dir) {
     if (lstat(dir, &st) == 0 && nftw(dir, rm_entry, 16, FTW_DEPTH | FTW_PHYS) != 0)
         return -1;
     return mkdir_p(dir);
+}
+
+/* The parameters the game formats with (003C7C84: 4 files, 1 folder, duplicated) */
+static int write_format_record(const char *fmt, uint32_t block_size, uint32_t dirs, uint32_t files,
+                               uint32_t dir_buckets, uint32_t file_buckets, uint32_t duplicate) {
+    FILE *f = fopen(fmt, "w");
+    if (!f) return -1;
+    int bad = fprintf(f, "block_size %u\ndirs %u\nfiles %u\ndir_buckets %u\nfile_buckets %u\nduplicate %u\n",
+                      block_size, dirs, files, dir_buckets, file_buckets, duplicate) < 0;
+    if (!bad) bad = fflush(f) != 0 || fsync(fileno(f)) != 0;
+    return fclose(f) != 0 || bad ? -1 : 0;
+}
+static int format_record_ok(const char *fmt) {
+    unsigned v[6];
+    FILE *f = fopen(fmt, "r");   /* not stat(): the 32-bit one fails on a file system with large inode numbers */
+    if (!f) return 0;
+    int n = fscanf(f, "block_size %u dirs %u files %u dir_buckets %u file_buckets %u duplicate %u",
+                   &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]);
+    fclose(f);
+    return n == 6;
+}
+
+#include "save_guard.h"
+/* fs_lock held. Once per run, before the game looks at its save data: back the saves up, repair a damaged one, and
+ * write a lost format record again. Without this the game resets every save (GitHub #139). */
+static void saves_ready_locked(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    const char *root = save_root_locked();
+    char msg[PATH_MAX + 128], fmt[PATH_MAX];
+    int n = sg_start(root, msg, sizeof msg);
+    if (n < 0)
+        runtime_fatal("fs: %s. Close any program that uses it (a sync or backup tool) and start again. Your saves were not changed.", msg);
+    if (!n || snprintf(fmt, sizeof fmt, "%s/savedata.format", root) >= (int)sizeof fmt || format_record_ok(fmt)) return;
+    fs_warn("%s is missing or damaged: written again, the saves are kept", fmt);
+    if (write_format_record(fmt, 512, 1, 4, 3, 5, 1))
+        runtime_fatal("fs: cannot write '%s' (%s). Your saves were not changed.", fmt, strerror(errno));
 }
 
 /* Convert a LowPath (ASCII or UTF-16, game memory) to a safe relative host path in out.
@@ -1212,9 +1253,9 @@ static int32_t arch_host_dir_locked(uint32_t id, uint32_t ptype, const void *pat
         r = snprintf(dir, cap, "%s/savedata", root);
         if (for_open) {
             char fmt[PATH_MAX];
-            struct stat st;
+            saves_ready_locked();
             snprintf(fmt, sizeof fmt, "%s/savedata.format", root);
-            if (stat(fmt, &st) != 0)
+            if (!format_record_ok(fmt))
                 return RES_NOT_FORMATTED;
         }
         break;
@@ -1589,7 +1630,8 @@ int32_t func_003C97C4(const uint32_t *session, uint32_t pad, uint32_t archive_lo
  *        const void *in, u32 in_size, void *out, u32 out_size)
  * asm: cmd[1..3] = r2,r3,stack0; cmd[4] = stack2, cmd[5] = stack4; cmd[7] = stack1 (read buffer),
  *      cmd[9] = stack3 (write buffer).  Caller 003C7C28 uses action 0 = CommitSaveData.
- * Native: writes go straight to the host files, so commit only flushes them.  Confidence: high
+ * Native: writes go straight to the host files, which the game has closed by now: commit puts them on the
+ * disk and copies a complete set to backup/latest (save_guard.h).  Confidence: high
  * (signature), medium (semantics: no transactional rollback). */
 int32_t func_003C98E4(const uint32_t *session, uint32_t pad, uint32_t archive_lo,
                       uint32_t archive_hi, uint32_t action, const void *in, uint32_t in_size,
@@ -1601,7 +1643,16 @@ int32_t func_003C98E4(const uint32_t *session, uint32_t pad, uint32_t archive_lo
             if (handles[i].kind == H_HOST && !handles[i].closed && handles[i].writable)
                 fdatasync(handles[i].fd);
     }
+    char root[PATH_MAX] = "";
+    if (a >= 0 && action == 0 && archives[a].id == ARCHIVE_SAVE_DATA)
+        snprintf(root, sizeof root, "%s", save_root_locked());
     pthread_mutex_unlock(&fs_lock);
+    if (root[0]) {   /* outside fs_lock: a slow disk must not hold up the game's other reads */
+        static pthread_mutex_t commit_lock = PTHREAD_MUTEX_INITIALIZER;
+        pthread_mutex_lock(&commit_lock);
+        sg_commit(root);
+        pthread_mutex_unlock(&commit_lock);
+    }
     fs_log("ControlArchive 0x%08x action=%u", archive_lo, action);
     if (a < 0)
         return RES_INVALID_HANDLE;
@@ -1629,19 +1680,14 @@ int32_t func_003C9950(const uint32_t *session, uint32_t archive_id, uint32_t pat
     int32_t r = arch_host_dir_locked(archive_id, path_type, path, path_size, dir, sizeof dir, 0);
     if (r == RES_OK) {
         snprintf(fmt, sizeof fmt, "%s/savedata.format", save_root_locked());
+        if (sg_before_format(save_root_locked()))
+            runtime_fatal("fs: the game wants to reset its save data, but the saves in '%s' cannot be copied to a backup first (%s). Your saves were not changed.", dir, strerror(errno));
         unlink(fmt);
         if (wipe_dir(dir) != 0) {
             fs_warn("cannot reset %s: %s", dir, strerror(errno));
             r = RES_OUT_OF_RESOURCE;
         } else {
-            FILE *f = fopen(fmt, "w");
-            if (!f || fprintf(f, "block_size %u\ndirs %u\nfiles %u\ndir_buckets %u\n"
-                                 "file_buckets %u\nduplicate %u\n",
-                              block_size, dirs, files, dir_buckets, file_buckets,
-                              duplicate & 0xFF) < 0) {
-                r = RES_OUT_OF_RESOURCE;
-            }
-            if (f && fclose(f) != 0)
+            if (write_format_record(fmt, block_size, dirs, files, dir_buckets, file_buckets, duplicate & 0xFF))
                 r = RES_OUT_OF_RESOURCE;
         }
     }
@@ -1666,6 +1712,7 @@ int32_t func_003C97F4(const uint32_t *session, uint32_t *total_size, uint32_t *d
     unsigned bs = 0, d = 0, f = 0, db = 0, fb = 0, dup = 0;
     int32_t r = RES_NOT_FORMATTED;
     pthread_mutex_lock(&fs_lock);
+    saves_ready_locked();
     char fmt[PATH_MAX];
     snprintf(fmt, sizeof fmt, "%s/savedata.format", save_root_locked());
     FILE *fp = fopen(fmt, "r");

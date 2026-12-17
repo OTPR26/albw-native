@@ -123,6 +123,21 @@ echo "== $nfb fallback libraries (used only where the system lacks them)"
 cp packaging/appimage/AppRun $APPDIR/AppRun
 cp packaging/appimage/albw-update.sh $APPDIR/albw-update.sh   # sourced by AppRun: update check and one-click update
 [[ -f VERSION ]] && cp VERSION $APPDIR/VERSION
+bash packaging/copy_licenses.sh $APPDIR/usr/share/licenses/albw-native
+# the bundled system libraries: their packages' copyright files (Debian / Ubuntu: the release container)
+if command -v dpkg >/dev/null; then
+    SYSLIC=$APPDIR/usr/share/licenses/albw-native/system-libraries
+    mkdir -p $SYSLIC
+    for f in $APPDIR/usr/lib/*.so* $FB/*.so*; do
+        for pkg in $(dpkg -S "*/$(basename "$f")" 2>/dev/null | sed 's/:.*//' | sort -u); do
+            if [[ -f /usr/share/doc/$pkg/copyright ]]; then cp -L /usr/share/doc/$pkg/copyright $SYSLIC/$pkg.txt; fi
+        done
+    done
+    for l in LGPL-2 LGPL-2.1 GPL-2 Apache-2.0; do   # texts the copyright files refer to
+        if [[ -f /usr/share/common-licenses/$l ]]; then cp -L /usr/share/common-licenses/$l $SYSLIC/; fi
+    done
+    echo "== $(ls $SYSLIC | wc -l) licence files of bundled system libraries"
+fi
 cp packaging/recomplauncher.json $APPDIR/recomplauncher.json   # RecompLauncher reads it at the AppDir root (issue 20)
 chmod +x $APPDIR/AppRun
 cp packaging/appimage/albw-port.desktop $APPDIR/albw-port.desktop

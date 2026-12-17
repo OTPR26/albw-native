@@ -191,7 +191,8 @@ for o in open(objs_txt).read().split():
 native = set(open(native_defs).read().split())
 cands -= native
 # defining object of each weak func_X
-nm = subprocess.run(['llvm-nm', '-A', '--defined-only', '@' + objs_txt], capture_output=True, text=True).stdout
+# (a failed listing fails: tools/link.sh caches what this run writes)
+nm = subprocess.run(['llvm-nm', '-A', '--defined-only', '@' + objs_txt], capture_output=True, text=True, check=True).stdout
 owner = {}
 for line in nm.splitlines():
     m = re.match(r'^(.*\.o): [0-9a-f]+ ([WT]) (func_[0-9A-F]{8})$', line)

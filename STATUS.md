@@ -1,12 +1,13 @@
 # Where the port stands
 
-Last updated 2026-12-12 (release **v0.6.1**). Details of every fix:
+Last updated 2026-12-15 (release **v0.6.2**). Details of every fix:
 [native/BOOT_LOG.md](native/BOOT_LOG.md).
 
 ## Releases
 
 | Version | Date | Downloads | Notes |
 |---|---|---|---|
+| [v0.6.2](https://github.com/spacestate1/albw-native/releases/tag/v0.6.2) | 2026-12-15 | Linux AppImage, Windows zip, Android APK (32-bit) | **Save states from v0.6.1 may not load.** **Saves are protected** (issue #139, PR #160): automatic backups in `save/backup/`, and one damaged file no longer resets all saves; **Arabic** as a game language, **controller menus with the game's own cursor** and the **quick item strip** on ZL / ZR (PR #133, follow-ups PR #144); single-screen: **Start opens Items**, Select the Pause menu, `Esc > Screens > Open Items with` (PR #160); a save state with a different stack frame is refused instead of crashing (PR #160); renderer and save-state bounds fixes (PR #140); decomp return-value fixes (PR #149); frame interpolation groundwork, off by default (PRs #103, #104, #136, #147, #148, #153, #154); license GPL-2.0-or-later (PR #143), license texts in every package (233) |
 | [v0.6.1](https://github.com/spacestate1/albw-native/releases/tag/v0.6.1) | 2026-12-12 | Linux AppImage, Windows zip (experimental), Android APK (experimental, 32-bit) | **Friendlier update flow**: a dismissible 12 s notice, Remind me later / Skip this version, a background check on every launch, and one-click updates on Windows and the Linux AppImage (PR #115); **Android speed-up**: busy scenes hold 59–60 fps on a Pixel 6 instead of 30–48 (persistent-mapped vertex streaming, late frames shown at once; PR #126, with its review fixes in PR #130); **Yuga Ganon visible as a wall painting** in the final battle (PR #116); **banding on rupees, weather vanes and water fixed** (fragment-lighting LUT sign, PR #112); single-screen controller: dungeon map floor arrows (issue #67), Hyrule/Lorule map switch (issue #72) and two-floor dungeon maps (issue #92) (PR #127); texture-pack start-up log (issue #121); `perf:` frame-time summary in albw.log (PR #114); pinned LLVM 23 and release tooling (PRs #109, #111, #128) (232) |
 | [v0.5.0](https://github.com/spacestate1/albw-native/releases/tag/v0.5.0) | 2026-12-11 | Linux AppImage, Windows zip (experimental) | **Breaks save-state compatibility with v0.4.x** (refreshed decomp snapshot & render-then-present; cross-build save states now best-effort, PR #96); **final post-boss cutscene crash fixed** (issue #69, PR #89); **room-transition crackle fixed** (NaN voice volume, PR #107); **Mother Maiamai stays visible during upgrades** & 51 NPC walk-enter handlers (PR #94); **cursor auto-hide on controller input** (issue #84) & **L3 opens/closes the pause menu** (PR #86); render-then-present at 60 Hz (`ALBW_RENDER_EARLY`, PR #96) and frame interpolation Phase 0 groundwork (PRs #95, #97); decomp refresh to albw-decomp-ai 10a229df with dungeon crash & Ice Hinox freeze fixes (PRs #90, #93, #105); save-state alias sizing (issue #79, PR #88) and `003AB344` fix (PR #87) (229) |
 | [v0.4.1](https://github.com/spacestate1/albw-native/releases/tag/v0.4.1) | 2026-12-08 | Linux AppImage, Windows zip (experimental) | Linux launch hotfix (PR #83): **Wayland desktops start again**, with the AppImage's SDL3 carrying its Wayland backend and an automatic fallback to X11 that works (issue #81); **Steam Deck / Steam Desktop Mode crash at start** (Steam overlay vs exported GL pointers, issue #82) (227) |
@@ -67,7 +68,7 @@ differing functions and every address in `native/`).
   3.3. Save states do not transfer between Linux and Windows builds; in-game saves do.
 - **ARM Linux (32-bit `armhf`, AYN Thor):** Source build and bundle (`tools/make_armhf_bundle.sh`),
   including gamescope DRM-lease bottom-panel support on the Thor.
-- **Android (32-bit `armeabi-v7a`, experimental):** Source build (`packaging/android/build_apk.sh`);
+- **Android (32-bit `armeabi-v7a`):** Source build (`packaging/android/build_apk.sh`);
   prebuilt APK again since v0.6.1 (none in v0.3.0–v0.5.0).
 
 ## What works
@@ -94,10 +95,11 @@ differing functions and every address in `native/`).
   and RomFS loose-file overrides.
 - **Single-screen mode (`F9`):** Equipped item icons on top screen
   (`Esc > Screens > Corner X/Y/B HUD items`), file select / cutscene handling, `Tab` / right-stick
-  click flip, D-pad + A bottom-screen cursor (including Irene's bell with HD texture packs), and
-  Start/Select non-overlap.
-- **Language:** `Esc > File > Language` (or `language` in `layout.cfg`, or `ALBW_LANGUAGE`),
-  defaulting to the system locale (EN / FR / DE / IT / ES).
+  click bottom menu with the game's own cursor, quick item strip on ZL / ZR, Start opens Items
+  (`Esc > Screens > Open Items with`) and Select the Pause menu.
+- **Saves:** automatic backups in `save/backup/` and repair of a damaged file (since v0.6.2).
+- **Language:** `Esc > File > Game language` (or `language` in `layout.cfg`, or `ALBW_LANGUAGE`),
+  defaulting to the system locale (EN / FR / DE / IT / ES), plus Arabic.
 
 ## Windows loader notes
 
@@ -134,7 +136,7 @@ memory budget for the full 4K pack.
 
 ## Open issues
 
-See [ISSUES_TRIAGE.md](ISSUES_TRIAGE.md) for the full GitHub issue table. Active bugs as of v0.6.1:
+See [ISSUES_TRIAGE.md](ISSUES_TRIAGE.md) for the full GitHub issue table. Active bugs as of v0.6.2:
 
 | Ref | Issue | Notes |
 |---|---|---|

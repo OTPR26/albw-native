@@ -408,7 +408,29 @@ static void test_unaligned_syms(void) {
 }
 #endif
 
+#if UINTPTR_MAX == 0xFFFFFFFFu
+/* code of the same size whose stack frame differs: never "the same but for addresses" */
+static void test_frame_operands(void) {
+    static const uint8_t sub_esp[] = {0x55, 0x53, 0x81, 0xEC, 0x2C, 0x08, 0, 0, 0xE8, 1, 2, 3, 0, 0x90, 0x90, 0x90};
+    static const uint8_t disp[] = {0x55, 0x90, 0x89, 0x84, 0x24, 0x28, 0x08, 0, 0, 0xE8, 1, 2, 3, 0, 0x90, 0x90};
+    uint8_t n[16];
+    memcpy(n, sub_esp, 16); n[4] = 0x3C;
+    CHECK_EQ(same_code(NULL, sub_esp, n, 16), 0, "sub $0x82c -> $0x83c, %esp");
+    memcpy(n, sub_esp, 16); n[5] = 0x09;
+    CHECK_EQ(same_code(NULL, sub_esp, n, 16), 0, "sub $0x82c -> $0x92c, %esp");
+    memcpy(n, disp, 16); n[5] = 0x38;
+    CHECK_EQ(same_code(NULL, disp, n, 16), 0, "0x828(%esp) -> 0x838(%esp)");
+    memcpy(n, disp, 16); n[10] = 0x55;
+    CHECK_EQ(same_code(NULL, disp, n, 16), 1, "a call target moved");
+    memcpy(n, sub_esp, 16); n[9] = 0x55;
+    CHECK_EQ(same_code(NULL, sub_esp, n, 16), 1, "a call target moved");
+}
+#endif
+
 int main(void) {
+#if UINTPTR_MAX == 0xFFFFFFFFu
+    test_frame_operands();
+#endif
     test_tables(0);
     test_tables(1);
 #if UINTPTR_MAX == 0xFFFFFFFFu

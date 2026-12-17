@@ -325,6 +325,30 @@ InterpResult interp_skel_prepare_ex(const InterpSkel *s, InterpBone *bones, Inte
 InterpResult interp_skel_eval_ex(const InterpSkel *s, const InterpBone *bones, const InterpSkelInfo *info,
                                  float alpha, float *out);
 
+/* ---- skinned bone palette (§6.1 item 3, Wave 2F.2) ----
+ * One sub-mesh's palette exactly as func_005683D0 (sdk/h3d.c) builds it from a skeleton's world matrices w (nbones
+ * mtx34, bone b at w + 12 b), bones[] the sub-mesh's palette bone indices, kind its skinning byte:
+ *   !(kind & 3)   one matrix, w[bones[0]] (nb must still be >= 1; the game writes 1 whatever its bone count)
+ *   kind & 1      smooth: nb matrices w[bones[i]] * inv_bind[i] (interp_mtx34_mul, the game's mtx34_mul term order:
+ *                 bit-exact under -ffp-contract=off, which the palette scope's validation relies on)
+ *   otherwise     rigid: nb matrices w[bones[i]]
+ * inv_bind holds nb inverse-bind mtx34 in palette order (entry i at inv_bind + 12 i, i.e. the ResModel's bone
+ * bones[i] at +0x70 + bones[i] * 0x64 + 0x2C, copied), NULL when the kind is not smooth. 00568224's single rigid
+ * matrix (the cull bone) is kind 0 with nb 1. Out receives 12 floats per matrix, the register layout (3 per bone).
+ * Returns the number of matrices written (1 .. INTERP_PALETTE_MAX), or
+ *   INTERP_PAL_REFUSED    nb < 1 or > INTERP_PALETTE_MAX (the game caps at 20; a capture never records more), a
+ *                         palette bone >= nbones (the game reads past the array: nothing to rebuild), nbones < 1,
+ *                         a NULL pointer, or a smooth kind without inv_bind;
+ *   INTERP_PAL_NONFINITE  some output float is NaN / inf or above the 1e12 range (the INTERP_CUT_NONFINITE policy):
+ *                         a finite, in-range interpolated skeleton can still give an overflowing product with a
+ *                         large inverse bind, so the caller must not show this palette.
+ * On either failure out is not written (the palette is built in a local buffer and copied only when valid). */
+#define INTERP_PALETTE_MAX   20
+#define INTERP_PAL_REFUSED   (-1)
+#define INTERP_PAL_NONFINITE (-2)
+int interp_skin_palette(int kind, int nb, const uint16_t *bones, const float *inv_bind, const float *w, int nbones,
+                        float *out);
+
 /* ---- world-recovered fragment lights (§6.2.5) ----
  * v0 / v1 = the orthonormal producing ViewMtx of prev / curr, pv0 / pv1 the captured view-space
  * values, view_a = the pass's interpolated view at alpha (interp_view). The value is taken to world

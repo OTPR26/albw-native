@@ -58,6 +58,7 @@ __attribute__((weak)) int albw_neighbour_draw(uint32_t a) { (void)a; return 0; }
 #include "../platform/platform.h"
 #include "fraglight.h"
 #include "interp.h"
+#include "interp_math.h"   /* INTERP_PALETTE_MAX (skinned-palette capture) */
 
 const char RENDER_VS_H3D[] =
     "layout(location = 0) in vec4 v0; layout(location = 1) in vec4 v1; layout(location = 2) in vec4 v2;\n"
@@ -1343,6 +1344,120 @@ static void draw(const ROp *op) {
     snap_maybe();
 }
 
+/* ---------------------------------------------------------------- skinned-palette capture (Wave 2F.2)
+ * A palette tag (h3d.h H3D_TAG_PALETTE) executed inside a capture: the skeleton, model, mesh, sub-mesh and inverse binds
+ * it names are read from game memory and handed to interp_skin_capture (render/interp.h). Every read is range-checked
+ * first against the readable game memory NOW: the committed prefixes of the heap and device memory
+ * (albw_mem_ss_region, sdk/memory.c), never the 64 MiB reservations (their uncommitted tails are PROT_NONE). A stale
+ * sub-list re-CALLed from an older Draw can name a freed actor whose garbage fields point anywhere: any failure reads
+ * nothing further and only refuses the record (INTERP_PALCAP_*). Nothing of the renderer's state is touched. */
+/* sdk/memory.c's committed heap (0) / device (1) ranges; this weak default (the render tests link without it): none */
+__attribute__((weak)) int albw_mem_ss_region(int i, uint8_t **base, uint32_t *committed) {
+    (void)i;
+    *base = NULL;
+    *committed = 0;
+    return -1;
+}
+typedef struct { uint64_t lo[3], hi[3]; int n; } H3dGameRanges;
+#ifdef ALBW_TEST_HOOKS
+static uintptr_t g_dbg_game_lo, g_dbg_game_hi;
+void h3d_debug_set_game_range(uintptr_t lo, uintptr_t hi) { g_dbg_game_lo = lo; g_dbg_game_hi = hi; }
+#endif
+static void h3d_game_ranges(H3dGameRanges *g) {
+    g->n = 0;
+    for (int r = 0; r < 2; r++) {
+        uint8_t *base = NULL;
+        uint32_t committed = 0;
+        if (albw_mem_ss_region(r, &base, &committed) != 0 || !base || !committed) continue;
+        g->lo[g->n] = (uint64_t)(uintptr_t)base;
+        g->hi[g->n] = (uint64_t)(uintptr_t)base + committed;
+        g->n++;
+    }
+#ifdef ALBW_TEST_HOOKS
+    if (g_dbg_game_hi > g_dbg_game_lo) {
+        g->lo[g->n] = g_dbg_game_lo;
+        g->hi[g->n] = g_dbg_game_hi;
+        g->n++;
+    }
+#endif
+}
+/* [addr, addr + bytes) wholly inside one readable range, addr non-zero and aligned (align: a power of two) */
+static int h3d_game_span_ok(const H3dGameRanges *g, uint64_t addr, uint64_t bytes, unsigned align) {
+    if (!addr || (addr & (align - 1u)) || bytes > 0xFFFFFFFFu) return 0;
+    for (int r = 0; r < g->n; r++)
+        if (addr >= g->lo[r] && addr <= g->hi[r] && bytes <= g->hi[r] - addr) return 1;
+    return 0;
+}
+static uint32_t h3d_g32(uint64_t a) { uint32_t v; memcpy(&v, (const void *)(uintptr_t)a, 4); return v; }
+static uint16_t h3d_g16(uint64_t a) { uint16_t v; memcpy(&v, (const void *)(uintptr_t)a, 2); return v; }
+static uint8_t h3d_g8(uint64_t a) { return *(const uint8_t *)(uintptr_t)a; }
+static int h3d_finite(float v) { return v - v == 0.0f; }
+static __attribute__((noinline)) void h3d_cap_palette(const ROp *op) {
+    H3dPalTag t;
+    if (!h3d_pal_tag_unpack(op, &t)) return;   /* another layout version: no record (an orphan for the walk) */
+    H3dGameRanges g;
+    h3d_game_ranges(&g);
+    InterpSkinPalSrc p = {t.skel, t.mesh, 0, t.model, t.idx, t.path, t.kind, t.start, t.nb, INTERP_PALCAP_OK};
+    InterpSkinSkelSrc s, *sp = NULL;
+    uint16_t bones[INTERP_PALETTE_MAX];
+    float ib[INTERP_PALETTE_MAX * 12];
+    int smooth = (t.kind & 1) != 0;
+    do {
+        /* the tag itself: 1 .. 20 matrices inside the registers; path 1 (00568224) is one rigid matrix */
+        if (t.nb < 1 || t.nb > INTERP_PALETTE_MAX || (unsigned)t.start + 3u * t.nb > RENDER_VS_FLOATS ||
+            (t.path == 1 && (t.kind != 0 || t.nb != 1))) {
+            p.status = INTERP_PALCAP_BOUNDS;
+            break;
+        }
+        /* the skeleton instance (func_00676BF4): +1 mode, +4 parents (u16), +8 bone count, +0xC records (0x40 each),
+           +0x14 world matrices (0x30 each); the model's world matrix at +0x104 */
+        if (!h3d_game_span_ok(&g, t.skel, 0x18, 4)) { p.status = INTERP_PALCAP_BOUNDS; break; }
+        int mode = h3d_g8(t.skel + 1);
+        int32_t nbones = (int32_t)h3d_g32(t.skel + 8);
+        uint32_t par = h3d_g32(t.skel + 4), rec = h3d_g32(t.skel + 0xC), w = h3d_g32(t.skel + 0x14);
+        if (mode > 2 || nbones < 1 || nbones > INTERP_SKIN_MAX_BONES || !h3d_game_span_ok(&g, par, 2u * (uint64_t)nbones, 2) ||
+            !h3d_game_span_ok(&g, rec, 0x40u * (uint64_t)nbones, 4) || !h3d_game_span_ok(&g, w, 0x30u * (uint64_t)nbones, 4) ||
+            (t.model && !h3d_game_span_ok(&g, (uint64_t)t.model + 0x104, 48, 4))) {
+            p.status = INTERP_PALCAP_BOUNDS;
+            break;
+        }
+        s = (InterpSkinSkelSrc){t.skel, t.model, nbones, mode, (const uint16_t *)(uintptr_t)par,
+                                (const void *)(uintptr_t)rec, (const float *)(uintptr_t)w,
+                                t.model ? (const float *)(uintptr_t)(t.model + 0x104u) : NULL};
+        sp = &s;
+        /* the mesh: +0x10 sub-meshes (0x34 each), +0x14 their count, +0x2C its ResModel */
+        if (!h3d_game_span_ok(&g, t.mesh, 0x30, 4)) { p.status = INTERP_PALCAP_BOUNDS; break; }
+        p.res = h3d_g32(t.mesh + 0x2C);
+        if (t.path == 0) {
+            /* the sub-mesh (005683D0): +0 skinning byte, +2 bone count, +4 palette bones (u16) */
+            uint32_t subs = h3d_g32(t.mesh + 0x10), nsub = h3d_g32(t.mesh + 0x14);
+            uint64_t sm = (uint64_t)subs + (uint64_t)t.idx * 0x34;
+            if (t.idx >= nsub || !h3d_game_span_ok(&g, sm, 0x34, 4)) { p.status = INTERP_PALCAP_BOUNDS; break; }
+            unsigned kind = h3d_g8(sm) & 3u, nb = kind ? h3d_g16(sm + 2) : 1u;
+            if (nb > INTERP_PALETTE_MAX) nb = INTERP_PALETTE_MAX;
+            if (kind != t.kind || nb != t.nb) { p.status = INTERP_PALCAP_KIND; break; }
+            for (unsigned i = 0; i < nb; i++) bones[i] = h3d_g16(sm + 4 + 2 * i);
+        } else {
+            bones[0] = t.idx;   /* the cull bone (00568224) */
+        }
+        for (unsigned i = 0; i < t.nb && p.status == INTERP_PALCAP_OK; i++)
+            if (bones[i] >= (uint32_t)nbones) p.status = INTERP_PALCAP_BONE_RANGE;
+        if (p.status != INTERP_PALCAP_OK || !smooth) break;
+        /* smooth: the inverse binds 005683D0 multiplied (ResModel +0x70: 0x64 per bone, +0x2C), finite */
+        if (!h3d_game_span_ok(&g, p.res, 0x74, 4)) { p.status = INTERP_PALCAP_BOUNDS; break; }
+        uint32_t tbl = h3d_g32((uint64_t)p.res + 0x70);
+        for (unsigned i = 0; i < t.nb && p.status == INTERP_PALCAP_OK; i++) {
+            uint64_t a = (uint64_t)tbl + (uint64_t)bones[i] * 0x64 + 0x2C;
+            if (!h3d_game_span_ok(&g, a, 48, 4)) { p.status = INTERP_PALCAP_BOUNDS; break; }
+            memcpy(ib + 12 * i, (const void *)(uintptr_t)a, 48);
+            for (int k = 0; k < 12; k++)
+                if (!h3d_finite(ib[12 * i + k])) p.status = INTERP_PALCAP_BOUNDS;
+        }
+    } while (0);
+    int ok = p.status == INTERP_PALCAP_OK;
+    interp_skin_capture(sp, &p, ok ? bones : NULL, ok && smooth ? ib : NULL);
+}
+
 static void ext_op(const ROp *op) {
     if (!gl_ok()) return;
     const uint32_t a = op->u.ext.a, b = op->u.ext.b, c = op->u.ext.c;
@@ -1399,7 +1514,10 @@ static void ext_op(const ROp *op) {
         break;
     case H3D_BLENDCOLOR: memcpy(render_frag_state()->blend_color, &a, 4); render_frag_dirty(); break;
     case H3D_TEXBORDER: memcpy(render_texunit(op->unit)->border, &a, 4); break;
-    case H3D_INTERP_TAG: break;   /* provenance for the frame-interpolation capture only (render/interp.c) */
+    case H3D_INTERP_TAG:   /* provenance for the frame-interpolation capture only (render/interp.c); a palette tag inside
+                              a capture also snapshots its skeleton (h3d_cap_palette: no renderer state touched) */
+        if ((op->flags & H3D_TAG_SCOPE) == H3D_TAG_PALETTE && interp_capturing() && interp_skin_wanted()) h3d_cap_palette(op);
+        break;
     default: break;
     }
 }

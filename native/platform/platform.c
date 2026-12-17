@@ -15,6 +15,12 @@ __attribute__((weak)) void albw_sched_block_end(void) {}
 __attribute__((weak)) void interp_note_cfg_event(InterpCfgEvent ev) { (void)ev; }
 __attribute__((weak)) int interp_note_present_geom(const int *sig, int n) { (void)sig; (void)n; return 0; }
 __attribute__((weak)) unsigned interp_present_take(void) { return 0; }   /* no renderer: the canonical top target */
+/* frame_rate 120 (render/interp.h interp_subframes_enable): no renderer, no in-between pictures */
+__attribute__((weak)) int interp_subframes_enable(int on) { (void)on; return 0; }
+__attribute__((weak)) void interp_subframe_alpha(float a) { (void)a; }
+__attribute__((weak)) void interp_perf_note_present(uint64_t d, uint32_t q, uint32_t m, uint64_t g) { (void)d; (void)q; (void)m; (void)g; }
+/* sdk/gfx.c (ALBW_RENDER_EARLY): no game, no frame interpolation producer */
+__attribute__((weak)) int albw_gfx_render_early_enabled(void) { return 0; }
 __attribute__((weak)) int render_ready(void) { return 0; }
 __attribute__((weak)) int render_get_scale(void) { return 1; }
 __attribute__((weak)) void render_set_scale(int scale) { (void)scale; }
@@ -376,6 +382,10 @@ static PlatInput in;
 static uint64_t next_frame_ns;   /* ALBW_PACING_LEGACY=1: the old pacer's last grid point (pace_to) */
 static void pace_restart(void);   /* the pacing section below */
 static void pace_mark_work_end(void);
+static void plat_frame_rate_init(void);    /* frame_rate 120: the pacing section below */
+static int plat_frame_rate(void);
+static void plat_apply_vsync(void);
+static void plat_sub_final_report(void);
 /* screen layout state (see the layout section below) */
 static LayoutConfig g_layout_cfg;
 static int g_menu_overlay; /* transient, never persisted to layout.cfg */
@@ -498,6 +508,11 @@ static Target screens[2];
    after its composites (the Esc menu's composites inside plat_end_frame show the canonical targets). screens[] are never
    written by it: ALBW_SHOT and save thumbnails read the canonical targets */
 static GLuint g_present_top;
+/* frame_rate 120 (pacing.h "locked 120 Hz"): a tick is composited twice, its in-between picture (g_comp_sub: the top
+   screen from interp_present_take) then its canonical picture (g_comp_repeat). The second composite draws the overlays
+   the first one decided on (title hint, X / Y / B items, Skip button, update banner) without their readbacks or game
+   memory reads: those run once per 60 Hz tick (SPEC 2.5), and the second composite runs while the app core is released */
+static int g_comp_sub, g_comp_repeat;
 static GLuint blit_prog, blit_vao;
 static GLint blit_rect_loc = -1, blit_pic_loc = -1;   /* looked up once, at plat_init */
 static const char *BLIT_VS =
@@ -1123,6 +1138,7 @@ sdl_ok:
     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
     snprintf(g_layout_base_title, sizeof g_layout_base_title, "%s", title);
     int have_layout_cfg = layout_load(&g_layout_cfg, NULL) == 0;  /* defaults if there is no layout.cfg yet */
+    plat_frame_rate_init();   /* frame_rate 120 (ALBW_FPS): frame interpolation on before the game starts */
     g_dbg_show_fps = (g_layout_cfg.fps_mode == LAYOUT_FPS_TITLE);
     rumble_set_level(g_layout_cfg.rumble);
     rumble_set_sustain(g_layout_cfg.rumble_sustain / 100.0f);
@@ -1199,6 +1215,7 @@ sdl_ok:
     plat_set_windows(g_separate, 0);
 #ifdef ALBW_DRM_LEASE
     if (!g_separate) plat_lease_init();
+    if (g_lease && plat_frame_rate() == 120) plat_apply_vsync();   /* no 2:1 schedule with the lease (plat_sub_window_ok) */
 #endif
     if (g_gamescope) {
         SDL_SetWindowFullscreen(win, true);
@@ -1218,6 +1235,7 @@ static __attribute__((noinline)) void ui_gl_reset(void);
 
 void plat_shutdown(void) {
     perf_shutdown();   /* the "perf: total" line */
+    plat_sub_final_report();   /* frame_rate 120: the swap cadence of the whole run (nothing if it never ran) */
     if (texpack_shutdown_bounded) texpack_shutdown_bounded();
     plat_qol_shutdown();   /* recording flushed, controller light back to rest */
     rumble_hard_stop(true);
@@ -1371,6 +1389,10 @@ static void plat_place_bottom(void) {
  *   on    adaptive (-1) if the driver has it, else 1, else 0 (at any refresh rate)
  *   auto  a display at about k x 60 Hz (|refresh / k - 60| < 0.75 Hz, about 1 %: 59.94, 60, 119.88, 120,
  *         180, 240 ...): adaptive -k, else k, else 0, so one swap waits k refreshes = one 60 Hz game frame.
+ *         Windows: k is at most 1 (pace_vsync_auto), so 120 / 180 / 240 Hz run as VSync On does: interval 1
+ *         plus the 60 Hz pacer, never the interval-k lock. Capped so, with the driver running interval 1
+ *         (g_vsync_auto_capped), the frame after a late swap starts at once (pace_late_now_on): with a swap
+ *         that blocks to the next refresh, waiting for the next 60 Hz vblank would hold 10-16 ms frames to 30 fps.
  *         Any other rate (144, 165, 75, 50 Hz) or k refused: interval 0, the pacer alone (vsync there shows
  *         frames for 2 then 3 refreshes: judder). An unknown rate counts as 60 Hz.
  * The interval the driver reports back (SDL_GL_GetSwapInterval; GLX reads it from the drawable) is the
@@ -1379,6 +1401,9 @@ static void plat_place_bottom(void) {
  * g_vsync_k x 60 Hz (or unknown), so the swap alone can pace the game at 60 Hz (pace_to). */
 static int g_vsync_k, g_vsync_lock;
 static float g_vsync_hz;   /* the primary window's display refresh rate at the last apply, 0 = unknown */
+static SDL_DisplayID g_vsync_display;   /* ... and its display (frame_rate 120: a move to another monitor) */
+static int g_vsync_auto_capped;   /* vsync auto runs 1 refresh, not k (Windows): no wait after a late frame (pace_to) */
+static int g_vsync_adaptive;   /* ... the primary window's interval is adaptive (-k): the log line follows it */
 /* pace_to: last = the previous call's time (0: none, the next call measures nothing); fast = frames in a
  * row faster than the panel; ok = frames on the panel's clock since the last failure (pacing.h) */
 static PaceLock g_pace;
@@ -1392,21 +1417,31 @@ static float plat_refresh_hz(SDL_Window *w) {
     const SDL_DisplayMode *m = d ? SDL_GetCurrentDisplayMode(d) : NULL;
     return m && m->refresh_rate > 0 ? m->refresh_rate : 0.0f;
 }
-/* k >= 1 with |hz / k - 60| < 0.75 (the game's speed within about 1 % of 60 Hz when the swap paces it),
- * 1 for an unknown rate, 0 for none */
-static int vsync_multiple(float hz) { return pace_vsync_multiple(hz); }
+/* frame_rate 120 (the pacing section below): may the 2:1 schedule run (interval -1: before the driver answered), and
+ * its state after plat_apply_vsync set the intervals */
+static int plat_sub_check(int mode, float hz, int interval);
+static void plat_sub_apply(int mode, float hz, int got);
+static int plat_sub_lost(void);
+static void plat_sub_new_display(void);
 static void plat_apply_vsync(void) {
     SDL_Window *primary = plat_vsync_window();
     int mode = cfg.vsync ? g_layout_cfg.vsync : LAYOUT_VSYNC_OFF;
     float hz = plat_refresh_hz(primary);
-    int want = mode == LAYOUT_VSYNC_OFF ? 0 : mode == LAYOUT_VSYNC_ON ? 1 : vsync_multiple(hz);
+    /* frame_rate 120 on a ~120 Hz display: one refresh per present (two presents per 60 Hz tick), whatever the mode
+     * (auto would wait two on Linux); also while the schedule is lost (one present a tick on the same grid: never
+     * auto's interval 2 and the vsync lock, pace_sub_asks_interval1). Otherwise auto asks the build's own rule
+     * (pace_vsync_auto: at most one refresh on Windows) */
+    int sub = pace_sub_asks_interval1(plat_sub_check(mode, hz, -1) == PACE_SUB_OK, plat_sub_lost());
+    int try_adaptive;
+    int want = pace_vsync_ask(mode == LAYOUT_VSYNC_OFF, mode == LAYOUT_VSYNC_ON, sub, hz, PACE_VSYNC_AUTO_ONE_REFRESH,
+                              &try_adaptive);
     int got = 0, adaptive = 0;
     SDL_Window *ws[2] = {win, win_bottom};
     for (int i = 0; i < 2; i++) {
         if (!ws[i]) continue;
         SDL_GL_MakeCurrent(ws[i], ctx);
-        if (ws[i] == primary && want) {   /* adaptive if the driver has it, else plain, else none */
-            if (SDL_GL_SetSwapInterval(-want)) got = want, adaptive = 1;
+        if (ws[i] == primary && want) {   /* adaptive if the driver has it (and may), else plain, else none */
+            if (try_adaptive && SDL_GL_SetSwapInterval(-want)) got = want, adaptive = 1;
             else if (SDL_GL_SetSwapInterval(want)) got = want;
             else SDL_GL_SetSwapInterval(0);
             int actual;   /* what the driver says it runs (a clamped k: 1, or 0) */
@@ -1420,25 +1455,44 @@ static void plat_apply_vsync(void) {
     }
     SDL_GL_MakeCurrent(win, ctx);
     int lock = pace_vsync_lockable(got, want, hz);
-    if (got != g_vsync_k || lock != g_vsync_lock || hz != g_vsync_hz) {
+    /* (not while frame_rate 120's schedule set the interval: its interval 1 is not auto's cap, and it paces late-now
+     * itself, plat_sub_pace) */
+    int capped_was = g_vsync_auto_capped;
+    g_vsync_auto_capped = pace_vsync_auto_capped(mode == LAYOUT_VSYNC_AUTO && !sub, hz, PACE_VSYNC_AUTO_ONE_REFRESH, got);
+    /* (also when only the sign or the cap changed: frame_rate 120's plain 1 <-> auto's adaptive -1 on Windows) */
+    if (got != g_vsync_k || lock != g_vsync_lock || hz != g_vsync_hz || adaptive != g_vsync_adaptive ||
+        g_vsync_auto_capped != capped_was) {
         static const char *const MODE[3] = {"off", "on", "auto"};
         if (got) fprintf(stderr, "platform: vsync %s: %.2f Hz display, swap interval %s%d (%s)\n", MODE[mode],
                          (double)hz, adaptive ? "-" : "", got, lock ? "the swap paces 60 Hz" : "plus the 60 Hz pacer");
         else fprintf(stderr, "platform: vsync %s: %.2f Hz display, no vsync%s: the 60 Hz software pacer\n", MODE[mode],
                      (double)hz, want ? " (swap interval refused)" : mode == LAYOUT_VSYNC_AUTO ? " (not a multiple of 60 Hz)" : "");
         if (got && got != want) fprintf(stderr, "platform: vsync: asked for swap interval %d, the driver runs %d\n", want, got);
+        if (g_vsync_auto_capped)
+            fprintf(stderr, "platform: vsync auto: asks for one refresh per swap on Windows (not %d: a VRR panel can "
+                            "stretch a longer swap wait and slow the game); after a late frame the next starts at once "
+                            "(ALBW_PACE_LATE_NOW=0: it waits for the next 60 Hz vblank)\n", pace_vsync_multiple(hz));
     }
     g_vsync_k = got;
     g_vsync_lock = lock;
     g_vsync_hz = hz;
+    g_vsync_adaptive = adaptive;
+    g_vsync_display = primary ? SDL_GetDisplayForWindow(primary) : 0;
     memset(&g_pace, 0, sizeof g_pace);   /* the swap's cadence is measured afresh */
+    plat_sub_apply(mode, hz, adaptive ? 0 : got);   /* (an adaptive interval is not the 2:1 schedule's plain 1) */
 }
 /* SDL_EVENT_WINDOW_DISPLAY_CHANGED / SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED (the game's, the Esc menu's and
  * the name entry's event loops): vsync follows the primary window's display and its refresh rate.
  * noinline: menu_event is inlined into plat_end_frame (whose stack frame must not change) */
 static __attribute__((noinline)) void plat_check_display_vsync(void) {
     interp_note_cfg_event(INTERP_CFG_DISPLAY);
-    if (plat_refresh_hz(plat_vsync_window()) != g_vsync_hz) plat_apply_vsync();
+    SDL_Window *w = plat_vsync_window();
+    SDL_DisplayID d = w ? SDL_GetDisplayForWindow(w) : 0;
+    if (d != g_vsync_display) {   /* another monitor (at the same rate too) */
+        g_vsync_display = d;
+        plat_sub_new_display();
+    }
+    if (plat_refresh_hz(w) != g_vsync_hz) plat_apply_vsync();
 }
 
 /* separate: show the windows of the screens top_only / bottom_only leave visible */
@@ -1685,8 +1739,15 @@ static __attribute__((noinline)) void ui_draw_prewarm_card(SDL_Window *target, i
 static __attribute__((noinline)) int plat_fullscreen_toggle(int scancode_to_suppress);
 static void plat_single_screen_flip(void);
 static unsigned g_title_rb_frame;
+static int g_title_hint_drawn;   /* the tick's first composite drew the hint (g_comp_repeat draws it again) */
 static __attribute__((noinline)) void title_composite(const Layout *l) {
     extern long g_plat_frames;
+    if (g_comp_repeat) {   /* frame_rate 120, the tick's second composite: what the first one drew, nothing read */
+        if (g_title_hint_drawn && l->visible[SCREEN_TOP])
+            menu_title_hint(l->ww, l->wh, l->r[SCREEN_TOP].x, l->r[SCREEN_TOP].y, l->r[SCREEN_TOP].w, l->r[SCREEN_TOP].h);
+        return;
+    }
+    g_title_hint_drawn = 0;
     Readback *rb = &g_rb[RB_TITLE];
     if (g_menu_overlay || !plat_single_screen_active() || g_layout_cfg.show_bottom || g_ss_front || !at_title()) {
         g_title_prompt = 0; g_title_pending = 0;
@@ -1723,8 +1784,10 @@ static __attribute__((noinline)) void title_composite(const Layout *l) {
             if (!g_title_prompt) { plat_single_screen_flip(); g_ss_front = 1; return; }   /* prompt not recognised: do not leave the player stuck */
         }
     }
-    if (g_title_prompt && (!g_title_pending || g_plat_frames - g_title_pending > 180) && l->visible[SCREEN_TOP])
+    if (g_title_prompt && (!g_title_pending || g_plat_frames - g_title_pending > 180) && l->visible[SCREEN_TOP]) {
         menu_title_hint(l->ww, l->wh, l->r[SCREEN_TOP].x, l->r[SCREEN_TOP].y, l->r[SCREEN_TOP].w, l->r[SCREEN_TOP].h);
+        g_title_hint_drawn = 1;
+    }
 }
 
 /* Single-screen mode, top screen up, in the game: the equipped items are on the bottom screen, which
@@ -1775,7 +1838,42 @@ static unsigned g_items_rb_frame;
 /* The native shortcut already occupies the right side of the field. */
 __attribute__((weak)) int albw_strip_active(void) { return 0; }
 
+static int g_items_drawn;   /* the tick's first composite drew the icons (g_comp_repeat draws them again) */
+/* the icons of the slots g_items_have marks, in the top screen's corner */
+static void items_draw(GLuint fbo, const Layout *l) {
+    Target *bt = &screens[SCREEN_BOTTOM];
+    const LayoutRect *r = &l->r[SCREEN_TOP];
+    float u = r->h / 240.0f, k = 0.7f * u;   /* window pixels per 3DS pixel; the icons' scale */
+    float right = r->x + r->w - 72 * u, base = r->y + r->h - 5 * u;   /* left of the A prompt, 5 px above the bottom */
+    float cx[3], cy[3];
+    cx[2] = right - item_slots[2].r * k, cy[2] = base - item_slots[2].r * k;
+    cx[1] = cx[2] - (item_slots[2].r + 4 + item_slots[1].r) * k, cy[1] = base - item_slots[1].r * k;
+    cx[0] = cx[1] - (item_slots[1].r + 4 + item_slots[0].r) * k, cy[0] = base - item_slots[0].r * k;
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glUseProgram(icon_prog);
+    pic_uniform(icon_pic_loc);
+    glBindVertexArray(blit_vao);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, bt->color);
+    target_filter(bt, GL_LINEAR);
+    for (int i = 0; i < 3; i++) {
+        if (!g_items_have[i]) continue;
+        const ItemSlot *s = &item_slots[i];
+        icon_disc(l, s->cx, s->cy, s->r, cx[i], cy[i], s->r * k);
+        icon_disc(l, s->lx, s->ly, s->lr, cx[i] + (s->lx - s->cx) * k, cy[i] + (s->ly - s->cy) * k, s->lr * k);
+    }
+    glDisable(GL_BLEND);
+    glUseProgram(blit_prog);
+}
+
 static void items_composite(GLuint fbo, const Layout *l) {
+    if (g_comp_repeat) {   /* frame_rate 120, the tick's second composite: what the first one drew, nothing read */
+        if (g_items_drawn) items_draw(fbo, l);
+        return;
+    }
+    g_items_drawn = 0;
     Readback *rb = &g_rb[RB_ITEMS];
     if (g_menu_overlay || albw_strip_active() || !plat_single_screen_active() || !g_layout_cfg.ss_items || g_layout_cfg.show_bottom || g_ss_front ||
         !l->visible[SCREEN_TOP] || at_title()) {
@@ -1853,30 +1951,8 @@ static void items_composite(GLuint fbo, const Layout *l) {
         }
     }
     if (!g_items_have[0] && !g_items_have[1] && !g_items_have[2]) return;
-    const LayoutRect *r = &l->r[SCREEN_TOP];
-    float u = r->h / 240.0f, k = 0.7f * u;   /* window pixels per 3DS pixel; the icons' scale */
-    float right = r->x + r->w - 72 * u, base = r->y + r->h - 5 * u;   /* left of the A prompt, 5 px above the bottom */
-    float cx[3], cy[3];
-    cx[2] = right - item_slots[2].r * k, cy[2] = base - item_slots[2].r * k;
-    cx[1] = cx[2] - (item_slots[2].r + 4 + item_slots[1].r) * k, cy[1] = base - item_slots[1].r * k;
-    cx[0] = cx[1] - (item_slots[1].r + 4 + item_slots[0].r) * k, cy[0] = base - item_slots[0].r * k;
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    glUseProgram(icon_prog);
-    pic_uniform(icon_pic_loc);
-    glBindVertexArray(blit_vao);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, bt->color);
-    target_filter(bt, GL_LINEAR);
-    for (int i = 0; i < 3; i++) {
-        if (!g_items_have[i]) continue;
-        const ItemSlot *s = &item_slots[i];
-        icon_disc(l, s->cx, s->cy, s->r, cx[i], cy[i], s->r * k);
-        icon_disc(l, s->lx, s->ly, s->lr, cx[i] + (s->lx - s->cx) * k, cy[i] + (s->ly - s->cy) * k, s->lr * k);
-    }
-    glDisable(GL_BLEND);
-    glUseProgram(blit_prog);
+    g_items_drawn = 1;
+    items_draw(fbo, l);
 }
 
 /* Single-screen mode, top screen up: the opening's "Skip" button (a grey pill alone in the middle of an
@@ -1914,7 +1990,37 @@ static int skip_lum(const uint8_t *px, int probe) {
 static int g_skip_seen;
 static unsigned g_skip_rb_frame;
 
+/* the pill at the bottom of the top screen (skip_prog made) */
+static void skip_draw(GLuint fbo, const Layout *l) {
+    Target *bt = &screens[SCREEN_BOTTOM];
+    const LayoutRect *r = &l->r[SCREEN_TOP];
+    float u = r->h / 240.0f * 0.75f;   /* three quarters of its size on the 3DS */
+    float w = SKIP_W * u, h = SKIP_H * u;
+    float x = r->x + (r->w - w) * 0.5f, y = r->y + r->h - h - 4 * u;   /* bottom centre (the hearts are at the top) */
+    g_skip_win[0] = x, g_skip_win[1] = y, g_skip_win[2] = w, g_skip_win[3] = h;
+    float src[4] = {SKIP_X0 / 320.0f, 1.0f - (SKIP_Y0 + SKIP_H) / 240.0f, SKIP_W / 320.0f, SKIP_H / 240.0f};
+    float rect[4] = {x / l->ww * 2 - 1, 1 - (y + h) / l->wh * 2, w / l->ww * 2, h / l->wh * 2};
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glUseProgram(skip_prog);
+    pic_uniform(skip_pic_loc);
+    glBindVertexArray(blit_vao);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, bt->color);
+    target_filter(bt, GL_LINEAR);
+    glUniform4fv(skip_src_loc, 1, src);
+    glUniform4fv(skip_rect_loc, 1, rect);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisable(GL_BLEND);
+    glUseProgram(blit_prog);
+}
+
 static void skip_composite(GLuint fbo, const Layout *l) {
+    if (g_comp_repeat) {   /* frame_rate 120, the tick's second composite: what the first one drew, nothing read */
+        if (g_skip_shown && skip_prog) skip_draw(fbo, l);
+        return;
+    }
     Readback *rb = &g_rb[RB_SKIP];
     if (g_menu_overlay || !plat_single_screen_active() || g_layout_cfg.show_bottom || g_ss_front || !l->visible[SCREEN_TOP] || at_title()) {
         g_skip_shown = 0;
@@ -1954,27 +2060,7 @@ static void skip_composite(GLuint fbo, const Layout *l) {
         skip_rect_loc = glGetUniformLocation(skip_prog, "rect");
         skip_pic_loc = glGetUniformLocation(skip_prog, "pic");
     }
-    const LayoutRect *r = &l->r[SCREEN_TOP];
-    float u = r->h / 240.0f * 0.75f;   /* three quarters of its size on the 3DS */
-    float w = SKIP_W * u, h = SKIP_H * u;
-    float x = r->x + (r->w - w) * 0.5f, y = r->y + r->h - h - 4 * u;   /* bottom centre (the hearts are at the top) */
-    g_skip_win[0] = x, g_skip_win[1] = y, g_skip_win[2] = w, g_skip_win[3] = h;
-    float src[4] = {SKIP_X0 / 320.0f, 1.0f - (SKIP_Y0 + SKIP_H) / 240.0f, SKIP_W / 320.0f, SKIP_H / 240.0f};
-    float rect[4] = {x / l->ww * 2 - 1, 1 - (y + h) / l->wh * 2, w / l->ww * 2, h / l->wh * 2};
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    glUseProgram(skip_prog);
-    pic_uniform(skip_pic_loc);
-    glBindVertexArray(blit_vao);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, bt->color);
-    target_filter(bt, GL_LINEAR);
-    glUniform4fv(skip_src_loc, 1, src);
-    glUniform4fv(skip_rect_loc, 1, rect);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    glDisable(GL_BLEND);
-    glUseProgram(blit_prog);
+    skip_draw(fbo, l);
 }
 
 /* The game wants a press and a release on the opening Skip button. */
@@ -2771,6 +2857,13 @@ __attribute__((weak)) int albw_menu_input(PlatInput *p, int blocked) {
     return 0;
 }
 
+/* Start opens Items in single-screen mode (sdk/menu_control.c) */
+__attribute__((weak)) void albw_menu_start(PlatInput *p, int context, int on) {
+    (void)p;
+    (void)context;
+    (void)on;
+}
+
 static void plat_ss_reset_ui(void) {
     rb_invalidate_all();
     g_title_prompt = 0;
@@ -2948,6 +3041,9 @@ int plat_poll(void) {
     }
     if (!replaying) {
         if (!title_ui && (paused || g_ss_front || g_menu_open)) context = MENU_BLOCKED;
+        /* the Pause: Select keeps acting as Start, so it also closes what it opened */
+        albw_menu_start(&in, context, ss_active && g_layout_cfg.ss_start && !g_layout_cfg.show_bottom &&
+                                      !g_ss_front && !g_menu_open);
         g_menu_overlay = albw_menu_input(&in, context);
         plat_qol_rec_menu(g_menu_overlay || albw_strip_active());   /* ALBW_RECORD: not in the recording */
     }
@@ -3069,8 +3165,8 @@ static void plat_composite_to(GLuint fbo, const Layout *l) {
                 char *e; long f = strtol(q, &e, 10);
                 if (e == q) break;
                 if (f == g_plat_frames && l->ww > 0 && l->wh > 0) {
-                    const char *dir = getenv("ALBW_SHOT_DIR");
-                    char path[800]; snprintf(path, sizeof path, "%s/win_%ld.ppm", dir ? dir : ".", f);
+                    const char *dir = getenv("ALBW_SHOT_DIR");   /* frame_rate 120: the in-between picture is win_<f>_sub */
+                    char path[800]; snprintf(path, sizeof path, g_comp_sub ? "%s/win_%ld_sub.ppm" : "%s/win_%ld.ppm", dir ? dir : ".", f);
                     unsigned char *px = malloc((size_t)l->ww * l->wh * 4);
                     FILE *fp = px ? fopen(path, "wb") : NULL;
                     if (fp) {
@@ -3087,13 +3183,15 @@ static void plat_composite_to(GLuint fbo, const Layout *l) {
             }
         }
     }
-    pace_mark_work_end();   /* the frame is submitted: the late start measures the work up to here */
+    if (!g_comp_repeat) pace_mark_work_end();   /* the frame is submitted: the late start measures the work up to here */
 }
 
 static void plat_composite(const Layout *l) {
-    albw_perf_scope_begin(PS_COMPOSITE);   /* perf metrics: render component */
+    /* perf metrics: render component. Not frame_rate 120's second composite (plat_sub_present): it runs after
+       perf_present_begin stamped the present, so its time is the present's (perf_wiring_check P2-1) */
+    if (!g_comp_repeat) albw_perf_scope_begin(PS_COMPOSITE);
     plat_composite_to(0, l);
-    albw_perf_scope_end(PS_COMPOSITE);
+    if (!g_comp_repeat) albw_perf_scope_end(PS_COMPOSITE);
 }
 
 
@@ -3105,9 +3203,10 @@ static void plat_composite(const Layout *l) {
  *              epoch + ceil(n * 1e9 / 60)): SDL_DelayNS to ALBW_PACE_SPIN_US (default 1200 us, at most
  *              4000, 0 = none) before it, then a spin on plat_ticks_ns(), so frames on 144 / 165 Hz, VRR,
  *              a clamped interval or vsync off keep sub-millisecond intervals. A late frame waits for the
- *              next vblank (no burst, the grid keeps its phase); over 100 ms late, the grid starts again
- *              at now. Debug > Speed scales the grid (the vblank counter too); unlimited: a vblank every
- *              frame, no sleep.
+ *              next vblank (no burst, the grid keeps its phase), or is shown at once with late-now
+ *              (pace_late_now_on: ALBW_PACE_LATE_NOW, on by default on Android and for Windows VSync Auto at
+ *              120 / 180 / 240 Hz); over 100 ms late, the grid starts again at now. Debug > Speed scales
+ *              the grid (the vblank counter too); unlimited: a vblank every frame, no sleep.
  *   vsync lock while the primary window waits for vsync on a display at about k x 60 Hz (g_vsync_lock), a
  *              swap already lasts one game frame by itself (k refreshes: k / refresh rate, 16.667 ms within
  *              about 1 %), and a grid beside it drifts against the panel until a sleep runs over a refresh
@@ -3136,7 +3235,7 @@ static void plat_composite(const Layout *l) {
  * menu_run, which calls pace_to too, is inlined into plat_end_frame: every helper below stays out of it. */
 
 /* settings (environment, read once by the pacer's first call) */
-static struct { int init, legacy, low_latency, trace, late_now; uint64_t spin_ns; } g_pcfg;
+static struct { int init, legacy, low_latency, trace, late_now, late_now_set; uint64_t spin_ns; } g_pcfg;
 static __attribute__((noinline)) void pace_cfg_load(void) {
     g_pcfg.legacy = pace_env_flag(getenv("ALBW_PACING_LEGACY"), 0);
     g_pcfg.low_latency = pace_env_flag(getenv("ALBW_LOW_LATENCY"), 1);
@@ -3145,7 +3244,11 @@ static __attribute__((noinline)) void pace_cfg_load(void) {
     /* ALBW_PACE_LATE_NOW: a late frame (software pacer) is shown at once instead of waiting for the next
      * vblank of the 60 Hz grid. On by default on Android only: its panels (90 / 120 Hz) give no 60 Hz vblank
      * to wait for, and a phone that needs 20 ms for a busy frame then runs at ~50 fps, not a locked 30
-     * (half-speed movement). Frames that make the deadline are paced on the grid as before. */
+     * (half-speed movement). Frames that make the deadline are paced on the grid as before. Unset, it is on
+     * for Windows VSync Auto at 120 / 180 / 240 Hz too, when the driver runs interval 1 (pace_late_now_on,
+     * g_vsync_auto_capped); =0 turns that off. */
+    const char *late_now = getenv("ALBW_PACE_LATE_NOW");
+    g_pcfg.late_now_set = late_now && *late_now;
 #ifdef ALBW_ANDROID
     g_pcfg.late_now = pace_env_flag(getenv("ALBW_PACE_LATE_NOW"), 1);
 #else
@@ -3209,6 +3312,38 @@ static uint64_t g_wake_err;        /* the latest wake after a target this trace 
 static uint64_t g_swap_ret;        /* frame_pace's pace_to only: the primary swap's return (0: none, use now) */
 static struct { uint64_t t0, dmin, dmax, dsum, delay_sum; unsigned n, frames, late; } g_ptrace;
 
+/* frame_rate 120: the 2:1 schedule (pacing.h "locked 120 Hz"; plat_sub_* below). Main thread only */
+static PaceSub g_sub;
+static int g_sub_reason = PACE_SUB_OFF;   /* the last apply's pace_sub_eligible (the log, the Esc menu) */
+static int g_sub_interp;                  /* frame interpolation gives in-between pictures (interp_subframes_enable) */
+static int g_sub_interp_on;               /* ... and frame_rate 120 asked for them (interp_subframes_enable(1)) */
+static int g_sub_force;                   /* ALBW_FPS_FORCE=1 (debug, the headless gates): the schedule on any display */
+static int g_fps_env;                     /* ALBW_FPS=60|120 for this run (0: layout.cfg frame_rate) */
+static int g_sub_ever;                    /* the schedule ran in this process (the final report) */
+static int g_sub_tick;                    /* this tick showed its in-between picture (plat_end_frame -> frame_pace) */
+static int g_sub_dropped;                 /* ... its in-between slot was given back (a drop; telemetry) */
+static uint64_t g_sub_a_call, g_sub_a_ret, g_sub_b_call;   /* this tick's in-between swap, the canonical swap's call */
+static uint64_t g_sub_waited;             /* the guest vblank the game's own wait waited for this tick (0: none) */
+static uint64_t g_sub_blocked;            /* ... the time those waits blocked (the tick's own work excludes it) */
+/* sdk/gfx.c wait_vblank_paced: the presenting thread (this one: plat_end_frame's) waited, with nothing presented, for
+ * guest vblank n - the game's own wait inside its frame (the title, the file select, some areas). frame_rate 120's
+ * schedule judges this tick from the vblank after it (pacing.h pace_sub_frame); frame_pace takes it once a tick */
+void plat_vblank_waited(uint64_t n, uint64_t blocked_ns) {
+    if (n > g_sub_waited) g_sub_waited = n;
+    g_sub_blocked += blocked_ns;
+}
+/* swap-timing histograms (SPEC 8.4 gate (2): swap returns, no platform gives presentation times): consecutive primary
+   swap returns, the in-between (A) and canonical (B) swaps' waits, and how late the tick came back past its deadline
+   (sub-frame ticks; the next guest vblank, or the one after the game's own wait: pace_sub_frame) */
+static PaceHist g_swap_hist, g_swapa_hist, g_swapb_hist, g_late_hist;
+/* the in-between and canonical swaps' waits since the last pace-sub line (canonical: those after an in-between picture,
+   as g_swapb_hist; one shown alone is not sampled) (the cumulative ones above hid the r4 run's
+   change of regime: from about s119 the canonical swap waited a refresh, and its cumulative p99 moved only once enough
+   of those had piled up) */
+static PaceHist g_swapa_win, g_swapb_win;
+static PaceSwapSeries g_swap_series;      /* the primary swaps' returns (pacing.h: none across a pause) */
+static unsigned g_sub_report_n;
+
 /* the game's frame is submitted (plat_composite_to: the last composite before the swap) */
 static __attribute__((noinline)) void pace_mark_work_end(void) { g_work.end = plat_ticks_ns(); }
 
@@ -3240,12 +3375,13 @@ static __attribute__((noinline)) void pace_lock_commit(void) {
     pace_clock_lock(&g_clk, &g_clk_frame, t);
     clk_write_end();
 }
-/* the software pacer: to the next vblank on the grid */
-static __attribute__((noinline)) void pace_soft(int speed) {
+/* the software pacer: to the next vblank on the grid. late_now: ALBW_PACE_LATE_NOW or capped vsync auto (pace_to,
+ * pace_late_now_on), always for frame_rate 120's schedule (plat_sub_pace) */
+static __attribute__((noinline)) void pace_soft(int speed, int late_now) {
     uint64_t t = clk_write_begin();
     int ev = PACE_SOFT_WAIT;
     uint64_t target = pace_soft_step(&g_clk, &g_clk_frame, t, speed, &ev);
-    if (g_pcfg.late_now) target = pace_soft_late_now(&g_clk, &g_clk_frame, t, ev, target);   /* a late frame: no wait */
+    if (late_now) target = pace_soft_late_now(&g_clk, &g_clk_frame, t, ev, target);   /* a late frame: no wait */
     clk_write_end();
     if (target) pace_sleep_until(target);
 }
@@ -3279,7 +3415,7 @@ static __attribute__((noinline)) void pace_to(uint64_t now, int speed) {
         g_late_prev_delay = 0;
     }
     if (g_pcfg.legacy) pace_legacy_grid(now, speed);
-    else pace_soft(speed);
+    else pace_soft(speed, pace_late_now_on(g_pcfg.late_now, g_pcfg.late_now_set, g_vsync_auto_capped));
 }
 /* After a pause (the Esc menu or the name entry closed, without a swap since its last pace_to; the
  * prewarm; plat_init; a save-state load): the grid starts at now (the count never goes back), the next pace_to measures no
@@ -3292,6 +3428,7 @@ static __attribute__((noinline)) void pace_restart(void) {
     g_frame_last = 0;
     g_late_prev_delay = 0;
     g_work.skip = 1;
+    pace_series_restart(&g_swap_series, next_frame_ns);   /* (now) frame_rate 120's swap histogram measures no pause */
     if (!g_pcfg.legacy) {
         uint64_t t = clk_write_begin();
         g_clk_frame = pace_clock_snap(&g_clk, t, g_clk.speed);
@@ -3319,7 +3456,7 @@ static __attribute__((noinline)) void pace_trace(uint64_t d, int missed, int loc
     if (t - g_ptrace.t0 < 1000000000ull) return;
     const char *mode = g_pcfg.legacy ? (locked ? "legacy-vsync-lock" : "legacy")
                      : speed <= 0 ? "unlimited" : speed != 100 ? "speed" : locked ? "vsync-lock"
-                     : g_vsync_k ? "soft+vsync" : "soft";
+                     : g_sub.active ? (g_sub.lost ? "120-lost" : "120-subframes") : g_vsync_k ? "soft+vsync" : "soft";
     double avg = g_ptrace.n ? (double)g_ptrace.dsum / g_ptrace.n / 1e6 : 0;
     double jit = g_ptrace.n ? (double)(g_ptrace.dmax - g_ptrace.dmin) / 1e6 : 0;
     fprintf(stderr, "pace: mode=%s speed=%d hz=%.2f k=%d work_ms=%.2f late_delay_ms=%.2f (avg %.2f) dt_ms=%.3f "
@@ -3361,11 +3498,268 @@ static __attribute__((noinline)) void pace_frame_after(void) {
     g_work.start = plat_ticks_ns();
 }
 
+/* ------------------------------------------------------------------ frame_rate 120: the 2:1 schedule
+ * (pacing.h "locked 120 Hz", docs/specs/SPEC-frame-interpolation.md 7). On a display at about 120 Hz with vsync, every
+ * 60 Hz tick is presented twice by plat_end_frame: the in-between picture (render/interp.h interp_present_take: the
+ * previous tick and this one at alpha 0.5, the top screen only - with two windows, the top window), then the canonical
+ * picture, at swap interval 1. The guest clock is the software grid (plat_sub_pace): no present moves it. A tick that
+ * may not show an in-between picture, a snapped or failed replay, a gap or a drop shows the canonical picture alone,
+ * as does a lost schedule until its retry (same interval 1, same grid); the display rate, vsync off, legacy pacing,
+ * the DRM lease and a hidden top window fall back to the normal 60 Hz pacing (plat_apply_vsync, pace_to). Debug > Speed other than 100 % shows
+ * no in-between pictures and paces with pace_to (the swap interval stays 1). With frame_rate 60 none of this runs:
+ * g_sub.active stays 0. */
+
+static int plat_frame_rate(void) { return g_fps_env ? g_fps_env : g_layout_cfg.frame_rate == 120 ? 120 : 60; }
+static int plat_sub_lost(void) { return g_sub.lost; }
+/* the primary window moved to another monitor: a loss and its backoff were the old one's (Codex 2026-12-15 F4). A new
+   trial; at another rate plat_apply_vsync's apply restarts the schedule as well */
+static void plat_sub_new_display(void) {
+    if (!g_sub.active) return;
+    pace_sub_restart(&g_sub);
+    g_sub.fails = g_sub.ok = 0;
+}
+/* SDL's Wayland backend keeps one swap interval for all windows (SDL_waylandopengles.c egl_swapinterval, read at each
+   swap): with two windows, the other window's interval 0 is the top one's too */
+static int plat_swap_interval_shared(void) {
+    const char *d = SDL_GetCurrentVideoDriver();
+    return d && !strcmp(d, "wayland");
+}
+/* the top screen is in the window that waits for vsync (two windows: the top one is shown) */
+static int plat_sub_window_ok(void) {
+    int lease = 0;
+#ifdef ALBW_DRM_LEASE
+    lease = g_lease;   /* the lease's panel flips on its own */
+#endif
+    return pace_sub_window_ok(g_separate, plat_vsync_window() == win, plat_swap_interval_shared(), lease);
+}
+static int plat_sub_check(int mode, float hz, int interval) {
+    if (plat_frame_rate() != 120) return PACE_SUB_OFF;
+    if (!g_pcfg.init) pace_cfg_load();
+    return pace_sub_eligible(1, g_sub_interp, g_pcfg.legacy, mode != LAYOUT_VSYNC_OFF, hz, interval, plat_sub_window_ok(),
+                             g_sub_force);
+}
+/* the top screen's window is on screen: a minimized or hidden one shows no picture, so none is made or presented for it */
+static int plat_sub_top_shown(void) {
+    return win && !(SDL_GetWindowFlags(win) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN));
+}
+/* the next tick's in-between picture: what the schedule wants (the replay runs in present_now) */
+static void plat_sub_alpha(void) {
+    if (!g_sub_interp_on) return;   /* frame_rate 60: the present is ALBW_INTERP_ALPHA's, as without frame_rate */
+    int want = g_sub.active && pace_sub_want_next(&g_sub) && (g_dbg_speed == 100 || g_sub_force) && plat_sub_top_shown();
+    interp_subframe_alpha(want ? PACE_SUB_ALPHA : 0.0f);
+}
+/* after plat_apply_vsync set the swap intervals (got: what the driver runs for the primary window) */
+static __attribute__((noinline)) void plat_sub_apply(int mode, float hz, int got) {
+    int pre = plat_sub_check(mode, hz, -1);
+    int r = pre != PACE_SUB_OK ? pre : plat_sub_check(mode, hz, got);   /* (lost too: it runs interval 1 as well) */
+    int was = g_sub.active;
+    g_sub.active = r == PACE_SUB_OK;
+    g_sub.force = g_sub_force;
+    if (g_sub.active && !was) {   /* (re)started: no gap to measure, nothing to drop, no late ticks from before */
+        pace_sub_restart(&g_sub);
+        pace_series_stop(&g_swap_series);   /* (no swap noted while it was off) */
+        g_sub_ever = 1;
+    }
+    if (r != g_sub_reason && plat_frame_rate() == 120) {
+        if (r == PACE_SUB_OK)
+            fprintf(stderr, "platform: frame rate 120: %.2f Hz display, swap interval %d: an in-between picture before every "
+                    "60 Hz frame%s\n", (double)hz, got, g_sub_force ? " (ALBW_FPS_FORCE)" : "");
+        else
+            fprintf(stderr, "platform: frame rate 120 is off here (%s, %.2f Hz display): 60 Hz pacing\n",
+                    pace_sub_reason_name(r), (double)hz);
+    }
+    g_sub_reason = r;
+    plat_sub_alpha();
+}
+/* frame_rate 60 <-> 120 (plat_init, the Esc menu): frame interpolation on / off for it, the swap interval (vsync: once
+ * the windows exist) */
+static __attribute__((noinline)) void plat_frame_rate_apply(int vsync) {
+    int on = plat_frame_rate() == 120;
+    /* ALBW_RENDER_EARLY=0 runs no frame interpolation producer (sdk/render_early.c): no in-between picture could ever be
+       made, so interpolation stays off and the schedule does not run (no frame interpolation here) */
+    int interp = on && albw_gfx_render_early_enabled();
+    if (interp || g_sub_interp_on) g_sub_interp = interp_subframes_enable(interp) && interp;
+    g_sub_interp_on = interp;
+    if (!on) {   /* the schedule's state goes; its counts stay for the final report */
+        g_sub.active = g_sub.lost = g_sub.drop_next = g_sub.have_last = 0;
+        g_sub.wait = 0;
+        g_sub.fails = g_sub.ok = 0;
+        pace_sub_win_clear(&g_sub);
+    }
+    if (vsync && win) plat_apply_vsync();
+}
+/* plat_init, after layout.cfg: ALBW_FPS=60|120 for this run (over frame_rate), ALBW_FPS_FORCE=1 (debug) */
+static __attribute__((noinline)) void plat_frame_rate_init(void) {
+    const char *e = getenv("ALBW_FPS");
+    if (e && *e) {
+        if (!strcmp(e, "60") || !strcmp(e, "120")) g_fps_env = atoi(e);
+        else fprintf(stderr, "ALBW_FPS=%s: expected 60 or 120 (ignored)\n", e);
+    }
+    g_sub_force = pace_env_flag(getenv("ALBW_FPS_FORCE"), 0);
+    plat_frame_rate_apply(0);   /* the windows set their swap intervals later (plat_set_windows) */
+}
+/* a primary swap returned at t: the swap-to-swap histogram. tick_end: the tick's last swap, also the interp_perf
+ * "present" series once per tick (its slot missed by a drop, its guest tick's lateness) */
+static void plat_swap_note(uint64_t t, int tick_end, uint32_t missed, uint64_t late) {
+    uint64_t d = pace_series_note(&g_swap_series, t);
+    if (d) {
+        pace_hist_add(&g_swap_hist, d);
+        if (tick_end) interp_perf_note_present(d, 0, missed, late);   /* queue depth: unknown (no feedback) */
+    }
+}
+/* plat_end_frame, before its composites: this tick's in-between picture first (1), or the canonical picture alone (0:
+ * g_present_top cleared - in the schedule the in-between picture is never shown alone) */
+static __attribute__((noinline)) int plat_sub_show(void) {
+    int top = (g_separate ? layout_separate_visible(&g_layout_cfg, SCREEN_TOP) : g_layout.visible[SCREEN_TOP]) &&
+              plat_sub_top_shown();
+    int ok = (g_dbg_speed == 100 || g_sub_force) && !g_menu_open && !g_menu_overlay && !g_layout_editing &&
+             g_layout_edit.mode == LAYOUT_EDIT_NONE && top;
+    /* the guest vblank of this present: one past the last one's when the grid is not real time (ALBW_FPS_FORCE at
+       another speed: the headless gates run unlimited, where the clock steps at every tick's pacing) */
+    uint64_t count = g_dbg_speed == 100 ? pace_clock_count(&g_clk, plat_ticks_ns()) : g_sub.last_count + 1;
+    uint64_t drops = g_sub.drops;
+    int s = pace_sub_show(&g_sub, g_present_top != 0, count, ok);
+    g_sub_dropped = g_sub.drops != drops;   /* this tick's in-between slot was given back (telemetry) */
+    if (!s) g_present_top = 0;
+    return s;
+}
+/* plat_end_frame, inside its block (the app core released), right before the canonical swap: present the in-between
+ * picture its composite drew into `w`, then draw the canonical composite there (the second composite: overlays as the
+ * first one drew them, nothing read). The primary swap that follows presents it */
+static __attribute__((noinline)) void plat_sub_present(SDL_Window *w) {
+    g_sub_a_call = plat_ticks_ns();
+    SDL_GL_SwapWindow(w);
+    g_sub_a_ret = plat_ticks_ns();
+    pace_hist_add(&g_swapa_hist, g_sub_a_ret - g_sub_a_call);
+    pace_hist_add(&g_swapa_win, g_sub_a_ret - g_sub_a_call);
+    plat_swap_note(g_sub_a_ret, 0, 0, 0);
+    g_comp_repeat = 1;
+    if (g_separate) {
+        Layout l;
+        plat_window_layout(SCREEN_TOP, &l);
+        plat_composite(&l);
+    } else {
+        plat_composite(&g_layout);
+    }
+    g_comp_repeat = 0;
+    g_sub_b_call = plat_ticks_ns();
+}
+/* a percentile in ms; one in the histogram's open-ended last bin is only a lower bound: ">40.94" */
+static const char *plat_pct_ms(char *buf, size_t n, const PaceHist *h, unsigned pct) {
+    uint64_t v = pace_hist_pct(h, pct), edge = (uint64_t)(PACE_HIST_BINS - 1) * PACE_HIST_BIN_NS;
+    if (h->n && v >= edge) snprintf(buf, n, ">%.2f", edge / 1e6);
+    else snprintf(buf, n, "%.3f", v / 1e6);
+    return buf;
+}
+static __attribute__((noinline)) void plat_sub_report(FILE *f, const char *tag) {
+    const PaceHist *h = &g_swap_hist, *a = &g_swapa_hist, *b = &g_swapb_hist, *lt = &g_late_hist;
+    const PaceHist *wa = &g_swapa_win, *wb = &g_swapb_win;
+    uint64_t canon = g_sub.snaps + g_sub.gaps + g_sub.drops;
+    /* half a refresh: a swap that waited this long waited for a refresh, not for the driver */
+    uint64_t half = g_vsync_hz > 1.0f ? (uint64_t)(0.5e9 / g_vsync_hz) : PACE_PERIOD_NS / 4;
+    char p[11][16];
+    fprintf(f, "pace-sub: %sframe rate 120 %s | ticks %llu: in-between %llu, canonical only %llu (snapped %llu, gap %llu, "
+            "dropped %llu) | late ticks %llu (%llu from the presents, %llu of them excused after a hitch or a scene "
+            "change), losses %llu (%llu ticks lost) | game's vblank wait: %llu ticks, %llu drops excused | swaps %llu: "
+            "interval p50 %s p95 %s p99 %s ms (min %.3f "
+            "max %.3f) | swap wait in-between p50 %s p99 %s, canonical p50 %s p99 %s ms | late p50 %s p99 %s "
+            "max %.3f ms | since the last line: swap wait p99 in-between %s, canonical %s ms; waits over half a "
+            "refresh: in-between %llu of %llu, canonical %llu of %llu\n", tag,
+            g_sub.active ? (g_sub.lost ? "lost (the canonical picture alone until the retry)" : "on")
+                         : pace_sub_reason_name(g_sub_reason),
+            (unsigned long long)g_sub.ticks, (unsigned long long)g_sub.subs, (unsigned long long)canon,
+            (unsigned long long)g_sub.snaps, (unsigned long long)g_sub.gaps, (unsigned long long)g_sub.drops,
+            (unsigned long long)g_sub.late_ticks, (unsigned long long)g_sub.present_late, (unsigned long long)g_sub.excused,
+            (unsigned long long)g_sub.losses,
+            (unsigned long long)g_sub.lost_ticks, (unsigned long long)g_sub.vwait_ticks,
+            (unsigned long long)g_sub.vwait_kept, (unsigned long long)h->n,
+            plat_pct_ms(p[0], 16, h, 50), plat_pct_ms(p[1], 16, h, 95), plat_pct_ms(p[2], 16, h, 99), h->min / 1e6,
+            h->max / 1e6, plat_pct_ms(p[3], 16, a, 50), plat_pct_ms(p[4], 16, a, 99), plat_pct_ms(p[5], 16, b, 50),
+            plat_pct_ms(p[6], 16, b, 99), plat_pct_ms(p[7], 16, lt, 50), plat_pct_ms(p[8], 16, lt, 99), lt->max / 1e6,
+            plat_pct_ms(p[9], 16, wa, 99), plat_pct_ms(p[10], 16, wb, 99), (unsigned long long)pace_hist_over(wa, half),
+            (unsigned long long)wa->n, (unsigned long long)pace_hist_over(wb, half), (unsigned long long)wb->n);
+    pace_hist_reset(&g_swapa_win);   /* the next line's window */
+    pace_hist_reset(&g_swapb_win);
+}
+static void plat_sub_final_report(void) {
+    if (g_sub_ever) plat_sub_report(stderr, "final ");
+}
+/* frame_rate 120, plat_end_frame's pacing: the software grid, a late tick starting at once (pace_soft_late_now) and
+ * never the vsync lock, so no present moves the guest clock; then the schedule's end of tick. Lost: the same grid at the
+ * same swap interval 1 (pace_sub_asks_interval1), the canonical picture alone, while the retry counts down - a loss or a
+ * retry changes neither the interval nor the clock. Debug > Speed other than 100 %: pace_to (the software pacer: interval
+ * 1 at ~120 Hz never locks). now: as frame_pace's; g_swap_ret: the canonical swap's return; g_work.end: the tick's
+ * submit (its last composite before the swaps); waited: the guest vblank the game's own wait inside this tick waited for
+ * (plat_vblank_waited; 0: none), blocked: how long those waits blocked: the tick is judged from the vblank after it when
+ * that is later and the tick's own work (g_work less blocked) fit in a tick (pace_sub_frame) */
+static __attribute__((noinline)) void plat_sub_pace(uint64_t now, uint64_t waited, uint64_t blocked) {
+    int ev, sub = g_sub_tick && g_swap_ret;   /* (no primary window presented: nothing was shown) */
+    if (g_dbg_speed != 100 && !g_sub_force) {
+        /* Debug > Speed (no in-between pictures): the normal pacer, as with frame_rate 60 (the swap interval stays 1 at
+           another speed: plat_apply_vsync does not follow Debug > Speed). No swap noted meanwhile */
+        pace_to(now, g_dbg_speed);
+        ev = pace_sub_end(&g_sub, 0, 0, 0);
+        pace_series_stop(&g_swap_series);
+    } else {
+        if (!g_pcfg.init) pace_cfg_load();
+        uint64_t late = 0, late_present = 0, late_vblank = 0;
+        if (g_dbg_speed == 100) {
+            uint64_t ret = g_swap_ret ? g_swap_ret : now;
+            /* one refresh of the display: what the canonical swap of a tick submitted past the vblank may wait for the
+               in-between picture's (pace_sub_late_present; unknown rate: half a tick) */
+            uint64_t refresh = g_vsync_hz > 1.0f ? (uint64_t)(1e9 / g_vsync_hz) : PACE_PERIOD_NS / 2;
+            /* the deadline: the vblank after the pacer's frame, or after the one the game itself waited for inside
+               the tick (PR #157 r3: that wait is not a lag) */
+            /* the tick's own work: from the pacer's return to its submit, less the game's waits (0: unknown; a
+               paused frame's or a resumed state's) - more than a tick of it is a lag whatever it waited for */
+            uint64_t span = !g_work.skip && g_work.start && g_work.end > g_work.start ? g_work.end - g_work.start : 0;
+            uint64_t work = span > blocked ? span - blocked : 0;
+            uint64_t fr = pace_sub_frame(&g_clk, g_clk_frame, waited, work);
+            late = pace_sub_late(&g_clk, fr, now);
+            late_vblank = pace_sub_late(&g_clk, g_clk_frame, now);
+            /* up to the canonical swap's return: not the work after it (Codex 2026-12-15 F2) */
+            late_present = pace_sub_late_present(&g_clk, fr, g_work.end, ret, refresh);
+            /* a hitch (an area load, a decode, a compile): its late presents are excused for a while (pacing.h) */
+            if (g_work.end && g_work.end <= ret) pace_sub_note_work(&g_sub, pace_sub_work_late(&g_clk, fr, g_work.end));
+            pace_sub_note_vwait(&g_sub, sub, fr != g_clk_frame, late_vblank, late);
+        }
+        g_pace.locked = 0;   /* as pace_to without the lock */
+        g_pace.last = 0;
+        g_late_prev_delay = 0;
+        if (g_sub.lost) {
+            pace_series_stop(&g_swap_series);   /* (the schedule's swap series: none noted while lost) */
+        } else {
+            if (g_swap_ret) {
+                if (sub) {
+                    pace_hist_add(&g_swapb_hist, g_swap_ret - g_sub_b_call);
+                    pace_hist_add(&g_swapb_win, g_swap_ret - g_sub_b_call);
+                }
+                /* the guest tick's delay: past the pacer's vblank (not the drop rule's deadline: GPT review F3) */
+                plat_swap_note(g_swap_ret, 1, (uint32_t)g_sub_dropped, late_vblank);
+            }
+            if (sub) pace_hist_add(&g_late_hist, late);
+        }
+        pace_soft(g_dbg_speed, 1);
+        ev = pace_sub_end(&g_sub, sub, late, late_present);
+    }
+    if (ev == PACE_SUB_EV_LOST)
+        fprintf(stderr, "platform: frame rate 120: %d ticks within %d came back late from their presents after their "
+                "in-between picture: the canonical picture alone (60 Hz, swap interval 1), retry in %ld ticks\n",
+                PACE_SUB_LOST_DROPS, PACE_SUB_LOST_WINDOW, g_sub.wait);
+    else if (ev == PACE_SUB_EV_TRY)
+        fprintf(stderr, "platform: frame rate 120: in-between pictures again\n");
+    plat_sub_alpha();
+    if (g_pcfg.trace && ++g_sub_report_n % 600 == 0) plat_sub_report(stderr, "");
+}
+
 /* plat_end_frame's pacing (Debug > Speed), out of its stack frame. swap_ret: the primary swap's return (0: no
  * primary swap), for pace_to's fast-swap test only (the Esc menu's own pace_to calls see 0) */
 static __attribute__((noinline)) void frame_pace(uint64_t now, uint64_t swap_ret) {
+    uint64_t waited = g_sub_waited, blocked = g_sub_blocked;   /* the game's own vblank waits in this tick (once a tick) */
+    g_sub_waited = g_sub_blocked = 0;
     g_swap_ret = swap_ret;
-    pace_to(now, g_dbg_speed);
+    if (g_sub.active) plat_sub_pace(now, waited, blocked);   /* frame_rate 120's schedule (also while lost: its retry) */
+    else pace_to(now, g_dbg_speed);
     g_swap_ret = 0;
     pace_frame_after();
 }
@@ -3457,7 +3851,11 @@ void plat_end_frame(void) {
     s2_apply();   /* a second display's Surface came or went */
 #endif
     plat_interp_geom();   /* after s2_apply: the second display's surface as this frame presents it */
-    g_present_top = interp_present_take();   /* 0 unless ALBW_INTERP_ALPHA's replay succeeded this present */
+    g_present_top = interp_present_take();   /* 0 unless ALBW_INTERP_ALPHA's / frame_rate 120's replay succeeded */
+    /* frame_rate 120: the in-between picture is composited first and presented before the canonical one
+       (plat_sub_present); 0: the canonical picture alone. Never with frame_rate 60 (g_sub.active 0) */
+    g_sub_tick = g_sub.active ? plat_sub_show() : 0;
+    g_comp_sub = g_sub_tick;
     if (!g_separate) {
         plat_layout_update();
 #ifdef ALBW_DRM_LEASE
@@ -3498,6 +3896,7 @@ void plat_end_frame(void) {
         }
     }
     g_present_top = 0;   /* this present's composites are done: never shown again (stale) */
+    g_comp_sub = 0;
     /* swap + pacing block the calling thread; when that is a game thread (os.c app-core
      * scheduling) the other game threads run meanwhile, as during a 3DS vblank wait */
     if (last) perf_present_snap();   /* perf metrics: counters and area while the core is still held */
@@ -3505,6 +3904,7 @@ void plat_end_frame(void) {
     uint64_t swap_ret = 0;   /* the primary swap's return: the pacer's fast-swap test (pace_to) */
     if (last) {   /* the primary present: a frame ends here (perf metrics) */
         perf_present_begin();
+        if (g_sub_tick) plat_sub_present(last);   /* frame_rate 120: the in-between picture, then the canonical composite */
         SDL_GL_SwapWindow(last);
         swap_ret = plat_ticks_ns();
         perf_present_end(swap_ret);
@@ -3539,22 +3939,28 @@ void plat_end_frame(void) {
     perf_pace_begin();
     frame_pace(now, swap_ret);
     perf_pace_end();
-    {   /* Debug > Show FPS: game frames per second in the window title, updated twice a second */
-        static uint64_t t0; static int n, shown;
+    {   /* Debug > Show FPS: game frames per second in the window title, updated twice a second; with frame_rate 120's
+           schedule also the pictures presented a second (the in-between ones too: swaps issued; no
+           platform reports which ones the compositor showed, SPEC 8.4 gate (2)) */
+        static uint64_t t0; static int n, pics, shown;
         n++;
+        pics += 1 + (g_sub_tick != 0);
         uint64_t t = plat_ticks_ns();
         if (!t0) t0 = t;
         if (t - t0 >= 500000000ull || shown != g_dbg_show_fps || g_title_dirty) {
             int len = 0;
             g_title_fps[0] = 0;
-            if (g_dbg_show_fps) len = snprintf(g_title_fps, sizeof g_title_fps, " - %.1f fps", n * 1e9 / (double)(t - t0 ? t - t0 : 1));
+            double dt = (double)(t - t0 ? t - t0 : 1);
+            if (g_dbg_show_fps)
+                len = g_sub.active ? snprintf(g_title_fps, sizeof g_title_fps, " - %.1f fps | %.0f Hz", n * 1e9 / dt, pics * 1e9 / dt)
+                                   : snprintf(g_title_fps, sizeof g_title_fps, " - %.1f fps", n * 1e9 / dt);
             if (g_title_msg && len >= 0 && (size_t)len < sizeof g_title_fps)
                 snprintf(g_title_fps + len, sizeof g_title_fps - (size_t)len, "  [%s]", g_title_msg);
             if (g_dbg_show_fps || shown || g_title_dirty) plat_layout_title();
             g_title_dirty = 0;
             shown = g_dbg_show_fps;
             t0 = t;
-            n = 0;
+            n = pics = 0;
         }
     }
     perf_core_wait_begin();   /* perf metrics: getting the core back is core_wait, not frame work */

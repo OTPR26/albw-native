@@ -33,14 +33,16 @@
  *   00170558             model draw element: world matrix -> UnivReg (or identity -> WrldMtx), then
  *                        the mesh producers below / 005681C0 (decomp, blob CALLs only)
  *   005683D0             skinned mesh: per sub-mesh bone palette (world x inverse bind for smooth,
- *                        world for rigid) -> UnivReg, sub-mesh blob CALL
- *   00568224, 00568798   culled index lists (room meshes): bone / bools / draws
+ *                        world for rigid) -> UnivReg, sub-mesh blob CALL (skinned_mesh_rec)
+ *   00568224, 00568798   culled index lists (room meshes): bone / bools / draws (list_mesh_rec)
  *   00565204             material uniforms: combiner constants, blend colour, texture matrices
  *                        (c11-c18) + TexTran, border colours, MatAmbi / MatDiff
  *   00170378             NormMtx (c3) + hemisphere lighting constants
  * With frame interpolation on, each unskinned world-matrix write (00170558, 00387E58, 002C3870) is
  * preceded by a 2-word model tag, the model's static identity (ctx_model_mtx34, render/h3d.h
- * H3D_INTERP_TAG); off, nothing is added.
+ * H3D_INTERP_TAG), and each bone-palette write (005683D0, 00568224) followed by a 2-word palette tag
+ * (ctx_pal_tag: skeleton, mesh, sub-mesh / cull bone, model, matrix count, kind; the model instance
+ * plumbed from 00170558 / 00387E58); off (or ALBW_INTERP_SKIN=0 for the palette tags), nothing is added.
  * Matrices are read from the game's objects when the producer runs (each frame), so animation
  * computed by the game's own code is what gets drawn.
  *
@@ -1813,6 +1815,20 @@ static void ctx_model_mtx34(uint32_t *ctx, int reg, const float *m, uint32_t mod
     ctx_mtx34(ctx, reg, m);
 }
 
+/* Frame interpolation, skinned-palette scope (render/h3d.h H3D_TAG_PALETTE, render/interp.h): right AFTER a bone-palette
+ * write (registers reg .. reg + 3 nb - 1), its static identity: skeleton instance, mesh, sub-mesh index (path 0, 005683D0)
+ * or cull bone (path 1, 00568224), the model instance (0: unknown), the matrix count and the skinning kind. The renderer
+ * snapshots the skeleton when the kick executes the tag inside a capture. Only while interp_skin_tags_wanted()
+ * (interpolation on and not ALBW_INTERP_SKIN=0, decided on the host side: no static here); off, the stream is exactly
+ * what it is without it. 2 words after the palette ops' 2 each, where the original wrote >= 16 for the palette alone. */
+static void ctx_pal_tag(uint32_t *ctx, int reg, uint32_t skel, uint32_t mesh, uint32_t model, uint32_t idx, uint32_t nb,
+                        uint32_t kind, uint32_t path) {
+    if (!interp_skin_tags_wanted()) return;
+    ROp op;
+    h3d_pal_tag_pack(&op, reg, skel, mesh, model, idx, nb, kind, path);
+    ctx_rec(ctx, &op);
+}
+
 /* mesh -> its culling entry (model +0x68, 0x1C bytes per mesh, mesh index = (mesh - model+0x40) / 0x38) */
 static uint32_t mesh_cull(uint32_t mesh) {
     uint32_t model = G32(mesh, 0x2C);
@@ -1830,16 +1846,21 @@ static void list_draws(uint32_t *ctx, uint32_t list) {
  * u32, u8 count @+8}, uniform location (UnivReg, start register @+2)): CALL enable blob, the bone
  * of the mesh's culling entry (flags +0x1A) -> UnivReg, bools = culling flags (+0x18), one
  * draw per list entry (index word = offset | 16-bit flag, as 0x227), CALL disable blob. Caller
- * 00170558. High. */
-void func_00568224(uint32_t mesh, uint32_t *ctx, uint32_t skel, uint32_t *list, uint32_t loc) {
+ * 00170558 (through list_mesh_rec, with its model instance). High. */
+static void list_mesh_rec(uint32_t mesh, uint32_t *ctx, uint32_t skel, uint32_t *list, uint32_t loc, uint32_t model) {
     func_003CC090(ctx, G32(mesh, 0x08), G32(mesh, 0x0C) << 2, GPTR_OF(list));
     uint32_t cull = mesh_cull(mesh);
+    uint32_t bone = G16(cull, 0x1A);
     float m[12];
-    read_mtx(G32(skel, 0x14) + (uint32_t)G16(cull, 0x1A) * 0x30, m, 12);
+    read_mtx(G32(skel, 0x14) + bone * 0x30, m, 12);
     ctx_mtx34(ctx, G8(loc, 2), m);
+    ctx_pal_tag(ctx, G8(loc, 2), skel, mesh, model, bone, 1, 0, 1);   /* path 1: one rigid matrix, the cull bone */
     ctx_bools(ctx, G16(cull, 0x18));
     if (list) list_draws(ctx, GPTR_OF(list));
     func_003CC090(ctx, G32(mesh, 0x18), G32(mesh, 0x1C) << 2, GPTR_OF(list));
+}
+void func_00568224(uint32_t mesh, uint32_t *ctx, uint32_t skel, uint32_t *list, uint32_t loc) {
+    list_mesh_rec(mesh, ctx, skel, list, loc, 0);   /* model unknown (no compiled caller passes through here) */
 }
 
 /* USA 00568798  unskinned mesh from a visible index-buffer list (mesh, ctx, list, x): like
@@ -1856,8 +1877,9 @@ void func_00568798(uint32_t mesh, uint32_t *ctx, uint32_t *list, uint32_t x) {
  * +0x2C blob): skinning bit 0 (smooth): palette[i] = world[bone] x inverse bind (model +0x70
  * skeleton, 0x64 per bone, +0x2C) (00114E74), bit 1 (rigid): world[bone], none: world[palette[0]]
  * -> UnivReg (3 registers per bone), then CALL the sub-mesh blob (bools + draw); CALL disable
- * blob. Callers 00170558, 00387E58. High. */
-void func_005683D0(uint32_t mesh, uint32_t *ctx, uint32_t skel, uint32_t loc) {
+ * blob. Callers 00170558, 00387E58 (through skinned_mesh_rec, with their model instance). With
+ * frame interpolation on, a palette tag follows each palette write (ctx_pal_tag). High. */
+static void skinned_mesh_rec(uint32_t mesh, uint32_t *ctx, uint32_t skel, uint32_t loc, uint32_t model) {
     func_003CC090(ctx, G32(mesh, 0x08), G32(mesh, 0x0C) << 2, loc);
     uint32_t subs = G32(mesh, 0x10), nsub = G32(mesh, 0x14);
     uint32_t world = G32(skel, 0x14), bones = G32(G32(mesh, 0x2C), 0x70);
@@ -1885,11 +1907,17 @@ void func_005683D0(uint32_t mesh, uint32_t *ctx, uint32_t skel, uint32_t loc) {
                 }
             }
         }
-        if (nb) ctx_floats(ctx, reg, pal, (int)nb * 3);
+        if (nb) {
+            ctx_floats(ctx, reg, pal, (int)nb * 3);
+            ctx_pal_tag(ctx, reg, skel, mesh, model, s, nb, kind & 3u, 0);   /* path 0: sub-mesh s */
+        }
         uint32_t blob = G32(sm, 0x2C);
         if (blob) func_003CC090(ctx, blob, G32(sm, 0x30) << 2, 0);
     }
     func_003CC090(ctx, G32(mesh, 0x18), G32(mesh, 0x1C) << 2, 0);
+}
+void func_005683D0(uint32_t mesh, uint32_t *ctx, uint32_t skel, uint32_t loc) {
+    skinned_mesh_rec(mesh, ctx, skel, loc, 0);   /* model unknown (no compiled caller passes through here) */
 }
 
 /* EU data addresses (USA and EU data layouts are identical, native/sdk/memory.c convention) */
@@ -2094,8 +2122,8 @@ void func_00170558(uint32_t elem, uint32_t *ctx, uint32_t x, uint32_t y) {
         if (nc) lists = 0;
     }
     if (G8(model, 0x16B)) {
-        if (lists) func_00568224(mesh, ctx, G32(model, 0x24), element_list(elem, model), loc + 0x18);
-        else func_005683D0(mesh, ctx, G32(model, 0x24), loc + 0x18);
+        if (lists) list_mesh_rec(mesh, ctx, G32(model, 0x24), element_list(elem, model), loc + 0x18, model);
+        else skinned_mesh_rec(mesh, ctx, G32(model, 0x24), loc + 0x18, model);
     } else {
         if (lists) func_00568798(mesh, ctx, element_list(elem, model), 0);
         else func_005681C0(mesh, ctx, 0, y);
@@ -2141,7 +2169,7 @@ void func_00387E58(uint32_t obj, uint32_t *ctx, uint32_t loc, uint32_t x) {
     for (int32_t i = 0; i < n; i++) {
         uint32_t mesh = G32(meshes, 0) + (uint32_t)i * 0x38;
         if (!G8(model, 0x16B)) func_005681C0(mesh, ctx, 0, 0);
-        else func_005683D0(mesh, ctx, G32(model, 0x24), loc + 0x18);
+        else skinned_mesh_rec(mesh, ctx, G32(model, 0x24), loc + 0x18, model);
     }
 }
 

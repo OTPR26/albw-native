@@ -19,9 +19,11 @@ static void user_cfg(LayoutConfig *c) {
     c->separate = 0;
     c->single_screen = 1;
     c->widescreen = 1;
+    c->ss_start = 0;
     c->render_scale = 8;
     c->custom_front = 1;
     c->vsync = LAYOUT_VSYNC_OFF;
+    c->frame_rate = 120;
     c->fullscreen = 1;
     c->brightness = 120;
     c->language = 6;
@@ -34,9 +36,11 @@ static void check_same(const LayoutConfig *a, const LayoutConfig *b) {
     CHECK(a->separate == b->separate);
     CHECK(a->single_screen == b->single_screen);
     CHECK(a->widescreen == b->widescreen);
+    CHECK(a->ss_start == b->ss_start);
     CHECK(a->render_scale == b->render_scale);
     CHECK(a->custom_front == b->custom_front);
     CHECK(a->vsync == b->vsync);
+    CHECK(a->frame_rate == b->frame_rate);
     CHECK(a->fullscreen == b->fullscreen);
     CHECK(a->brightness == b->brightness);
     CHECK(a->language == b->language);
@@ -163,6 +167,49 @@ static void test_qol_keys(const char *dir) {
     CHECK(layout_save(&c, path) == 0 && layout_load(&d, path) == 0 && d.audio_device[0] == 0);
 }
 
+/* frame_rate 60 | 120 (Esc > Display > Frame rate): 60 by default and for anything else, saved and read back */
+static void test_frame_rate(const char *dir) {
+    char path[512];
+    snprintf(path, sizeof path, "%s/fr.cfg", dir);
+    LayoutConfig c, d;
+    layout_defaults(&c);
+    CHECK(c.frame_rate == 60);
+    c.frame_rate = 120;
+    CHECK(layout_save(&c, path) == 0 && layout_load(&d, path) == 0 && d.frame_rate == 120);
+    c.frame_rate = 60;
+    CHECK(layout_save(&c, path) == 0 && layout_load(&d, path) == 0 && d.frame_rate == 60);
+    /* an out-of-range value in memory is written as 60 */
+    c.frame_rate = 144;
+    CHECK(layout_save(&c, path) == 0 && layout_load(&d, path) == 0 && d.frame_rate == 60);
+    /* the file says frame_rate (the written key) */
+    c.frame_rate = 120;
+    CHECK(layout_save(&c, path) == 0);
+    FILE *f = fopen(path, "r");
+    CHECK(f != NULL);
+    int seen = 0;
+    char line[256];
+    while (f && fgets(line, sizeof line, f)) seen += !strcmp(line, "frame_rate 120\n");
+    if (f) fclose(f);
+    CHECK(seen == 1);
+    /* values other than 60 / 120 keep the default (144 is cut, D8; no match / unlocked yet) */
+    static const char *const bad[] = {"frame_rate 144\n", "frame_rate 0\n", "frame_rate -120\n", "frame_rate fast\n",
+                                      "frame_rate 120abc\n", "frame_rate\n", "frame_rate 1200\n"};
+    for (unsigned i = 0; i < sizeof bad / sizeof *bad; i++) {
+        f = fopen(path, "w");
+        CHECK(f != NULL);
+        if (!f) return;
+        fputs(bad[i], f);
+        fclose(f);
+        CHECK(layout_load(&d, path) == 0 && d.frame_rate == 60);
+    }
+    f = fopen(path, "w");
+    CHECK(f != NULL);
+    if (!f) return;
+    fputs("frame_rate 120\n", f);
+    fclose(f);
+    CHECK(layout_load(&d, path) == 0 && d.frame_rate == 120);
+}
+
 /* a layout.cfg from a build without the vsync key: everything else is read, vsync stays auto */
 static void test_old_file(const char *dir) {
     char path[512];
@@ -177,6 +224,7 @@ static void test_old_file(const char *dir) {
     CHECK(layout_load(&c, path) == 0);
     CHECK(c.separate == 0 && c.render_scale == 8 && c.single_screen == 1 && c.widescreen == 1);
     CHECK(c.vsync == LAYOUT_VSYNC_AUTO);
+    CHECK(c.frame_rate == 60);   /* a file from before frame_rate: 60 */
     CHECK(c.fullscreen == 0);
     CHECK(c.rumble_low_hp == 0);
     CHECK(c.window[0].has_size && c.window[0].w == 2880 && c.window[0].h == 1620);
@@ -220,6 +268,7 @@ int main(void) {
     test_round_trip(dir);
     test_old_file(dir);
     test_qol_keys(dir);
+    test_frame_rate(dir);
     char cmd[600];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);
     if (system(cmd)) fprintf(stderr, "warning: could not remove %s\n", dir);

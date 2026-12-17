@@ -130,6 +130,7 @@ mkdir -p "$OUT/mesa"
 cp "$MESA"/x86/{opengl32.dll,libgallium_wgl.dll} "$OUT/mesa/" 2>/dev/null || cp "$MESA"/x86/*.dll "$OUT/mesa/"
 cp windows/HOW_TO_PLAY.txt "$OUT/HOW TO PLAY.txt"
 [[ -f VERSION ]] && cp VERSION "$OUT/VERSION"
+bash packaging/copy_licenses.sh "$OUT/licenses"
 cp packaging/recomplauncher.json "$OUT/recomplauncher.json"   # RecompLauncher: at the top of the zip (issue 20)
 mkdir -p "$OUT/roms"
 printf "Put your decrypted .3ds file (European release) in this folder, then double-click ALBW.exe.\r\n" > "$OUT/roms/PUT YOUR 3DS FILE HERE.txt"

@@ -71,7 +71,8 @@ static const char *perf_mode(void) {
     int speed = g_dbg_speed;
     int locked = speed == 100 && g_vsync_lock && g_pace.locked;
     return g_pcfg.legacy ? (locked ? "legacy-vsync-lock" : "legacy")
-         : speed <= 0 ? "unlimited" : speed != 100 ? "speed" : locked ? "vsync-lock" : g_vsync_k ? "soft+vsync" : "soft";
+         : speed <= 0 ? "unlimited" : speed != 100 ? "speed" : locked ? "vsync-lock"
+         : g_sub.active ? (g_sub.lost ? "120-lost" : "120-subframes") : g_vsync_k ? "soft+vsync" : "soft";
 }
 /* the pacer's period P (pace_frame_after), 0 when unlimited */
 static uint64_t perf_period_ns(void) {

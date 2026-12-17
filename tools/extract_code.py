@@ -72,14 +72,45 @@ def main():
                 code = f.read(size)
         if code is None:
             sys.exit("no plaintext .code in the ExeFS: the ROM is encrypted (decrypt your dump first)")
+    # rebuilds: the stored .code is reused when this ROM's raw .code (as read above, before the slow
+    # pure-Python decompression) is the one it was extracted from, and the file still is the European
+    # .code; anything else (another ROM, a damaged file) extracts and checks again
+    key = source_key(code, exheader[0xD] & 1)
+    if os.environ.get("ALBW_BUILD_CACHE", "1") != "0" and up_to_date(a.out, key):
+        print("%s up to date (European release)" % a.out)
+        return
     if exheader[0xD] & 1:
         code = blz_decompress(code)
     sha = hashlib.sha1(code).hexdigest()
     if sha != EU_SHA1:
         sys.exit("this .code (sha1 %s) is not the European release the port needs (%s)" % (sha, EU_SHA1))
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+    if os.path.exists(a.out + KEY_SUFFIX):
+        os.remove(a.out + KEY_SUFFIX)
     open(a.out, "wb").write(code)
+    with open(a.out + KEY_SUFFIX, "w") as fh:
+        fh.write(key + "\n")
     print("wrote %s (%d bytes, European release)" % (a.out, len(code)))
+
+
+KEY_SUFFIX = ".key"
+
+
+def source_key(raw, compressed):
+    """What a stored .code was extracted from: the ExeFS .code bytes as read from the ROM."""
+    return "%s sha256:%s" % ("blz" if compressed else "raw", hashlib.sha256(raw).hexdigest())
+
+
+def up_to_date(out, key):
+    """True when out holds the European .code extracted from the raw .code whose key is key."""
+    try:
+        with open(out + KEY_SUFFIX) as fh:
+            if fh.read().strip() != key:
+                return False
+        with open(out, "rb") as fh:
+            return hashlib.sha1(fh.read()).hexdigest() == EU_SHA1
+    except OSError:
+        return False
 
 
 if __name__ == "__main__":

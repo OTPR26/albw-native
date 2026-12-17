@@ -174,9 +174,17 @@ Since v0.4.0 the Esc menu is a scalable, responsive interface grouped into six s
   folder (save sets), Language, Reset game, Quit.
 - **Display**: Fullscreen, Resolution (1x–8x), Widescreen, Zoom & Live Zoom Preview (`P`),
   Brightness, Contrast, Colour vision (Protanopia / Deuteranopia / Tritanopia), Filter, Integer
-  scale, VSync (`Auto | On | Off`, single-clock 60 Hz pacing for high-refresh/VRR displays), Menu UI
-  Scale, Pause menu layout.
-- **Screens**: Windows (one / two), Single-screen mode, Corner X/Y/B HUD items (when single-screen
+  scale, VSync (`Auto | On | Off`, single-clock 60 Hz pacing for high-refresh/VRR displays), Frame
+  rate (`60 Hz | 120 Hz`, [below](#120-hz-frame-rate-experimental)), Menu UI Scale, Pause menu layout.
+  VSync `Auto` waits k refreshes per frame on a k x 60 Hz display (60, 120, 180, 240 Hz) and uses no
+  vsync plus the 60 Hz pacer at other rates (144, 165 Hz). On Windows it waits at most one refresh: at
+  120 / 180 / 240 Hz it runs like `On` (one refresh per swap plus the 60 Hz pacer), because a longer wait
+  can be stretched by a VRR display and slow the game. There, when a frame's swap comes back after its
+  60 Hz slot, the next frame starts at once instead of waiting for the slot after, so a slower PC (10-16
+  ms a frame) whose driver holds each swap to the next refresh stays near 60 fps rather than 30.
+  `ALBW_PACE_LATE_NOW=0` turns that off. While frame rate 120 runs, it asks one plain refresh per
+  picture itself, with VSync `Auto` or `On` ([below](#120-hz-frame-rate-experimental)).
+- **Screens**: Windows (one / two), Single-screen mode, Open Items with and Corner X/Y/B HUD items (when single-screen
   mode is on), Layout preset, Swap screens, Edit layout (plus On-screen controls and Second display
   on Android).
 - **Controls**: Master volume, Audio playback device switcher (live), Target device (Keyboard /
@@ -189,6 +197,41 @@ Since v0.4.0 the Esc menu is a scalable, responsive interface grouped into six s
 - **Advanced**: Background pause / mute / controller input, Prewarm shaders (`At startup | In game`),
   Show FPS (`Off | Overlay | Title`), Emulation speed, Logging, Particles, Fog, and Warp / Spawn
   enemy debug tools.
+
+### 120 Hz frame rate (experimental)
+
+`Esc > Display > Frame rate` switches between `60 Hz` (the default) and `120 Hz`. It is saved as
+`frame_rate 60 | 120` in `layout.cfg`; `ALBW_FPS=120` (or `60`) overrides it for one run.
+
+The game itself always runs at 60 frames a second. At 120 Hz every game frame is shown twice: first a
+picture halfway between the previous frame and this one, then the frame itself, one 120 Hz refresh
+later. The in-between picture is drawn by replaying the frame's draws with interpolated positions; it
+changes nothing in the game itself (save states and recorded inputs behave as at 60 Hz). A change
+starts to show in the in-between picture and is complete one refresh (about 8 ms) later.
+
+What to expect:
+
+- **Smoother:** the camera, animated characters (Link, enemies, NPCs: their poses are blended joint by
+  joint), and objects that move as a whole (props, platforms, carried items, most scenery motion). Lights
+  follow the camera. A character whose pose jumps (a teleport, a cut in its animation) shows the game frame
+  for that frame instead.
+- **Still 60 Hz:** particles and some texture animation (flowing water, scrolling surfaces) update once per
+  game frame for now.
+- **Needs** a display running at about 120 Hz (119.88 or 120) with VSync `Auto` or `On`, and the
+  desktop (SDL) build; not on Android. Elsewhere (60, 144 or 240 Hz, VSync off, Debug > Speed other
+  than 100 %, two windows on Wayland) the setting stays saved but the game paces at 60 Hz as usual; the menu shows
+  `120 Hz (inactive)`. If the display cannot show two pictures a frame in time, the game shows each frame
+  once (60 Hz) for a few seconds and tries again (`120 Hz (60 for now)`); the game itself keeps its 60 frames a second, as with frame rate 60.
+  The slow frames of an area load do not count against it.
+- **Show FPS** reads `60.0 FPS | 120 Hz` while it runs: the game's frames a second, then the pictures the game presents a second
+  (the in-between ones too; what the compositor or display then skips, if anything, is not measured). `| 60 Hz` means
+  each frame is presented once for now.
+- It costs some CPU and GPU time per frame (the capture and one replay). The 60 Hz default costs nothing.
+
+For smoothing of the whole picture, including particles, external frame generation works
+on top of the 60 Hz game: for example Lossless Scaling (Windows), AMD Fluid Motion Frames (AFMF) or
+NVIDIA Smooth Motion, where your GPU and driver support them. Those generate the in-between pictures
+from the finished image, with their own trade-offs (added latency, artefacts around moving edges).
 
 ### Single-screen mode
 
@@ -206,7 +249,10 @@ One window shows one screen at a time – handy on a laptop, TV or the Steam Dec
 - During a tutorial or event, use the same **right stick** click or **Tab** to see
   a requested touch button. The event keeps running. Press **A** on the button
   and release it. Close the overlay to resume normal dialogue controls.
-- **Start** goes to the game, including its pause menu. In the opening, press
+- **Start** opens the Items menu and pauses the game; **Start** or **B** closes it. **Select** opens the
+  game's own pause menu. To have Start open the pause menu instead, set
+  `Esc > Screens > Open Items with` to `Tab / right stick`.
+- In cutscenes **Start** goes to the game. In the opening, press
   **Start** to reveal Skip, then **Tab** or the **right stick** and **A** to tap it.
   Some demos have just the Skip button and no separate cursor.
 - At the file select the save list (bottom screen) is shown by itself; the game switches back to
@@ -217,6 +263,12 @@ One window shows one screen at a time – handy on a laptop, TV or the Steam Dec
 
 Saves and save states live in `~/.local/share/albw-port/`, settings in `~/.config/albw-port/`
 (on Windows: `%USERPROFILE%\.local\share\albw-port\` and `%USERPROFILE%\.config\albw-port\`).
+
+The port keeps copies of your saves in `save/backup/`: `latest` is the last complete save, and
+`auto-01` (newest) to `auto-10` are the saves found when the game started. A damaged or missing save
+file is put back from there by itself; with no copy of it, that slot becomes empty and the others are
+kept. To go back by hand, close the game and copy the four `.bin` files from one of these folders
+into `save/savedata/`.
 
 ### Language
 

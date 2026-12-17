@@ -81,6 +81,11 @@ C
 gcc -m32 -I/work/build/deps/sdl3-i686/include /tmp/sdl_drivers.c -L/work/build/deps/sdl3-i686/lib -lSDL3 -o /tmp/sdl_drivers \
     && LD_LIBRARY_PATH=/work/build/deps/sdl3-i686/lib /tmp/sdl_drivers || { echo "SDL3 lacks the wayland or x11 video driver"; exit 1; }
 cp -r /src/tools /src/packaging /work/
+# the licence texts (packaging/copy_licenses.sh)
+cp /src/LICENSE /src/LICENSE.MIT /work/
+mkdir -p /work/third_party/wayland /work/native/render
+cp /src/third_party/wayland/COPYING-* /work/third_party/wayland/
+cp /src/native/render/stb_image.h /work/native/render/
 cp /src/VERSION /work/ 2>/dev/null || true
 cp /src/build/albw /work/build/
 # the game must not export native/platform/gl.h's GL function pointers: they would interpose libGL for

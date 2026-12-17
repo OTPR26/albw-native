@@ -624,6 +624,29 @@ suite_platform_standalone() {
     awk '/case SDL_EVENT_MOUSE_MOTION:/ { m = 1 } m && /layout_edit_update\(/ { u = 1 } m && u && /interp_note_cfg_event\(INTERP_CFG_RESIZE\)/ { ok = 1 }
          m && /return 1;/ && u { exit } END { exit !ok }' native/platform/platform.c \
         || { echo "platform.c: the layout drag (MOUSE_MOTION) must bump INTERP_CFG_RESIZE" >&2; return 1; }
+    # vsync auto: plat_apply_vsync asks pace_vsync_ask, whose auto term is pace_vsync_auto, for the build's own rule
+    # (one refresh on Windows, PR #159; pacing_test test_vsync_ask), in code inside plat_apply_vsync
+    awk '/^static void plat_apply_vsync\(void\) \{/ { f = 1 } f && /^}/ { exit }
+         f && /^[ \t]+int want = pace_vsync_ask\(mode == LAYOUT_VSYNC_OFF, mode == LAYOUT_VSYNC_ON, sub, hz, PACE_VSYNC_AUTO_ONE_REFRESH,$/ { ok = 1 }
+         END { exit !ok }' native/platform/platform.c \
+        || { echo "platform.c: plat_apply_vsync must call pace_vsync_ask(..., sub, hz, PACE_VSYNC_AUTO_ONE_REFRESH, ...)" >&2; return 1; }
+    # capped vsync auto starts the next frame at once after a late one (PR #159 F1 C, pacing_test
+    # test_vsync_auto_late_now): plat_apply_vsync sets the flag from the build's own rule and the interval the driver
+    # runs, only when auto's own rule set the interval (not frame_rate 120's schedule: && !sub), in code (not a
+    # comment); pace_to hands pace_soft pace_late_now_on itself (not negated, not and-ed with anything), and pace_soft
+    # runs pace_soft_late_now under its late_now parameter (PR #157: frame_rate 120's schedule passes 1)
+    awk '/^static void plat_apply_vsync\(void\) \{/ { f = 1 } f && /^}/ { exit }
+         f && /^[ \t]+g_vsync_auto_capped = pace_vsync_auto_capped\(mode == LAYOUT_VSYNC_AUTO && !sub, hz, PACE_VSYNC_AUTO_ONE_REFRESH, got\);/ { ok = 1 }
+         END { exit !ok }' native/platform/platform.c \
+        || { echo "platform.c: plat_apply_vsync must set g_vsync_auto_capped = pace_vsync_auto_capped(mode == LAYOUT_VSYNC_AUTO && !sub, hz, PACE_VSYNC_AUTO_ONE_REFRESH, got)" >&2; return 1; }
+    awk '/^static __attribute__\(\(noinline\)\) void pace_to\(/ { f = 1 } f && /^}/ { exit }
+         f && /^[ \t]+else pace_soft\(speed, pace_late_now_on\(g_pcfg\.late_now, g_pcfg\.late_now_set, g_vsync_auto_capped\)\);$/ { ok = 1 }
+         END { exit !ok }' native/platform/platform.c \
+        || { echo "platform.c: pace_to must call pace_soft(speed, pace_late_now_on(g_pcfg.late_now, g_pcfg.late_now_set, g_vsync_auto_capped))" >&2; return 1; }
+    awk '/^static __attribute__\(\(noinline\)\) void pace_soft\(int speed, int late_now\)/ { f = 1 } f && /^}/ { exit }
+         f && /^[ \t]+if \(late_now\) target = pace_soft_late_now\(&g_clk, &g_clk_frame, t, ev, target\);/ { ok = 1 }
+         END { exit !ok }' native/platform/platform.c \
+        || { echo "platform.c: pace_soft must run pace_soft_late_now under if (late_now)" >&2; return 1; }
     for m in "${ARCHES[@]}"; do
         bash native/sdk/test/menu_control_test.sh "$m" || return 1
         if [[ "$m" == 32 ]]; then
@@ -638,6 +661,10 @@ suite_platform_standalone() {
         clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror \
             native/platform/test/pacing_test.c -o "$TMP/pacing_test$m" || return 1
         "$TMP/pacing_test$m" || return 1
+        # the Windows build's rules (-DALBW_WINDOWS, windows/build_windows.sh): vsync auto at most one refresh
+        clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror -DALBW_WINDOWS \
+            native/platform/test/pacing_test.c -o "$TMP/pacing_test_win$m" || return 1
+        "$TMP/pacing_test_win$m" || return 1
         # perf metrics: window statistics, attribution, state machine, output strings (SPEC-perf-metrics 6)
         clang -m"$m" -std=gnu11 -O1 -msse2 -mfpmath=sse -ffp-contract=off -Wall -Wextra -Werror \
             native/platform/test/perfstats_test.c -lm -o "$TMP/perfstats_test$m" || return 1
@@ -890,6 +917,11 @@ suite_runtime_ss_compile() {
         clang "${cf[@]}" "${SDL_CFLAGS[@]}" -fms-extensions -ffunction-sections -fdata-sections -Wl,--gc-sections \
             native/arabic/state_test.c native/sdk/fs.c native/runtime/pmem.c -o "$TMP/arabic_state_$m" || return 1
         "$TMP/arabic_state_$m" || return 1
+        # save files: backups, repair, no reset over existing saves (GitHub #139, sdk/save_guard.h)
+        clang "${cf[@]}" "${SDL_CFLAGS[@]}" -DSG_READ_TRIES=2 -Wno-unused-function -fms-extensions -ffunction-sections -fdata-sections -Wl,--gc-sections \
+            native/sdk/test/save_guard_test.c native/sdk/fs.c native/runtime/pmem.c -o "$TMP/save_guard_$m" || return 1
+        rm -rf "$TMP/saves_$m"; mkdir "$TMP/saves_$m" || return 1
+        "$TMP/save_guard_$m" "$TMP/saves_$m" || return 1
         # --defsym aliases take their function's size, not the padding span (GitHub #79); a
         # misaligned typed access traps (the SYMS trailer is unaligned)
         clang "${cf[@]}" -Werror -fsanitize=alignment -fsanitize-trap=alignment \
@@ -935,6 +967,14 @@ suite_ghidra_alt() {
 # (tools/gen_data.py), sret calls into Ghidra / native callees (tools/matched_abi.py) ---
 suite_decomp_tools() {
     python3 tools/tests/decomp_tools_test.py 2>&1 | tail -4
+    [[ ${PIPESTATUS[0]} -eq 0 ]]
+}
+
+# --- 5c3. incremental-build caches: invalidation rules of tools/buildcache.py, build_decomp's JobCache
+# (headers, native/albw_native.h, flags, addresses, scripts, compiler), link.sh's native objects (command
+# records) and cached steps (their keys name every script they run), extract_code's ROM key ---
+suite_build_cache() {
+    python3 tools/tests/build_cache_test.py 2>&1 | tail -4
     [[ ${PIPESTATUS[0]} -eq 0 ]]
 }
 
@@ -1110,6 +1150,7 @@ run_suite "runtime_ss_compile (savestate, ss_convert, ss_romfs_test, ss_convert_
 run_suite "snapshot_hygiene (pmf_call_fix, raw PMF in matched C++, V4_NOT_FUNCTIONS, lv[0] stack args, sdk env statics)" suite_snapshot_hygiene
 run_suite "ghidra_alt (--ghidra-alt export, snapshot fallback #64)" suite_ghidra_alt
 run_suite "decomp_tools (operator new size, gen_data not-functions, matched_abi sret calls)" suite_decomp_tools
+run_suite "build_cache (incremental-build cache invalidation: content keys, headers, flags, tools)" suite_build_cache
 run_suite "ctor_sweep (pc-relative literal-pool loads)" suite_ctor_sweep
 run_suite "indirect_args (indirect_args_scan.py CFG reaching writes, BOOT_LOG 228)" suite_indirect_args
 run_suite "native/core" suite_core

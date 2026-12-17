@@ -57,6 +57,7 @@ uint64_t plat_ticks_ns(void);
  * plat_ticks_ns() timeline; any thread. sdk/gfx.c (nngxCheckVSync / WaitVSync) uses them. */
 uint64_t plat_vblank_count(void);           /* vblanks so far: monotonic (Debug > Speed scales the rate) */
 uint64_t plat_vblank_until(uint64_t n);     /* ns until the count passes n, 0 = it has */
+void plat_vblank_waited(uint64_t n, uint64_t blocked_ns);   /* the presenting thread waited for vblank n (nothing presented) */
 
 /* Split non-blocking GL shader/program helpers (batched prewarm & async runtime compilation) */
 #define ALBW_ES_REWRITE_VER "es320_v1"

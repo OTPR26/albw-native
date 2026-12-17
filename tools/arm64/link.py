@@ -12,6 +12,21 @@ import sys
 from compile import ROOT, HERE, build_bridge, compile_source, ndk_toolchain
 from data_fixups import rewrite
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import buildcache  # noqa: E402  (tools/buildcache.py: the tree lock tools/link.sh and build_decomp.py take)
+
+TREE_LOCK = None
+
+
+def take_tree_lock():
+    """Hold this tree's build lock until this process ends, as tools/link.sh and tools/build_decomp.py do
+    (tools/link.sh execs this script before it takes the lock). ALBW_BUILD_CACHE=0: none, as there."""
+    global TREE_LOCK
+    if os.environ.get('ALBW_BUILD_CACHE', '1') == '0':
+        return None
+    TREE_LOCK = buildcache.TreeLock('tools/arm64/link.py').acquire()
+    return TREE_LOCK
+
 os.chdir(ROOT)
 LLVM = Path(os.environ.get('ALBW_LLVM_BIN', str(Path(shutil.which('clang')).parent)))
 os.environ['PATH'] = str(LLVM) + os.pathsep + os.environ['PATH']
@@ -47,6 +62,7 @@ def output(args):
 
 
 def main():
+    take_tree_lock()
     B.mkdir(parents=True, exist_ok=True)
     run([sys.executable, 'tools/check_arm_ptrs.py', '-q'])
     bridge = build_bridge(LLVM, ROOT / 'build/arm64-tools')

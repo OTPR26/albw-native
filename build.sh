@@ -150,8 +150,9 @@ if [[ $best == /usr/lib/llvm-* ]]; then
 else
     rm -f build/llvm_bin
 fi
-# The object caches (tools/build_decomp.py, tools/link.sh) compare timestamps only: after a compiler change,
-# objects the old compiler built would be linked as they are. Record the compiler; when it changes, remove them.
+# Record the compiler; when it changes, remove the objects the old one built. (The build caches key every
+# object and step on the compiler's whole --version text too, tools/buildcache.py; this also covers
+# ALBW_BUILD_CACHE=0, where the decomp objects are judged by timestamps alone.)
 cid=$("$best" --version 2>/dev/null | head -1 || true)
 if [[ -f build/compiler_id && $(cat build/compiler_id) != "$cid" ]]; then
     say "compiler changed ($(cat build/compiler_id) -> $cid): removing objects the old one built"

@@ -98,6 +98,7 @@ PY
 # assets: the save-state map (read by native/runtime/savestate.c through SDL)
 rm -rf $OUT/assets && mkdir -p $OUT/assets
 [[ -f $OUT/libmain.so.ssmap ]] && cp $OUT/libmain.so.ssmap $OUT/assets/
+bash packaging/copy_licenses.sh $OUT/assets/licenses
 "$BT/aapt2" link -o $OUT/base.apk -I "$PLATFORM/android.jar" --manifest $OUT/AndroidManifest.xml $OUT/res.zip -A $OUT/assets \
     --min-sdk-version 24 --target-sdk-version 34 --replace-version --version-code "$VCODE" --version-name "$VERSION"
 

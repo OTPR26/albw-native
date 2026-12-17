@@ -5,7 +5,9 @@
  * latches, and alpha 0 / 1 reproducing the endpoints bit-exactly. Wave 2F.1: H3D scale mode 1 (Maya SSC)
  * against the game's own composition (the spin attack's stretch), zero-scale subtrees and rebuilt
  * unscaled frames (an appearing parent carries its subtree), the model matrix as a virtual root (callback roots
- * stay in world space), and the light jump guard. Built 32- and 64-bit,
+ * stay in world space), and the light jump guard. Wave 2F.2: the skinned bone palette rebuilt as func_005683D0 builds
+ * it (bit-exact against the game's mtx34_mul, bone range, out-of-range products, a skinned elbow swing and the spin
+ * attack's SSC stretch keeping their joints closed). Built 32- and 64-bit,
  * -Werror, -ffp-contract=off (tools/run_host_tests.sh, native/render/test/build.sh). Reference values are
  * built independently of the code under test (Rodrigues rotations and the game's skeleton composition in
  * double precision). */
@@ -1695,6 +1697,38 @@ static void test_hierarchy_mode2_counted(void)
     CHECK(interp_skel_prepare_ex(&s, bones, &info) == 0 && info.ssc == 0);
 }
 
+/* adjudication 2F.2 (Codex F7): mode 2 under a constant non-uniform parent scale (2, 1, 1) whose child turns 0 -> 90
+ * degrees: both ends' W[p]^-1 W decompose cleanly (orthogonal columns, scale ratio 2), yet their midpoint is not the
+ * game's (the plain hierarchy shears it). Mode 2 cuts on the parent's non-uniform accumulated scale itself; a uniform
+ * one interpolates */
+static void test_hierarchy_mode2_axis_aligned(void)
+{
+    const uint16_t par[2] = {0xFFFF, 0};
+    const double sp[3] = {2, 1, 1}, su[3] = {1.5, 1.5, 1.5}, tc[3] = {1, 0, 0};
+    float w0[24], w1[24];
+    InterpBone bones[2];
+    InterpSkelInfo info;
+    InterpBoneRec r0[2], r1[2];
+    for (int c = 0; c < 2; c++) {
+        const double *s = c ? su : sp;
+        /* Softimage: W = [R_p R_c | t] diag(S_p (.) S_c), S_c = 1 */
+        mk(w0, 0, 0, 1, 0, s, ZERO);
+        memcpy(w1, w0, 48);
+        mk(w0 + 12, 0, 0, 1, 0, s, tc);
+        mk(w1 + 12, 0, 0, 1, 90, s, tc);
+        r0[0] = r1[0] = brec(0, s, 0, 0, 1, 0, ZERO);
+        r0[1] = brec(0, ONE, 0, 0, 1, 0, tc);
+        r1[1] = brec(0, ONE, 0, 0, 1, 90, tc);
+        InterpSkel sk = skel_in(2, par, 2, w0, w1, r0, r1, NULL, NULL);
+        InterpResult r = interp_skel_prepare_ex(&sk, bones, &info);
+        if (!c) {
+            CHECK(r == INTERP_CUT_SHEAR && info.cut_bone == 1);
+        } else {
+            CHECK(r == 0);
+        }
+    }
+}
+
 /* regression: the interp_skel_prepare / _eval wrappers equal _ex without records or model, and _ex with
  * consistent mode-0 records of a skeleton without degenerate scales equals both, bit for bit. (The wrappers
  * against the merged a48fdeb2 code: a differential fuzz of 100k random skeletons, 32- and 64-bit, gave 0
@@ -2344,6 +2378,323 @@ static void test_trs_lerp_endpoints(void)
     CHECK(memcmp(&o, &a, sizeof o) == 0);
 }
 
+/* ---- skinned bone palette (Wave 2F.2): interp_skin_palette mirrors func_005683D0 ---- */
+
+/* sdk/h3d.c mtx34_mul, copied verbatim: the game's palette product (the reference the validation compares with) */
+static void sdk_mtx34_mul(const float *a, const float *b, float *o) {
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 4; j++) o[i * 4 + j] = a[i * 4] * b[j] + a[i * 4 + 1] * b[4 + j] + a[i * 4 + 2] * b[8 + j];
+        o[i * 4 + 3] += a[i * 4 + 3];
+    }
+}
+
+/* the inverse of an affine mtx34 in double precision, rounded once (a bind pose -> its inverse bind) */
+static void inv_ref(const float m[12], float o[12])
+{
+    double f[12], inv[12];
+    for (int i = 0; i < 12; i++) f[i] = m[i];
+    double d = f[0] * (f[5] * f[10] - f[6] * f[9]) - f[1] * (f[4] * f[10] - f[6] * f[8]) + f[2] * (f[4] * f[9] - f[5] * f[8]);
+    inv[0] = (f[5] * f[10] - f[6] * f[9]) / d; inv[1] = (f[2] * f[9] - f[1] * f[10]) / d; inv[2] = (f[1] * f[6] - f[2] * f[5]) / d;
+    inv[4] = (f[6] * f[8] - f[4] * f[10]) / d; inv[5] = (f[0] * f[10] - f[2] * f[8]) / d; inv[6] = (f[2] * f[4] - f[0] * f[6]) / d;
+    inv[8] = (f[4] * f[9] - f[5] * f[8]) / d; inv[9] = (f[1] * f[8] - f[0] * f[9]) / d; inv[10] = (f[0] * f[5] - f[1] * f[4]) / d;
+    for (int i = 0; i < 3; i++) inv[i * 4 + 3] = -(inv[i * 4] * f[3] + inv[i * 4 + 1] * f[7] + inv[i * 4 + 2] * f[11]);
+    for (int i = 0; i < 12; i++) o[i] = (float)inv[i];
+}
+
+#define PAL_SENTINEL (-12345.0f)
+static void pal_fill(float *p, int n) { for (int i = 0; i < n; i++) p[i] = PAL_SENTINEL; }
+static int pal_untouched(const float *p, int from, int to)
+{
+    for (int i = from; i < to; i++)
+        if (memcmp(&p[i], &(float){PAL_SENTINEL}, sizeof(float)) != 0) return 0;
+    return 1;
+}
+
+/* kinds 0 / 1 / 2 / 3 with nb 1, 6, 20: kind 0 writes ONE matrix W[bones[0]] whatever nb says; smooth (bit 0) writes
+ * W[bone] * inv_bind[i], rigid W[bone]; nothing past the matrices written; nb 0 / > 20, NULLs and a smooth kind
+ * without inverse binds are refused with out untouched */
+#define PAL_NB 24
+static void test_skin_palette_kinds(void)
+{
+    float w[PAL_NB * 12], ib[INTERP_PALETTE_MAX * 12], out[(INTERP_PALETTE_MAX + 1) * 12], ref[12];
+    uint16_t bones[INTERP_PALETTE_MAX];
+    for (int b = 0; b < PAL_NB; b++)
+        mk(w + b * 12, 1 + b, 2 - 0.3 * b, 0.5, 7.0 * b, (const double[]){1 + 0.05 * b, 0.9, 1.2},
+           (const double[]){0.1 * b, -1, 2 - 0.2 * b});
+    for (int i = 0; i < INTERP_PALETTE_MAX; i++) {
+        mk(ib + i * 12, -1, 0.5 * i, 1, -11.0 * i, (const double[]){0.8, 1.1 + 0.01 * i, 1},
+           (const double[]){-0.4 * i, 0.3, 1});
+        bones[i] = (uint16_t)((i * 7 + 3) % PAL_NB); /* palette order differs from bone order */
+    }
+    const int nbs[3] = {1, 6, 20};
+    for (int kind = 0; kind < 4; kind++)
+        for (int k = 0; k < 3; k++) {
+            int nb = nbs[k], n = (kind & 3) ? nb : 1;
+            pal_fill(out, (INTERP_PALETTE_MAX + 1) * 12);
+            int r = interp_skin_palette(kind, nb, bones, ib, w, PAL_NB, out);
+            CHECK(r == n);
+            for (int i = 0; i < n && r == n; i++) {
+                const float *wb = w + bones[i] * 12;
+                if (kind & 1) {
+                    interp_mtx34_mul(wb, ib + i * 12, ref);
+                    CHECK(memcmp(out + i * 12, ref, 48) == 0);
+                    mul_ref(wb, ib + i * 12, ref); /* and it is the product (double reference) */
+                    CHECK(max_diff(out + i * 12, ref, 12) < 16 * EPS);
+                } else
+                    CHECK(memcmp(out + i * 12, wb, 48) == 0);
+            }
+            CHECK(pal_untouched(out, n * 12, (INTERP_PALETTE_MAX + 1) * 12));
+        }
+    /* kind 0 takes bones[0] (and needs no inverse binds), rigid needs none either */
+    pal_fill(out, 24);
+    CHECK(interp_skin_palette(0, 6, bones, NULL, w, PAL_NB, out) == 1 && memcmp(out, w + bones[0] * 12, 48) == 0);
+    CHECK(pal_untouched(out, 12, 24));
+    CHECK(interp_skin_palette(2, 6, bones, NULL, w, PAL_NB, out) == 6);
+    /* refusals: out untouched */
+    pal_fill(out, (INTERP_PALETTE_MAX + 1) * 12);
+    for (int kind = 0; kind < 4; kind++) {
+        CHECK(interp_skin_palette(kind, 0, bones, ib, w, PAL_NB, out) == INTERP_PAL_REFUSED);
+        CHECK(interp_skin_palette(kind, -1, bones, ib, w, PAL_NB, out) == INTERP_PAL_REFUSED);
+        CHECK(interp_skin_palette(kind, INTERP_PALETTE_MAX + 1, bones, ib, w, PAL_NB, out) == INTERP_PAL_REFUSED);
+        CHECK(interp_skin_palette(kind, 1, NULL, ib, w, PAL_NB, out) == INTERP_PAL_REFUSED);
+        CHECK(interp_skin_palette(kind, 1, bones, ib, NULL, PAL_NB, out) == INTERP_PAL_REFUSED);
+        CHECK(interp_skin_palette(kind, 1, bones, ib, w, PAL_NB, NULL) == INTERP_PAL_REFUSED);
+    }
+    CHECK(interp_skin_palette(1, 3, bones, NULL, w, PAL_NB, out) == INTERP_PAL_REFUSED);
+    CHECK(interp_skin_palette(3, 3, bones, NULL, w, PAL_NB, out) == INTERP_PAL_REFUSED);
+    CHECK(pal_untouched(out, 0, (INTERP_PALETTE_MAX + 1) * 12));
+}
+
+/* the palette scope validates a captured palette by recomputing it and comparing bit for bit: 10,000 random finite
+ * (W, inverse bind) pairs give exactly what the game's own mtx34_mul gives */
+static uint32_t pal_rng = 0x2F2u;
+static float pal_rand(void)
+{
+    pal_rng ^= pal_rng << 13; pal_rng ^= pal_rng >> 17; pal_rng ^= pal_rng << 5;
+    double m = (pal_rng & 0xFFFFFF) / 16777216.0 * 2.0 - 1.0; /* [-1, 1) */
+    int e = (int)((pal_rng >> 24) % 17) - 8;                   /* 2^-8 .. 2^8 */
+    return (float)ldexp(m, e);
+}
+static void test_skin_palette_sdk_bitexact(void)
+{
+    enum { NBONES = 40 };
+    static float w[NBONES * 12], ib[INTERP_PALETTE_MAX * 12], out[INTERP_PALETTE_MAX * 12], ref[INTERP_PALETTE_MAX * 12];
+    uint16_t bones[INTERP_PALETTE_MAX];
+    int products = 0, unequal = 0;
+    for (int it = 0; it < 500; it++) {
+        for (int i = 0; i < NBONES * 12; i++) w[i] = pal_rand();
+        for (int i = 0; i < INTERP_PALETTE_MAX * 12; i++) ib[i] = pal_rand();
+        for (int i = 0; i < INTERP_PALETTE_MAX; i++) {
+            pal_rand();
+            bones[i] = (uint16_t)(pal_rng % NBONES);
+            sdk_mtx34_mul(w + bones[i] * 12, ib + i * 12, ref + i * 12);
+        }
+        int r = interp_skin_palette(it & 1 ? 3 : 1, INTERP_PALETTE_MAX, bones, ib, w, NBONES, out);
+        CHECK(r == INTERP_PALETTE_MAX);
+        products += INTERP_PALETTE_MAX;
+        for (int i = 0; i < INTERP_PALETTE_MAX; i++)
+            if (memcmp(out + i * 12, ref + i * 12, 48) != 0) unequal++;
+    }
+    printf("  palette vs sdk mtx34_mul: %d products, %d not bit-identical\n", products, unequal);
+    CHECK(products == 10000);
+    CHECK(unequal == 0);
+}
+
+/* a palette bone >= nbones (the game would read past the world array; 00568224's cull bone can be 0xFFFF) is
+ * refused before anything is written, wherever it sits in the palette */
+static void test_skin_palette_bone_range(void)
+{
+    float w[6 * 12], ib[INTERP_PALETTE_MAX * 12], out[(INTERP_PALETTE_MAX + 1) * 12];
+    uint16_t bones[INTERP_PALETTE_MAX];
+    for (int b = 0; b < 6; b++) mk(w + b * 12, 0, 0, 1, 10.0 * b, ONE, (const double[]){b, 0, 0});
+    for (int i = 0; i < INTERP_PALETTE_MAX; i++) {
+        mk(ib + i * 12, 0, 1, 0, 5.0 * i, ONE, ZERO);
+        bones[i] = (uint16_t)(i % 6);
+    }
+    pal_fill(out, (INTERP_PALETTE_MAX + 1) * 12);
+    CHECK(interp_skin_palette(1, INTERP_PALETTE_MAX, bones, ib, w, 6, out) == INTERP_PALETTE_MAX);
+    for (int at = 0; at < INTERP_PALETTE_MAX; at += 19) { /* the first and the last entry */
+        for (int kind = 1; kind < 4; kind++) {
+            uint16_t bad[INTERP_PALETTE_MAX];
+            memcpy(bad, bones, sizeof bad);
+            bad[at] = 6;
+            pal_fill(out, (INTERP_PALETTE_MAX + 1) * 12);
+            CHECK(interp_skin_palette(kind, INTERP_PALETTE_MAX, bad, ib, w, 6, out) == INTERP_PAL_REFUSED);
+            CHECK(pal_untouched(out, 0, (INTERP_PALETTE_MAX + 1) * 12));
+        }
+    }
+    const uint16_t b5 = 5, b6 = 6, bff = 0xFFFF;
+    pal_fill(out, 24);
+    CHECK(interp_skin_palette(0, 1, &b5, NULL, w, 6, out) == 1 && memcmp(out, w + 5 * 12, 48) == 0);
+    pal_fill(out, 24);
+    CHECK(interp_skin_palette(0, 1, &b6, NULL, w, 6, out) == INTERP_PAL_REFUSED);
+    CHECK(interp_skin_palette(0, 1, &bff, NULL, w, 6, out) == INTERP_PAL_REFUSED);
+    CHECK(interp_skin_palette(2, 1, &bff, NULL, w, 6, out) == INTERP_PAL_REFUSED);
+    CHECK(interp_skin_palette(0, 1, &b5, NULL, w, 0, out) == INTERP_PAL_REFUSED);
+    CHECK(interp_skin_palette(0, 1, &b5, NULL, w, -3, out) == INTERP_PAL_REFUSED);
+    /* kind 0 reads bones[0] only: a bad bone after it does not matter (the game never reads it) */
+    const uint16_t b0bad[2] = {5, 6};
+    CHECK(interp_skin_palette(0, 2, b0bad, NULL, w, 6, out) == 1);
+    CHECK(pal_untouched(out, 12, 24));
+}
+
+/* [A8] interp_skel_eval_ex checks W only: a finite, in-range interpolated bone times a large inverse bind can still
+ * leave the range (or overflow to inf) at mid-alpha. One root bone of scale 2 turning -45 -> +45 degrees about z:
+ * at alpha 0.5 its x axis is (2, 0, 0), at the ends (1.41, -/+1.41, 0). Inverse-bind x scale 6e11: the endpoint
+ * palettes (8.5e11) are valid, the midpoint (1.2e12) is not. X scale 2e38: the midpoint product is inf, the endpoint
+ * products finite (2.8e38) but out of range. Every failure leaves out untouched */
+static void test_skin_palette_overflow(void)
+{
+    const uint16_t par[1] = {0xFFFF}, bone0 = 0;
+    const double s2[3] = {2, 2, 2};
+    float w0[12], w1[12], wa[12], ib[12], out[24], prod[12];
+    InterpBone bones[1];
+    InterpSkelInfo info;
+    mk(w0, 0, 0, 1, -45, s2, ZERO);
+    mk(w1, 0, 0, 1, 45, s2, ZERO);
+    InterpSkel s = skel_in(1, par, 0, w0, w1, NULL, NULL, NULL, NULL);
+    CHECK(interp_skel_prepare_ex(&s, bones, &info) == 0);
+    CHECK(interp_skel_eval_ex(&s, bones, &info, 0.5f, wa) == 0); /* W itself is fine */
+    CHECK_NEAR(wa[0], 2.0, EPS);
+    /* 6e11: in range at the ends, out of range at the midpoint */
+    mk(ib, 0, 0, 1, 0, (const double[]){6e11, 1, 1}, ZERO);
+    pal_fill(out, 24);
+    CHECK(interp_skin_palette(1, 1, &bone0, ib, w0, 1, out) == 1);
+    CHECK(fabs(out[0]) > 8e11 && fabs(out[0]) <= 1e12);
+    CHECK(interp_skin_palette(1, 1, &bone0, ib, w1, 1, out) == 1);
+    pal_fill(out, 24);
+    CHECK(interp_skin_palette(1, 1, &bone0, ib, wa, 1, out) == INTERP_PAL_NONFINITE);
+    CHECK(pal_untouched(out, 0, 24));
+    CHECK(interp_skin_palette(2, 1, &bone0, NULL, wa, 1, out) == 1); /* rigid: the same W is valid */
+    /* 2e38: inf at the midpoint, finite but out of range at the ends */
+    mk(ib, 0, 0, 1, 0, (const double[]){2e38, 1, 1}, ZERO);
+    interp_mtx34_mul(wa, ib, prod);
+    CHECK(isinf(prod[0]));
+    interp_mtx34_mul(w0, ib, prod);
+    CHECK(isfinite(prod[0]) && fabs(prod[0]) > 1e38);
+    pal_fill(out, 24);
+    CHECK(interp_skin_palette(1, 1, &bone0, ib, wa, 1, out) == INTERP_PAL_NONFINITE);
+    CHECK(interp_skin_palette(3, 1, &bone0, ib, w0, 1, out) == INTERP_PAL_NONFINITE);
+    CHECK(pal_untouched(out, 0, 24));
+    /* a NaN in a bone the palette uses fails; one in a bone it does not use does not */
+    float w2[24];
+    memcpy(w2, w0, 48);
+    memcpy(w2 + 12, w0, 48);
+    w2[12 + 5] = NAN;
+    const uint16_t bone1 = 1;
+    mk(ib, 0, 0, 1, 0, ONE, ZERO);
+    CHECK(interp_skin_palette(1, 1, &bone0, ib, w2, 2, out) == 1);
+    CHECK(interp_skin_palette(2, 1, &bone1, NULL, w2, 2, out) == INTERP_PAL_NONFINITE);
+    CHECK(interp_skin_palette(1, 1, &bone1, ib, w2, 2, out) == INTERP_PAL_NONFINITE);
+}
+
+/* the point of the palette scope: a smooth-skinned 3-bone arm (upper arm / shoulder 0, forearm 1 = elbow joint,
+ * hand 2) whose elbow swings 60 degrees in a tick (-10 -> +50 about the upper arm's z), the root tilted about a
+ * general axis and placed so the wrist sits at the model origin. Palettes rebuilt from the interpolated skeleton
+ * (interp_skel_eval_ex) keep the elbow vertex (shared by bones 0 and 1) and the wrist vertex (1 and 2) at one point
+ * and the forearm length (elbow through bone 0 -> wrist through bone 2) at 2.5; per-entry interp_rigid of the two
+ * palettes (lerping each skinning matrix on its own) sags the wrist along the chord: 13.4 % shorter at alpha 0.5 */
+static void arm_pose(float w[36], const float g[12], double elbow_deg)
+{
+    float l[12];
+    memcpy(w, g, 48);
+    mk(l, 0, 0, 1, elbow_deg, ONE, (const double[]){3, 0, 0});
+    mul_ref(w, l, w + 12);
+    mk(l, 0, 0, 1, 0, ONE, (const double[]){2.5, 0, 0});
+    mul_ref(w + 12, l, w + 24);
+}
+static void test_skin_palette_swing(void)
+{
+    const uint16_t par[3] = {0xFFFF, 0, 1}, pb[3] = {0, 1, 2};
+    float g[12], bind[36], ib[36], w0[36], w1[36], wa[36], pal[36], p0[36], p1[36], naive[36], e[3], wr[3];
+    InterpBone bones[3];
+    InterpSkelInfo info;
+    mk(g, 1, 2, 0.5, 25, ONE, ZERO);
+    for (int i = 0; i < 3; i++) g[i * 4 + 3] = (float)(-5.5 * g[i * 4]); /* G (5.5, 0, 0) = 0: the wrist at the origin */
+    arm_pose(bind, g, 0);
+    for (int b = 0; b < 3; b++) inv_ref(bind + b * 12, ib + b * 12);
+    for (int i = 0; i < 3; i++) { e[i] = bind[12 + i * 4 + 3]; wr[i] = bind[24 + i * 4 + 3]; }
+    CHECK(fabs(wr[0]) + fabs(wr[1]) + fabs(wr[2]) < 1e-5);
+    arm_pose(w0, g, -10);
+    arm_pose(w1, g, 50);
+    InterpSkel s = skel_in(3, par, 0, w0, w1, NULL, NULL, NULL, NULL);
+    CHECK(interp_skel_prepare_ex(&s, bones, &info) == 0);
+    CHECK(interp_skin_palette(1, 3, pb, ib, w0, 3, p0) == 3);
+    CHECK(interp_skin_palette(1, 3, pb, ib, w1, 3, p1) == 3);
+    double worst_joint = 0, worst_len = 0, naive_shrink = 0;
+    for (int k = 1; k < 16; k++) {
+        float a = k / 16.0f, x0[3], x1[3], y1[3], y2[3];
+        CHECK(interp_skel_eval_ex(&s, bones, &info, a, wa) == 0);
+        CHECK(interp_skin_palette(1, 3, pb, ib, wa, 3, pal) == 3);
+        xform(pal, e, x0);
+        xform(pal + 12, e, x1);
+        xform(pal + 12, wr, y1);
+        xform(pal + 24, wr, y2);
+        if (dist3(x0, x1) > worst_joint) worst_joint = dist3(x0, x1);
+        if (dist3(y1, y2) > worst_joint) worst_joint = dist3(y1, y2);
+        if (fabs(dist3(x0, y2) - 2.5) > worst_len) worst_len = fabs(dist3(x0, y2) - 2.5);
+        for (int b = 0; b < 3; b++) CHECK(interp_rigid(p0 + b * 12, p1 + b * 12, a, naive + b * 12) == (b ? 0 : INTERP_SAME));
+        xform(naive, e, x0);
+        xform(naive + 24, wr, y2);
+        double shrink = 1.0 - dist3(x0, y2) / 2.5;
+        if (shrink > naive_shrink) naive_shrink = shrink;
+    }
+    printf("  skinned arm 60 deg: worst joint opening %.3g, worst forearm length error %.3g (per-entry palette lerp "
+           "shrinks %.1f %%)\n", worst_joint, worst_len, naive_shrink * 100.0);
+    CHECK(worst_joint < 1e-5);
+    CHECK(worst_len < 1e-5);
+    CHECK(naive_shrink > 0.10);
+    /* alpha 0 / 1: the palettes of w0 / w1, bit for bit */
+    CHECK(interp_skel_eval_ex(&s, bones, &info, 0.0f, wa) == 0);
+    CHECK(interp_skin_palette(1, 3, pb, ib, wa, 3, pal) == 3 && memcmp(pal, p0, sizeof pal) == 0);
+    CHECK(interp_skel_eval_ex(&s, bones, &info, 1.0f, wa) == 0);
+    CHECK(interp_skin_palette(1, 3, pb, ib, wa, 3, pal) == 3 && memcmp(pal, p1, sizeof pal) == 0);
+}
+
+/* mode 1 (Maya SSC) through the palette: Link_CutTurn's LarmA stretching (1, 1, 1) -> (1.615, 1, 1) with its SSC
+ * child LarmB and the hand (2F.1's test_hierarchy_ssc_animated_stretch), skinned smooth against the prev pose as
+ * the bind pose (kind 3: both skinning bits, smooth wins as in 005683D0). At alpha 0.25 / 0.5 / 0.75 every palette
+ * is finite and the three joints (body / LarmA, LarmA / LarmB, LarmB / hand) stay closed */
+static void test_skin_palette_ssc_mode1(void)
+{
+    const uint16_t par[4] = {0xFFFF, 0, 1, 2}, pb[4] = {0, 1, 2, 3};
+    const double one[3] = {1, 1, 1}, sa1[3] = {1.615, 1, 1}, tb[3] = {0, 1, 0}, ta[3] = {0.3, 0.2, 0},
+                 tl[3] = {0.25, 0, 0}, th[3] = {0.2, 0, 0};
+    const double z0 = -0.265 / DEG, z1 = -0.654 / DEG;
+    InterpBoneRec r0[4], r1[4];
+    float w0[48], w1[48], wa[48], ib[48], pal[48];
+    InterpBone bones[4];
+    InterpSkelInfo info;
+    r0[0] = brec(SONE, one, 0, 1, 0, 0, tb);
+    r1[0] = brec(SONE, one, 0, 1, 0, 45, tb);
+    r0[1] = brec(SSC, one, 0, 0, 1, -20, ta);
+    r1[1] = brec(SSC, sa1, 0, 0, 1, -20, ta);
+    r0[2] = brec(SSC, one, 0, 0, 1, z0, tl);
+    r1[2] = brec(SSC, one, 0, 0, 1, z1, tl);
+    r0[3] = r1[3] = brec(SSC, one, 1, 0, 0, 10, th);
+    game_pose(4, par, 1, r0, NULL, w0);
+    game_pose(4, par, 1, r1, NULL, w1);
+    for (int b = 0; b < 4; b++) inv_ref(w0 + b * 12, ib + b * 12);
+    InterpSkel s = skel_in(4, par, 1, w0, w1, r0, r1, NULL, NULL);
+    CHECK(interp_skel_prepare_ex(&s, bones, &info) == 0 && info.ssc == 2);
+    double worst = 0;
+    const float al[3] = {0.25f, 0.5f, 0.75f};
+    for (int k = 0; k < 3; k++) {
+        CHECK(interp_skel_eval_ex(&s, bones, &info, al[k], wa) == 0);
+        CHECK(interp_skin_palette(3, 4, pb, ib, wa, 4, pal) == 4);
+        CHECK(max_diff(pal, pal, 48) == 0); /* finite */
+        for (int c = 1; c < 4; c++) { /* the joint of bone c with its parent c - 1: c's origin in the bind pose */
+            float j[3], xp[3], xc[3];
+            for (int i = 0; i < 3; i++) j[i] = w0[c * 12 + i * 4 + 3];
+            xform(pal + (c - 1) * 12, j, xp);
+            xform(pal + c * 12, j, xc);
+            if (dist3(xp, xc) > worst) worst = dist3(xp, xc);
+        }
+    }
+    printf("  spin attack palettes (SSC): worst joint opening %.3g\n", worst);
+    CHECK(worst < 1e-5);
+}
+
 int main(void)
 {
     test_slerp();
@@ -2379,6 +2730,7 @@ int main(void)
     test_virtual_root();
     test_virtual_root_callback();
     test_hierarchy_mode2_counted();
+    test_hierarchy_mode2_axis_aligned();
     test_hierarchy_ex_plain_equivalence();
     test_view_and_cuts();
     test_light_orbit();
@@ -2394,6 +2746,12 @@ int main(void)
     test_cut_alpha_independent();
     test_trs_lerp_endpoints();
     test_mid_alpha_overflow();
+    test_skin_palette_kinds();
+    test_skin_palette_sdk_bitexact();
+    test_skin_palette_bone_range();
+    test_skin_palette_overflow();
+    test_skin_palette_swing();
+    test_skin_palette_ssc_mode1();
     if (fails) { fprintf(stderr, "interp_test: %d of %d checks failed\n", fails, checks); return 1; }
     printf("interp_test: ok (%d checks)\n", checks);
     return 0;

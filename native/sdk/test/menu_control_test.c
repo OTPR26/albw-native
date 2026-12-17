@@ -42,6 +42,8 @@ int func_004905E0(float ratio)
 uint32_t data_007142C8[1], data_00712468[1], data_0070B850[1], data_00712450[1], data_0070B728[1];
 const uint32_t DAT_0029d7d0 = 1234, DAT_001e3220 = 5678;
 int albw_menu_input(PlatInput *, int);
+void albw_menu_start(PlatInput *, int, int);
+extern uint32_t albw_input_reads;
 uint32_t func_002BEEA8(uint32_t, uint32_t, uint32_t, uint32_t);
 uint32_t func_00438C78(uint32_t);
 
@@ -60,8 +62,10 @@ void func_00463E98(uint32_t slot, int b, int c, int d)
     assert(slot == 123 && b == 1 && !c && !d);
     ++inspect;
 }
+static int items_tapped;
 uint32_t func_002BEEA8__decomp(uint32_t r, uint32_t b, uint32_t c, uint32_t d)
 {
+    if (W(root,0x140)) items_tapped += ((uint8_t *)(uintptr_t)W(root,0x140))[0x5f];
     assert(!freeze[34] && !visible && r == PTR(root));
     return b + c + d;
 }
@@ -153,6 +157,74 @@ static void field_map(void)
             }
         }
     }
+}
+
+/* plat_poll's order: Start / Select first, then the menu. Returns what the game gets to hold. */
+static uint32_t start(uint32_t keys, int on, int ctx, int open)
+{
+    input = (PlatInput){.held = keys};
+    albw_menu_start(&input, ctx, on);
+    assert(albw_menu_input(&input, ctx) == open);
+    return input.held;
+}
+
+static void start_items(void)
+{
+    static _Alignas(4) uint8_t items_tab[112];
+    W(root,0x140) = PTR(items_tab);
+    W(root,0x158) = PTR(items);
+    /* Off, or where Items cannot open: both keys reach the game as they are. */
+    assert(start(KEY_START,0,MENU_FIELD,0) == KEY_START && start(0,0,MENU_FIELD,0) == 0);
+    assert(start(KEY_SELECT,0,MENU_FIELD,0) == KEY_SELECT && start(0,0,MENU_FIELD,0) == 0);
+    assert(start(KEY_START,1,MENU_TITLE,0) == KEY_START && start(0,1,MENU_TITLE,0) == 0);
+    assert(start(KEY_START,1,MENU_NO_PLAYER,0) == KEY_START && start(0,1,MENU_FIELD,0) == 0);
+    assert(start(KEY_START,1,MENU_BLOCKED,0) == KEY_START && start(0,1,MENU_FIELD,0) == 0);
+    freeze[34] = 2;
+    assert(start(KEY_START,1,MENU_FIELD,0) == KEY_START && start(0,1,MENU_FIELD,0) == 0);
+    freeze[34] = 0;
+    /* Select is the Pause's Start, held across its opening. */
+    assert(start(KEY_SELECT,1,MENU_FIELD,0) == KEY_START);
+    assert(start(KEY_SELECT,1,MENU_BLOCKED,0) == KEY_START);
+    assert(start(0,1,MENU_FIELD,0) == 0);
+    /* Start taps the Items tab once the game runs the page, and never shows. */
+    assert(start(KEY_START,1,MENU_FIELD,1) == 0 && !input.touch && !freezes);
+    items_tapped = 0;
+    assert(func_002BEEA8(PTR(root),1,2,3) == 6);
+    assert(items_tapped == 1 && !items_tab[0x5f]);
+    assert(start(KEY_START|KEY_A|KEY_DUP|KEY_SELECT,1,MENU_FIELD,1) == 0);
+    root[120] = 4; /* the game opened it */
+    root[156] = 6;
+    func_002BEEA8(PTR(root),1,2,3);
+    assert(items_tapped == 1);
+    assert(start(KEY_START,1,MENU_FIELD,1) == 0);
+    assert(start(0,1,MENU_FIELD,1) == 0);
+    assert(start(KEY_DUP,1,MENU_FIELD,1) == KEY_DUP);
+    assert(start(KEY_SELECT,1,MENU_FIELD,1) == 0); /* no Pause over the Items */
+    /* Start again: the original close, through B. */
+    start(KEY_START,1,MENU_FIELD,1);
+    assert(input.held == KEY_B);
+    ++albw_input_reads;
+    assert(start(KEY_START,1,MENU_FIELD,1) == 0);
+    root[120] = root[156] = 0;
+    assert(start(KEY_START,1,MENU_FIELD,0) == 0); /* closed: the same press does nothing more */
+    assert(start(0,1,MENU_FIELD,0) == 0);
+    /* No Items page yet (the game ignores the tab): the map, as with SCREEN. */
+    assert(start(KEY_START,1,MENU_FIELD,1) == 0 && !freezes);
+    albw_input_reads += 31;
+    assert(start(0,1,MENU_FIELD,1) == 0 && freezes == 1);
+    assert(start(KEY_START,1,MENU_FIELD,0) == 0 && !freezes && !visible);
+    assert(start(0,1,MENU_FIELD,0) == 0);
+    /* B or a scene change while it opens: nothing stays behind. */
+    start(KEY_START,1,MENU_FIELD,1);
+    start(KEY_B,1,MENU_FIELD,0);
+    start(0,1,MENU_FIELD,0);
+    start(KEY_START,1,MENU_FIELD,1);
+    start(KEY_START,1,MENU_BLOCKED,0);
+    start(0,1,MENU_FIELD,0);
+    items_tapped = 0;
+    func_002BEEA8(PTR(root),1,2,3);
+    assert(!items_tapped);
+    W(root,0x140) = W(root,0x158) = 0;
 }
 
 static void prompts(void)
@@ -608,6 +680,7 @@ int main(void)
     blocked_cancel();
     cancel_repress();
     prompts();
+    start_items();
     poll(0,1,0,1);
     W(manager,24) = 2;
     poll(0,0,0,0);

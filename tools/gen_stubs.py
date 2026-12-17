@@ -35,6 +35,45 @@ def strong_undefs(obj):
     return res
 
 
+def _nm_lines(objs, *flags):
+    """{object: its nm output lines} for many objects in few nm runs (each line printed as
+    `<object>: <line>` with -A, in argument order); exits when nm fails on any of them."""
+    res = {o: [] for o in objs}
+    step = 400   # objects per run (command-line length)
+    for k in range(0, len(objs), step):
+        chunk = objs[k:k + step]
+        out = subprocess.run([_NM, "-A", *flags, *chunk], capture_output=True, text=True)
+        if out.returncode != 0:
+            sys.exit(f"{_NM} {' '.join(flags)} failed on {' '.join(chunk)}: {out.stderr.strip()}")
+        i = 0
+        for line in out.stdout.splitlines():
+            # the objects' blocks come in argument order: advance to the one this line names
+            # (`<object>: <line>` from llvm-nm, `<object>:<line>` from GNU nm)
+            while i < len(chunk) and not line.startswith(chunk[i] + ":"):
+                i += 1
+            if i == len(chunk):
+                sys.exit(f"{_NM}: unexpected output line {line!r}")
+            rest = line[len(chunk[i]) + 1:]
+            res[chunk[i]].append(rest[1:] if rest.startswith(" ") else rest)
+    return res
+
+
+def defined_and_strong_undefs(objs):
+    """(union of syms(o, "--defined-only", "--extern-only"), union of strong_undefs(o)) over objs,
+    from batched nm runs instead of two runs per object (tools/tests/build_cache_test.py checks
+    that both give the same sets)."""
+    defined, undefined = set(), set()
+    for lines in _nm_lines(objs, "--defined-only", "--extern-only", "--format=just-symbols").values():
+        for line in lines:
+            defined.update(line.split())
+    for lines in _nm_lines(objs, "-u").values():
+        for line in lines:
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] == "U":
+                undefined.add(parts[-1])
+    return defined, undefined
+
+
 # ALBW_ARCH=x86_64 (tools/link64.sh, build_decomp.py --arch x86_64): the 64-bit libraries. ALBW_ARCH=armhf: 32-bit ARM
 # Library folders differ by distribution: Arch /usr/lib32, Debian/Ubuntu /usr/lib/i386-linux-gnu (and
 # /lib/...), Fedora/openSUSE /usr/lib; build.sh's own SDL3 in build/deps. A library not found here had
@@ -114,9 +153,10 @@ def main():
     for x in sys.argv[1:]:
         if x.startswith("--defs="):
             defined |= syms(x[len("--defs="):], "--defined-only", "--extern-only")
-    for o in objs:
-        defined |= syms(o, "--defined-only", "--extern-only")  # exported definitions only
-        undefined |= strong_undefs(o)
+    # exported definitions only; strong undefined references (all objects in a few nm runs)
+    d, u = defined_and_strong_undefs(objs)
+    defined |= d
+    undefined |= u
     # versioned references (name@GLIBC_x, native/runtime/glibc_compat.c) are bound by the libraries
     missing = sorted(x for x in undefined - defined if "@" not in x)
     libc_like = re.compile(r"^(mem|str|__aeabi_|__cxa_|_Unwind|__gxx|__stack_chk|__asan_|__ubsan_|__sanitizer_|__lsan_|_GLOBAL_OFFSET_TABLE_$|__dso_handle$)")

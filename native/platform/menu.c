@@ -37,12 +37,13 @@ enum {
     MI_ABOUT_VER, MI_ABOUT_BUILD, MI_ABOUT_SITE,
     MI_SET_SEL, MI_SET_LOAD, MI_LANG,
     MI_WARP_COURSE, MI_WARP_ROOM, MI_WARP_GO, MI_SPAWN_SEL, MI_SPAWN_GO,
-    MI_ZOOM, MI_ZOOM_PREVIEW, MI_SS_ITEMS, MI_TOUCH, MI_SCREEN2, MI_BRIGHT, MI_CONTRAST,
+    MI_ZOOM, MI_ZOOM_PREVIEW, MI_SS_ITEMS, MI_SS_START, MI_TOUCH, MI_SCREEN2, MI_BRIGHT, MI_CONTRAST,
     MI_VSYNC, MI_SHADERS, MI_UPD_INSTALL, MI_UPD_STATUS, MI_UPD_CHECK,
     MI_RUMBLE, MI_RUMBLE_SUSTAIN, MI_RUMBLE_LOW_HP, MI_UI_SCALE,
     MI_CVD, MI_VOLUME, MI_AUDIO_DEV, MI_WALK_SPEED, MI_LED,
     MI_BG_PAUSE, MI_BG_MUTE, MI_BG_INPUT,
     MI_UPD_GET, MI_UPD_LATER, MI_UPD_SKIP, MI_PAD_LAYOUT, MI_TEXTURE_FOLDER,
+    MI_FRAME_RATE,
     MI_COUNT
 };
 
@@ -128,6 +129,18 @@ static MENU_NOINLINE void menu_set_note(const char *fmt, ...) {
     vsnprintf(g_menu_note, sizeof g_menu_note, fmt, ap);
     va_end(ap);
     snprintf(g_menu_note_live, sizeof g_menu_note_live, "%s", g_menu_note);
+}
+
+/* Display > Frame rate: 60 or 120 Hz (layout.cfg frame_rate; over ALBW_FPS from now on). Applies at once: frame
+ * interpolation on / off for it and the swap interval (platform.c plat_frame_rate_apply) */
+static MENU_NOINLINE void menu_frame_rate_set(int fr) {
+    g_layout_cfg.frame_rate = fr == 120 ? 120 : 60;
+    g_fps_env = 0;
+    plat_frame_rate_apply(1);
+    plat_layout_changed();   /* saved */
+    fprintf(stderr, "platform: frame rate %d (Esc menu)\n", plat_frame_rate());
+    if (plat_frame_rate() == 120 && !g_sub.active)
+        menu_set_note("Saved; 120 Hz is off here: %s", pace_sub_reason_name(g_sub_reason));
 }
 
 static MENU_NOINLINE void bind_set(int a, const char *name) {
@@ -672,10 +685,12 @@ static MENU_NOINLINE int menu_item_modified(int i, char *def_buf, size_t def_n) 
     case MI_FILTER: mod = g_layout_cfg.linear_filter != def.linear_filter; if (mod && def_buf) snprintf(def_buf, def_n, "Default: Smooth"); break;
     case MI_INTEGER: mod = g_layout_cfg.integer_scale != def.integer_scale; if (mod && def_buf) snprintf(def_buf, def_n, "Default: Off"); break;
     case MI_VSYNC: mod = g_layout_cfg.vsync != def.vsync; if (mod && def_buf) snprintf(def_buf, def_n, "Default: Auto"); break;
+    case MI_FRAME_RATE: mod = plat_frame_rate() != def.frame_rate; if (mod && def_buf) snprintf(def_buf, def_n, "Default: 60 Hz"); break;
     case MI_UI_SCALE: mod = g_layout_cfg.ui_scale != def.ui_scale; if (mod && def_buf) snprintf(def_buf, def_n, "Default: 100%%"); break;
     case MI_STYLE: mod = g_layout_cfg.menu_centered != def.menu_centered; if (mod && def_buf) snprintf(def_buf, def_n, "Default: Workspace"); break;
     case MI_WINDOWS: mod = g_separate != def.separate; if (mod && def_buf) snprintf(def_buf, def_n, "Default: Two windows"); break;
     case MI_SINGLE: mod = g_layout_cfg.single_screen != def.single_screen; if (mod && def_buf) snprintf(def_buf, def_n, "Default: Off"); break;
+    case MI_SS_START: mod = g_layout_cfg.ss_start != def.ss_start; if (mod && def_buf) snprintf(def_buf, def_n, "Default: Start"); break;
     case MI_SS_ITEMS: mod = g_layout_cfg.ss_items != def.ss_items; if (mod && def_buf) snprintf(def_buf, def_n, "Default: On"); break;
     case MI_PRESET:
         if (g_separate) { mod = (!layout_separate_visible(&g_layout_cfg, SCREEN_TOP) || !layout_separate_visible(&g_layout_cfg, SCREEN_BOTTOM)); if (mod && def_buf) snprintf(def_buf, def_n, "Default: Both"); }
@@ -756,10 +771,12 @@ static MENU_NOINLINE int menu_reset_item(int i) {
     case MI_FILTER: g_layout_cfg.linear_filter = def.linear_filter; plat_layout_changed(); break;
     case MI_INTEGER: g_layout_cfg.integer_scale = def.integer_scale; plat_layout_changed(); break;
     case MI_VSYNC: g_layout_cfg.vsync = def.vsync; plat_apply_vsync(); plat_layout_changed(); break;
+    case MI_FRAME_RATE: menu_frame_rate_set(def.frame_rate); break;
     case MI_UI_SCALE: g_layout_cfg.ui_scale = def.ui_scale; plat_layout_changed(); break;
     case MI_STYLE: g_layout_cfg.menu_centered = def.menu_centered; plat_layout_changed(); break;
     case MI_WINDOWS: if (g_layout_cfg.single_screen) plat_single_screen_set(0); if (g_separate != def.separate) plat_set_windows(def.separate, 1); break;
     case MI_SINGLE: plat_single_screen_set(def.single_screen); break;
+    case MI_SS_START: g_layout_cfg.ss_start = def.ss_start; plat_layout_changed(); break;
     case MI_SS_ITEMS: g_layout_cfg.ss_items = def.ss_items; plat_layout_changed(); break;
     case MI_PRESET:
         if (g_separate) { g_layout_cfg.preset = LAYOUT_DEFAULT; plat_layout_changed(); plat_windows_visibility(); }
@@ -828,6 +845,7 @@ static MENU_NOINLINE const char *menu_help(int i) {
     case MI_TEXTURE_FOLDER: return "Read replacement PNGs from your Azahar texture folder after restarting the game.";
     case MI_RES: return "Internal 3D rendering scale (1x = 400x240 native). Higher values sharpen 3D geometry.";
     case MI_SINGLE: return "Focus on one 3DS screen (F9). Tab / Right-Stick opens the bottom menu.";
+    case MI_SS_START: return "Start: opens Items and pauses, Select opens the Pause menu. Tab: Tab or right-stick click opens the bottom menu.";
     case MI_SS_ITEMS: return "Draw X / Y / B equipped item buttons cleanly in the top screen corner in single-screen mode.";
     case MI_WIDE: return "Render top screen at true 16:9 widescreen field of view without stretching (F10).";
     case MI_ZOOM: return "Pull the camera back further (100% = original). Press P or click Live Preview to preview in-game.";
@@ -839,6 +857,9 @@ static MENU_NOINLINE const char *menu_help(int i) {
     case MI_CONTRAST: return "Adjust output picture contrast (50% to 150%; default 100%).";
     case MI_INTEGER: return "Snap screen sizes to integer multiples of 3DS native resolution.";
     case MI_VSYNC: return "Synchronize presentation with display refresh. Auto locks on 60/120/240 Hz displays.";
+    case MI_FRAME_RATE: return "120 Hz: on a 120 Hz display with VSync, an in-between picture is shown between game frames, so the "
+                               "camera, characters and objects move smoother. Particles still update at 60 Hz; the game itself "
+                               "always runs at 60.";
     case MI_UI_SCALE: return "Scale pause menu typography and workspace geometry (80% to 150%).";
     case MI_STYLE: return "Pause overlay layout style: full Workspace panel or Compact layout.";
     case MI_SHADERS: return "Prewarm shaders on startup for zero gameplay stutter, or compile dynamically in-game (takes effect next launch).";
@@ -1089,6 +1110,17 @@ static MENU_NOINLINE void menu_describe_row(int i, char *lbl, size_t ln, char *v
         spec->has_stepper = 1;
         break;
     }
+    case MI_FRAME_RATE:
+        snprintf(lbl, ln, "Frame rate");
+        if (plat_frame_rate() != 120) snprintf(val, vn, "60 Hz");
+        else {
+            int st = pace_sub_status(g_sub.active, g_sub.lost, g_dbg_speed, g_sub_force);   /* (Debug > Speed: inactive) */
+            snprintf(val, vn, "%s", st == PACE_SUB_ST_ON     ? "120 Hz"
+                                    : st == PACE_SUB_ST_LOST ? "120 Hz (60 for now)"
+                                                             : "120 Hz (inactive)");
+        }
+        spec->kind = UI_ROW_TOGGLE;
+        break;
     case MI_STYLE:
         snprintf(lbl, ln, "Pause menu layout");
         snprintf(val, vn, "%s", g_layout_cfg.menu_centered ? "Workspace" : "Compact");
@@ -1098,6 +1130,11 @@ static MENU_NOINLINE void menu_describe_row(int i, char *lbl, size_t ln, char *v
         snprintf(lbl, ln, "Single-screen mode (F9)");
         snprintf(val, vn, "%s", g_layout_cfg.single_screen ? "On" : "Off");
         spec->kind = UI_ROW_TOGGLE;
+        break;
+    case MI_SS_START:
+        snprintf(lbl, ln, "Open Items with");
+        snprintf(val, vn, "%s", g_layout_cfg.ss_start ? "Start" : "Tab / right stick");
+        spec->kind = UI_ROW_CYCLE;
         break;
     case MI_SS_ITEMS:
         snprintf(lbl, ln, "Corner X/Y/B HUD items");
@@ -1366,14 +1403,18 @@ static MENU_NOINLINE int menu_collect_section(int sec, int *out, int max_n) {
         ADD(MI_TEXTURE_FOLDER);
 #endif
         ADD(MI_WIDE); ADD(MI_ZOOM); ADD(MI_ZOOM_PREVIEW); ADD(MI_BRIGHT); ADD(MI_CONTRAST); ADD(MI_CVD);
-        ADD(MI_FILTER); ADD(MI_INTEGER); ADD(MI_VSYNC); ADD(MI_UI_SCALE); ADD(MI_STYLE);
+        ADD(MI_FILTER); ADD(MI_INTEGER); ADD(MI_VSYNC);
+#ifndef ALBW_ANDROID   /* frame_rate 120: SDL desktop only (no in-between pictures on Android, PR #104 F3) */
+        ADD(MI_FRAME_RATE);
+#endif
+        ADD(MI_UI_SCALE); ADD(MI_STYLE);
         break;
     case UI_SEC_SCREENS:
 #ifndef ALBW_ANDROID
         if (!g_gamescope) ADD(MI_WINDOWS);
 #endif
         ADD(MI_SINGLE);
-        if (g_layout_cfg.single_screen) ADD(MI_SS_ITEMS);
+        if (g_layout_cfg.single_screen) { ADD(MI_SS_START); ADD(MI_SS_ITEMS); }
         ADD(MI_PRESET);
         if (!g_separate && !g_layout_cfg.single_screen) ADD(MI_SWAP);
 #ifdef ALBW_ANDROID
@@ -1569,6 +1610,7 @@ static MENU_NOINLINE void menu_activate(int i, int dir) {
         plat_layout_changed();
         break;
     case MI_SINGLE: plat_single_screen_set(!g_layout_cfg.single_screen); break;
+    case MI_SS_START: g_layout_cfg.ss_start ^= 1; plat_layout_changed(); break;
     case MI_SS_ITEMS: g_layout_cfg.ss_items ^= 1; plat_layout_changed(); break;
     case MI_LANG:
         menu_preview_language((menu_language() + (dir < 0 ? 6 : 1)) % 7);
@@ -1606,6 +1648,7 @@ static MENU_NOINLINE void menu_activate(int i, int dir) {
         plat_layout_changed();
         if (!cfg.vsync) menu_set_note("Saved; vsync stays off this run (--no-vsync)");
         break;
+    case MI_FRAME_RATE: menu_frame_rate_set(plat_frame_rate() == 120 ? 60 : 120); break;
     case MI_STYLE: g_layout_cfg.menu_centered ^= 1; plat_layout_changed(); break;
     case MI_EDIT:
         if (g_separate) plat_set_windows(0, 1);
@@ -2885,11 +2928,18 @@ static int menu_upd_top_picture(void) {
 }
 
 static MENU_NOINLINE void menu_update_banner(GLuint fbo, const Layout *l) {
-    char txt[96];
+    /* static: frame_rate 120's second composite (g_comp_repeat) draws the text the tick's first one got */
+    static char txt[96];
     static int status_shown;
     static uint64_t status_until_ns;   /* the startup status toast is up until then: the update toast waits */
     static int pic_seen, pic_wait;     /* the game has shown a picture / frames the toast has waited for one */
+    static int drawn;                  /* the tick's first composite drew the toast (frame_rate 120: g_comp_repeat) */
     if (fbo != 0) return;
+    if (g_comp_repeat) {   /* the second composite: what the first one drew - nothing read or counted again */
+        if (!drawn || g_menu_open || !l->visible[SCREEN_TOP]) return;
+        goto draw;
+    }
+    drawn = 0;
     update_ui_confirm_boot();
     if (!status_shown) {   /* after an update or a rollback: what the launcher did (SPEC-update-flow 5.2) */
         status_shown = 1;
@@ -2916,7 +2966,9 @@ static MENU_NOINLINE void menu_update_banner(GLuint fbo, const Layout *l) {
                 : pic < 0 ? "no stall-free readback: not waiting for a picture" : "no picture seen in 1800 frames");
     }
     if (!update_ui_banner_text(txt, sizeof txt)) return;
+    drawn = 1;
     g_upd_toast_drawn_ns = plat_ticks_ns();
+draw:
     menu_gl_init();
     UiMetrics m;
     ui_get_window_metrics(win, l->ww, l->wh, &m);
