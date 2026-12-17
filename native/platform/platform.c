@@ -2482,13 +2482,17 @@ static int plat_layout_event(const SDL_Event *e) {
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
         if (g_zoom_preview_active) {
             int btn = (int)e->gbutton.button;
-            if (btn == SDL_GAMEPAD_BUTTON_DPAD_LEFT || btn == SDL_GAMEPAD_BUTTON_DPAD_RIGHT) {
+            /* what the button means in the menus (Android maps a Nintendo-layout pad's face buttons:
+             * input_menu_button), so it cancels with the button the HUD names (ui_draw.c); suppressed
+             * by its physical number */
+            int mb = input_menu_button(e->gbutton.which, btn);
+            if (mb == SDL_GAMEPAD_BUTTON_DPAD_LEFT || mb == SDL_GAMEPAD_BUTTON_DPAD_RIGHT) {
                 input_suppress_pad_button_until_release(btn);
-                plat_zoom_key(btn == SDL_GAMEPAD_BUTTON_DPAD_RIGHT ? 10 : -10);
+                plat_zoom_key(mb == SDL_GAMEPAD_BUTTON_DPAD_RIGHT ? 10 : -10);
                 return 1;
             }
-            if (btn == SDL_GAMEPAD_BUTTON_EAST || btn == SDL_GAMEPAD_BUTTON_START ||
-                btn == SDL_GAMEPAD_BUTTON_LEFT_STICK) {
+            if (mb == SDL_GAMEPAD_BUTTON_EAST || mb == SDL_GAMEPAD_BUTTON_START ||
+                mb == SDL_GAMEPAD_BUTTON_LEFT_STICK) {
                 input_suppress_pad_button_until_release(btn);
                 g_zoom_preview_active = 0;
                 g_menu_open = 1;

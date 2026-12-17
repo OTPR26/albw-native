@@ -65,6 +65,7 @@ int plat_text_entry(const char *initial, char *out, size_t n, unsigned max_len);
 static int g_bind_pad;
 static int g_bind_wait = -1;
 static int g_confirm_mi = -1;
+static uint32_t g_confirm_pad;   /* the active controller when g_confirm_mi was armed (0: none) */
 static uint64_t g_confirm_armed_ns, g_upd_install_armed_ns, set_armed_ns;
 static int g_hover_row = -1;
 static int g_hover_sec = -1;
@@ -94,6 +95,7 @@ static MENU_NOINLINE void menu_disarm_confirm(void) {
 
 static void menu_arm_confirm(int i) {
     g_confirm_mi = i;
+    g_confirm_pad = input_active_pad(NULL, 0);   /* whose buttons the prompt's legend names */
     g_confirm_armed_ns = plat_ticks_ns();
     g_menu_wl_valid = 0;
 }
@@ -659,14 +661,16 @@ static MENU_NOINLINE int menu_bind_conflict(int a, char *out, size_t n) {
     if (a < 0 || a >= IN_ACTION_COUNT) return 0;
     InputConfig c;
     input_get_config(&c);
-    const char *cur = g_bind_pad ? c.pad.bind[a] : c.key[a];
+    /* PR #152 D4: the active controller's effective bindings (its own where it sets them, else the inherited
+     * [gamepad] ones), the ones its rows show and edit */
+    const char *cur = g_bind_pad ? menu_pad_profile(&c, a, NULL)->bind[a] : c.key[a];
     if (bind_is_empty(cur)) return 0;
     int hits = 0;
     if (out && n) out[0] = 0;
     for (int b = 0; b < IN_ACTION_COUNT; b++) {
         if (b == a) continue;
         /* Single-screen toggle / menu hotkeys don't conflict across opposing domains unless literally same group, still flag clearly */
-        const char *other = g_bind_pad ? c.pad.bind[b] : c.key[b];
+        const char *other = g_bind_pad ? menu_pad_profile(&c, b, NULL)->bind[b] : c.key[b];
         if (bind_alts_conflict(cur, a, other, b)) {
             if (out && n) {
                 size_t len = strlen(out);
@@ -2191,6 +2195,14 @@ static MENU_NOINLINE void menu_event(const SDL_Event *e) {
         return;
     }
 
+    /* An armed prompt's legend names the buttons of the controller that was active when it was armed
+     * (menu_pad_legend); a button of another controller, whose layout may differ, disarms it rather
+     * than confirming or cancelling with that controller's own mapping. */
+    if (e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && g_confirm_mi >= 0 && e->gbutton.which != g_confirm_pad) {
+        input_handle_event(e);
+        menu_disarm_confirm();
+        return;
+    }
     /* Keep the active controller and axis threshold state current during navigation. */
     if (e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e->type == SDL_EVENT_GAMEPAD_AXIS_MOTION)
         input_handle_event(e);
@@ -3136,6 +3148,7 @@ static MENU_NOINLINE void ne_event(const SDL_Event *e) {
         return;
     }
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+        input_handle_event(e);   /* the active controller, whose buttons LEG_NAME names (as menu_event) */
         switch (input_menu_button(e->gbutton.which, e->gbutton.button)) {
         case SDL_GAMEPAD_BUTTON_DPAD_UP: ne_cycle(-1); break;
         case SDL_GAMEPAD_BUTTON_DPAD_DOWN: ne_cycle(1); break;

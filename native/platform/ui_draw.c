@@ -699,9 +699,11 @@ static UI_DRAW_NOINLINE void ui_osd_draw(const Layout *l) {
 
     /* Interactive Zoom "Preview in game" live HUD pill */
     if (show_zoom) {
-        char zbuf[96];
-        snprintf(zbuf, sizeof zbuf, "Zoom Preview: %d %%   |   Left/Right Adjust   |   Esc / B Return to Menu",
-                 g_layout_cfg.zoom);
+        char zbuf[128];
+        InputMenuLabels L;   /* the button that really cancels on the active controller (plat_event) */
+        input_menu_labels(input_active_pad(NULL, 0), &L);
+        snprintf(zbuf, sizeof zbuf, "Zoom Preview: %d %%   |   Left/Right Adjust   |   Esc / %s Return to Menu",
+                 g_layout_cfg.zoom, L.cancel);
         float tw = ui_text_width(zbuf, px);
         float pw = uid_minf(tw + 28.0f * dp, (float)l->ww - m.safe_l - m.safe_r - 24.0f * dp);
         float ph = 32.0f * dp;
