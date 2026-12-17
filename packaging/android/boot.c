@@ -132,26 +132,27 @@ static void boot_reserve_arm64(void) {
     char v[16];
     snprintf(v, sizeof v, "%#x", mask);
     setenv("ALBW_PMEM_RESERVED", v, 1);   /* always set: 0 when none, never a stale value */
-    LOG("boot: ARM64 fixed layout: game %s, pmem areas %s of 0xf reserved", g_game_reserved ? "reserved" : "TAKEN",
-        v);
+    /* reserve_vram ran first (ALBW_VRAM_RESERVED): the whole layout in one line */
+    LOG("boot: ARM64 fixed layout: game %s, VRAM %#x %s, pmem areas %s of 0xf reserved",
+        g_game_reserved ? "reserved" : "TAKEN", ALBW_A64_VRAM_BASE, getenv("ALBW_VRAM_RESERVED") ? "reserved" : "TAKEN", v);
 }
 /* ALBW_BOOT_RESERVE_END */
 #endif
 
 JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {
     (void)vm, (void)reserved;
+    reserve_vram();
 #ifdef __aarch64__
     boot_reserve_arm64();
 #endif
-    reserve_vram();
     return JNI_VERSION_1_6;
 }
 
 int SDL_main(int argc, char **argv) {
+    reserve_vram();   /* no-op when JNI_OnLoad already ran */
 #ifdef __aarch64__
     boot_reserve_arm64();   /* no-op when JNI_OnLoad already ran */
 #endif
-    reserve_vram();   /* no-op when JNI_OnLoad already ran */
     void *want = (void *)(unsigned long)GAME_BASE, *h = NULL;
     void *p;
 #ifdef __aarch64__
