@@ -12,6 +12,9 @@
  *                layouts and blob ops (render/h3d.c), decoder tables (sdk/h3d.c); allocator below
  *   PMEM_STACKS  host stacks of the game threads: slot 0 the main game thread, 1.. CreateThread
  *
+ * ARM64 Android: the addresses are runtime/arm64_layout.h's, and packaging/android/boot.c already
+ * reserved them when the app loaded (ALBW_PMEM_RESERVED); pmem_init maps over those reservations.
+ *
  * If a reservation fails (address taken), that area falls back to ordinary memory and states can
  * still be saved / loaded within the run, but not across runs (pmem_fixed() == 0).
  *
@@ -32,12 +35,12 @@
 
 static const struct { uintptr_t base; size_t size; } AREA[PMEM_COUNT] = {
 #ifdef ALBW_ARM64_LAYOUT
-    /* Leave ART's 0x14000000..0x24000000 main space and its boot mappings free.
-     * These disjoint low regions also leave 0x2c000000 free for relocated VRAM. */
-    [PMEM_HEAP] = {0x10000000u, 0x04000000u},
-    [PMEM_DEVICE] = {0x24000000u, 0x04000000u},
-    [PMEM_ARENA] = {0x44000000u, 0x10000000u},
-    [PMEM_STACKS] = {0x28000000u, 0x04000000u},
+    /* runtime/arm64_layout.h: the gaps ART leaves an app process (main space and large object space are
+     * clamped to the growth limit); packaging/android/boot.c reserves them when the app loads */
+    [PMEM_HEAP] = {ALBW_A64_HEAP_BASE, ALBW_A64_HEAP_SIZE},
+    [PMEM_DEVICE] = {ALBW_A64_DEVICE_BASE, ALBW_A64_DEVICE_SIZE},
+    [PMEM_ARENA] = {ALBW_A64_ARENA_BASE, ALBW_A64_ARENA_SIZE},
+    [PMEM_STACKS] = {ALBW_A64_STACKS_BASE, ALBW_A64_STACKS_SIZE},
 #else
     [PMEM_HEAP] = {0x40000000u, 0x04000000u},
     [PMEM_DEVICE] = {0x44000000u, 0x04000000u},
@@ -50,17 +53,29 @@ static int g_fixed = -1;
 
 void pmem_init(void) {
     if (g_fixed >= 0) return;
-    g_fixed = !getenv("ALBW_PMEM_OFF");
+    int fixed = g_fixed = !getenv("ALBW_PMEM_OFF");
+    /* areas packaging/android/boot.c reserved at these addresses when the app loaded (ARM64; bit i: area i):
+     * this process's own PROT_NONE reservations, mapped over here */
+    const char *rv = getenv("ALBW_PMEM_RESERVED");
+    unsigned long reserved = fixed && rv ? strtoul(rv, NULL, 0) : 0;
+    void *at[PMEM_COUNT];
+    /* every area tries its own fixed address before any falls back: a taken one does not keep the others
+     * from theirs (each collision is logged), and no fallback lands on another area's address */
     for (int i = 0; i < PMEM_COUNT; i++) {
         void *p = MAP_FAILED;
-        if (g_fixed)
-            p = mmap((void *)AREA[i].base, AREA[i].size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE,
-                     -1, 0);
+        if (fixed)
+            p = mmap((void *)AREA[i].base, AREA[i].size, PROT_NONE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | (reserved >> i & 1 ? MAP_FIXED : MAP_FIXED_NOREPLACE), -1, 0);
         if (p != MAP_FAILED && p != (void *)AREA[i].base) { munmap(p, AREA[i].size); p = MAP_FAILED; }
+        if (p == MAP_FAILED && fixed)
+            fprintf(stderr, "pmem: cannot reserve %#lx (+%#zx): save states will not survive a restart\n",
+                    (unsigned long)AREA[i].base, AREA[i].size);
+        at[i] = p;
+    }
+    for (int i = 0; i < PMEM_COUNT; i++) {
+        void *p = at[i];
         if (p == MAP_FAILED) {
-            if (g_fixed) fprintf(stderr, "pmem: cannot reserve %#lx (+%#zx): save states will not survive a restart\n",
-                                 (unsigned long)AREA[i].base, AREA[i].size);
-            g_fixed = 0;
+            fixed = 0;
             p = albw_low_map(AREA[i].size, PROT_NONE, MAP_NORESERVE);
             if (!p) runtime_fatal("pmem: cannot map %#zx bytes", AREA[i].size);
         }
@@ -74,6 +89,7 @@ void pmem_init(void) {
                 p == (void *)AREA[i].base ? " (fixed)" : " (fallback)");
 #endif
     }
+    g_fixed = fixed;
 }
 
 int pmem_fixed(void) { return g_fixed > 0; }

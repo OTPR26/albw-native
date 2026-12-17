@@ -34,8 +34,14 @@ material registries and the light side table are saved by value. Loading a slot 
 thread starts one on that slot ("vessel") which restores itself. The stack-protector canary of the
 saving run is carried over (restored frames hold it).
 
-VRAM's fixed address is 0x1F000000 (experimental ARM64 Android: 0x2C000000, runtime.h
-`ALBW_VRAM_HOME`; ART's main space covers 0x1F000000 there). A run whose areas or VRAM could not
+VRAM's fixed address is 0x1F000000. The experimental ARM64 Android port has its own table,
+`native/runtime/arm64_layout.h`: ART already holds most of the low 2 GiB in an app process, so the heap
+0x12000000, device memory 0x16000000, stacks 0x1A000000 and VRAM 0x1E000000 sit in the gap the heap's
+growth limit leaves, the arena 0x32000000 in the large object space's gap, and the game 0x60000000
+(64 MiB) below ART's boot image. `packaging/android/boot.c` reserves all of them when the app loads, and
+pmem.c and sdk/gfx.c take them over (`ALBW_PMEM_RESERVED`, `ALBW_VRAM_RESERVED`);
+`native/runtime/test/arm64_layout_test.c` checks the table against ART's regions on a Pixel 8 Pro
+(Android 17). A run whose areas or VRAM could not
 get their fixed addresses saves this-run-only states ("- this run only"). Every state records its
 VRAM base (section VBAS) and a load into VRAM elsewhere is refused with both addresses, never
 accepted silently (PR #152 D3; `native/runtime/test/ss_vram_test.c`).

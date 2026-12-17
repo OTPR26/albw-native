@@ -1,5 +1,5 @@
 /* Host unit test for savestate.c's VRAM rules (PR #152 D3): a state is loadable by a later run of the
- * build (session 0) only when VRAM is at its fixed address too (0x1F000000; ARM64 0x2C000000, sdk/gfx.c);
+ * build (session 0) only when VRAM is at its fixed address too (0x1F000000; ARM64 0x1E000000, runtime/arm64_layout.h);
  * the state records the VRAM base it was saved with (VBAS) and a load into VRAM elsewhere is refused,
  * never accepted silently.
  *
@@ -24,19 +24,19 @@ int main(void) {
     CHECK(ss_state_session(1, 0, 1, 77) == 77);
 
     char why[200];
-    uint64_t at = 0x2C000000u, other = 0x30000000u;
+    uint64_t at = 0x1E000000u, other = 0x30000000u;
     why[0] = 0;
-    CHECK(ss_vram_base_check(&at, sizeof at, 0x2C000000u, why, sizeof why) == 0);
+    CHECK(ss_vram_base_check(&at, sizeof at, 0x1E000000u, why, sizeof why) == 0);
     CHECK(ss_vram_base_check(&at, sizeof at, 0x1F000000u, why, sizeof why) == -1);
-    CHECK(strstr(why, "0x2c000000") && strstr(why, "0x1f000000"));
-    CHECK(ss_vram_base_check(&other, sizeof other, 0x2C000000u, why, sizeof why) == -1);
+    CHECK(strstr(why, "0x1e000000") && strstr(why, "0x1f000000"));
+    CHECK(ss_vram_base_check(&other, sizeof other, 0x1E000000u, why, sizeof why) == -1);
     /* no VBAS section (a state of a build without it), or a damaged one: refused */
-    CHECK(ss_vram_base_check(NULL, 0, 0x2C000000u, why, sizeof why) == -1 && why[0]);
-    CHECK(ss_vram_base_check(&at, 4, 0x2C000000u, why, sizeof why) == -1);
+    CHECK(ss_vram_base_check(NULL, 0, 0x1E000000u, why, sizeof why) == -1 && why[0]);
+    CHECK(ss_vram_base_check(&at, 4, 0x1E000000u, why, sizeof why) == -1);
 
     /* the fixed address per target (runtime.h, the one value sdk/gfx.c and pmem.c use) */
     CHECK(albw_vram_home_for(0) == 0x1F000000u);
-    CHECK(albw_vram_home_for(1) == 0x2C000000u);
+    CHECK(albw_vram_home_for(1) == 0x1E000000u);
     CHECK(ALBW_VRAM_SIZE == 0x600000u);
 
     printf("ss_vram: %d checks, %d failed (%d-bit)\n", g_checks, g_fail, (int)(sizeof(void *) * 8));

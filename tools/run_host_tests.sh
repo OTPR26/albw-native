@@ -921,7 +921,18 @@ suite_runtime_ss_compile() {
         grep -q 'ss_vram_base_check' "$TMP/ssbuf/ss_vram_block.inc" || { echo "savestate.c: no ALBW_SS_VRAM block" >&2; return 1; }
         clang "${cf[@]}" -Werror -I"$TMP/ssbuf" native/runtime/test/ss_vram_test.c -o "$TMP/ss_vram_test_$m" || return 1
         "$TMP/ss_vram_test_$m" || return 1
-        grep -qE '^#define VRAM_BASE_ARM64 0x2C000000u' packaging/android/boot.c || { echo "boot.c: ARM64 VRAM reservation is not 0x2C000000 (runtime.h ALBW_VRAM_ARM64_BASE)" >&2; return 1; }
+        grep -qE '^#define VRAM_BASE_ARM64 ALBW_A64_VRAM_BASE$' packaging/android/boot.c || { echo "boot.c: ARM64 VRAM reservation is not runtime/arm64_layout.h's ALBW_A64_VRAM_BASE" >&2; return 1; }
+        # the ARM64 fixed layout (runtime/arm64_layout.h): clear of ART's regions in an app process, reserved by
+        # boot.c at load and taken over by pmem.c (Pixel 8 Pro playtest, PR #152 D3). The layout uses the heap
+        # spaces' growth-limit clamp, so the app must not ask for largeHeap.
+        if [[ "$m" == 64 ]]; then
+            sed -n '/ALBW_BOOT_RESERVE_BEGIN/,/ALBW_BOOT_RESERVE_END/p' packaging/android/boot.c > "$TMP/ssbuf/boot_reserve_block.inc" || return 1
+            grep -q 'boot_reserve_arm64' "$TMP/ssbuf/boot_reserve_block.inc" || { echo "boot.c: no ALBW_BOOT_RESERVE block" >&2; return 1; }
+            ! grep -q 'largeHeap' packaging/android/AndroidManifest.xml || { echo "AndroidManifest.xml: largeHeap puts ART on runtime/arm64_layout.h's ranges" >&2; return 1; }
+            clang -m64 -std=gnu11 -O1 -Wall -Wextra -Werror -I"$TMP/ssbuf" native/runtime/test/arm64_layout_test.c \
+                -o "$TMP/arm64_layout_test" || return 1
+            "$TMP/arm64_layout_test" || return 1
+        fi
         # a game thread with no fixed stack slot (os.c): low-memory stack on x86-64 (PR #152 review F2)
         sed -n '/ALBW_OS_FALLBACK_BEGIN/,/ALBW_OS_FALLBACK_END/p' native/sdk/os.c > "$TMP/ssbuf/os_fallback_block.inc" || return 1
         grep -q 'os_fallback_thread_create' "$TMP/ssbuf/os_fallback_block.inc" || { echo "os.c: no ALBW_OS_FALLBACK block" >&2; return 1; }

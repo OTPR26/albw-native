@@ -124,7 +124,7 @@ enum { PICA_RGBA8 = 0, PICA_RGB8 = 1, PICA_RGB565 = 2, PICA_RGB5A1 = 3, PICA_RGB
 #define AREA_VRAMB 0x30000
 
 /* VRAM: 3DS virtual layout 0x1F000000..0x1F5FFFFF, VRAM-A = first half, VRAM-B = second half */
-#define VRAM_3DS_BASE ALBW_VRAM_HOME   /* runtime.h: 0x1F000000; ARM64 0x2C000000 (PR #152 D3) */
+#define VRAM_3DS_BASE ALBW_VRAM_HOME   /* runtime.h: 0x1F000000; ARM64 0x1E000000 (runtime/arm64_layout.h, PR #152 D3) */
 #define VRAM_SIZE     ALBW_VRAM_SIZE
 #define VRAM_HALF     0x300000u
 
@@ -335,8 +335,13 @@ static void init_once(void) {
         p = MAP_FAILED;
     }
     g_vram = p != MAP_FAILED ? p : low_map(VRAM_SIZE);
+#ifdef ALBW_ARM64_LAYOUT
+    gfx_log("VRAM %p..%p%s", (void *)g_vram, (void *)(g_vram + VRAM_SIZE - 1),
+            g_vram == want ? " (fixed address)" : " (relocated)");   /* runtime/arm64_layout.h */
+#else
     gfx_log("VRAM %p..%p%s", (void *)g_vram, (void *)(g_vram + VRAM_SIZE - 1),
             g_vram == want ? " (3DS address)" : " (relocated)");
+#endif
     const char *busy = getenv("ALBW_VRAM_BUSY");   /* Android: what held 0x1F000000 (packaging/android/boot.c) */
     if (busy && g_vram != want) gfx_log("VRAM: the 3DS range is held by %s", busy);
 }

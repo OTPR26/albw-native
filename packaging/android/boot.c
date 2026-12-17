@@ -14,13 +14,18 @@
 #include <string.h>
 #include <sys/mman.h>
 
+#include "../../native/runtime/arm64_layout.h"
+
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
 #endif
 
 #define GAME_BASE 0x60000000u
 #ifdef __aarch64__
-#define GAME_SPAN 0x10000000u
+/* runtime/arm64_layout.h: 64 MiB, below the boot image's lowest base (0x6F000000 on the Pixel 8 Pro).
+ * 256 MiB reached into it after about one zygote start in three, and the game did not start at all. */
+#define GAME_SPAN ALBW_A64_GAME_SPAN
+_Static_assert(GAME_BASE == ALBW_A64_GAME_BASE, "runtime/arm64_layout.h: the game's link address");
 #else
 #define GAME_SPAN 0x02000000u   /* 32 MiB: the library's segments end below 0x61500000 */
 #endif
@@ -33,9 +38,9 @@
  * (ALBW_VRAM_RESERVED). On some devices it is taken even this early (GitHub #31, AYN Thor); VRAM
  * then goes elsewhere, which the game handles since the converted code that hard-coded the 3DS
  * address asks gfx.c (albw_vram_base). */
-/* ARM64: native/runtime/runtime.h ALBW_VRAM_ARM64_BASE (ART's main space covers 0x1F000000); the same
- * fixed address every run, so save states survive a restart (PR #152 D3; tools/run_host_tests.sh checks it) */
-#define VRAM_BASE_ARM64 0x2C000000u
+/* ARM64: native/runtime/arm64_layout.h (runtime.h ALBW_VRAM_ARM64_BASE); the same fixed address every run,
+ * so save states survive a restart (PR #152 D3; tools/run_host_tests.sh checks it) */
+#define VRAM_BASE_ARM64 ALBW_A64_VRAM_BASE
 #ifdef __aarch64__
 #define VRAM_BASE VRAM_BASE_ARM64
 #else
@@ -70,16 +75,91 @@ static void reserve_vram(void) {
     if (f) fclose(f);
 }
 
+#ifdef __aarch64__
+/* ALBW_BOOT_RESERVE_BEGIN (native/runtime/test/arm64_layout_test.c compiles this block on the host)
+ * ARM64: every fixed range of runtime/arm64_layout.h, reserved here when ALBWActivity loads this library.
+ * pmem_init runs much later (libmain's main, after the window and the ROM step, on another thread); by
+ * then a GL driver or ART could have mapped into a range, and runtime/lowmem.c's fallback scan starts
+ * at 0x10000000. runtime/pmem.c takes over the areas set in ALBW_PMEM_RESERVED (bit i: area i), and
+ * SDL_main loads the game into the game range. */
+static int g_game_reserved;
+
+/* the /proc/self/maps line of what holds part of [lo, hi), for the log; "" if none */
+static void boot_holder(unsigned long lo, unsigned long hi, char *out, size_t n) {
+    out[0] = 0;
+    FILE *f = fopen("/proc/self/maps", "r");
+    char line[256];
+    while (f && fgets(line, sizeof line, f)) {
+        unsigned long a, b;
+        if (sscanf(line, "%lx-%lx", &a, &b) == 2 && a < hi && b > lo) {
+            line[strcspn(line, "\n")] = 0;
+            snprintf(out, n, "%s", line);
+            break;
+        }
+    }
+    if (f) fclose(f);
+}
+
+/* [base, base + span) as PROT_NONE address space nothing else can map into; 0 if it is taken */
+static int boot_reserve(unsigned long base, unsigned long span, const char *what) {
+    void *want = (void *)base;
+    void *p = mmap(want, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    if (p == want) return 1;
+    int err = errno;
+    if (p != MAP_FAILED) munmap(p, span);   /* an old kernel took NOREPLACE as a hint */
+    char holder[256];
+    boot_holder(base, base + span, holder, sizeof holder);
+    LOG("boot: %s range %#lx..%#lx is in use (%s)%s%s", what, base, base + span,
+        p == MAP_FAILED ? strerror(err) : "another address", holder[0] ? ": " : "", holder);
+    return 0;
+}
+
+static void boot_reserve_arm64(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    /* in the order of runtime/runtime.h PMEM_HEAP, PMEM_DEVICE, PMEM_ARENA, PMEM_STACKS */
+    static const struct { unsigned long base, span; const char *what; } area[4] = {
+        {ALBW_A64_HEAP_BASE, ALBW_A64_HEAP_SIZE, "pmem heap"},
+        {ALBW_A64_DEVICE_BASE, ALBW_A64_DEVICE_SIZE, "pmem device"},
+        {ALBW_A64_ARENA_BASE, ALBW_A64_ARENA_SIZE, "pmem arena"},
+        {ALBW_A64_STACKS_BASE, ALBW_A64_STACKS_SIZE, "pmem stacks"},
+    };
+    g_game_reserved = boot_reserve(ALBW_A64_GAME_BASE, ALBW_A64_GAME_SPAN, "game");
+    unsigned mask = 0;
+    for (int i = 0; i < 4; i++)
+        if (boot_reserve(area[i].base, area[i].span, area[i].what)) mask |= 1u << i;
+    char v[16];
+    snprintf(v, sizeof v, "%#x", mask);
+    setenv("ALBW_PMEM_RESERVED", v, 1);   /* always set: 0 when none, never a stale value */
+    LOG("boot: ARM64 fixed layout: game %s, pmem areas %s of 0xf reserved", g_game_reserved ? "reserved" : "TAKEN",
+        v);
+}
+/* ALBW_BOOT_RESERVE_END */
+#endif
+
 JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {
     (void)vm, (void)reserved;
+#ifdef __aarch64__
+    boot_reserve_arm64();
+#endif
     reserve_vram();
     return JNI_VERSION_1_6;
 }
 
 int SDL_main(int argc, char **argv) {
+#ifdef __aarch64__
+    boot_reserve_arm64();   /* no-op when JNI_OnLoad already ran */
+#endif
     reserve_vram();   /* no-op when JNI_OnLoad already ran */
     void *want = (void *)(unsigned long)GAME_BASE, *h = NULL;
-    void *p = mmap(want, GAME_SPAN, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    void *p;
+#ifdef __aarch64__
+    if (g_game_reserved)   /* reserved at load (boot_reserve_arm64) */
+        p = want;
+    else
+#endif
+        p = mmap(want, GAME_SPAN, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
     if (p == want) {
         android_dlextinfo ex;
         memset(&ex, 0, sizeof ex);

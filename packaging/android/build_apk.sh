@@ -54,6 +54,20 @@ fi
 
 # ---------------------------------------------------------------- the game library
 [[ "${ALBW_APK_SKIP_LINK:-0}" == 1 ]] || ALBW_ARCH=$ARCH tools/link.sh
+if [[ $ABI == arm64-v8a ]]; then
+    # boot.c loads libmain.so into the game range of runtime/arm64_layout.h, which stays below ART's boot image
+    span=$(sed -n 's/^#define ALBW_A64_GAME_SPAN *\(0x[0-9a-fA-F]*\)u.*/\1/p' native/runtime/arm64_layout.h)
+    end=0
+    while read -r type _ vaddr _ _ memsz _; do
+        [[ $type == LOAD ]] && (( vaddr + memsz > end )) && end=$(( vaddr + memsz ))
+    done < <("$NDK"/toolchains/llvm/prebuilt/$NDK_HOST/bin/llvm-readelf -lW $OUT/libmain.so)
+    if [[ -z "$span" ]] || (( end <= 0x60000000 || end > 0x60000000 + span )); then
+        printf 'libmain.so ends at %#x: it does not fit the game range 0x60000000 +%s (runtime/arm64_layout.h)\n' \
+            "${end:-0}" "${span:-?}" >&2
+        exit 1
+    fi
+    printf 'libmain.so: 0x60000000..%#x fits the game range (+%s)\n' "$end" "$span"
+fi
 # the loader that puts the game at its fixed address (packaging/android/boot.c)
 "$NDK"/toolchains/llvm/prebuilt/$NDK_HOST/bin/clang --target=$TRIPLE -O2 -fPIC -shared \
     -Wl,-soname,libalbwboot.so -Wl,-z,max-page-size=16384 -o $OUT/libalbwboot.so packaging/android/boot.c -ldl -llog
