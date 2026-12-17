@@ -256,13 +256,14 @@ def main():
         if len(fields) >= 8 and fields[6] != 'UND' and re.match(r'^(gl|egl|glX)[A-Z]', fields[7]):
             raise SystemExit('Exported GL variable: ' + fields[7])
     # the checks tools/link.sh runs on what it links, from the same scripts: functions that run on into
-    # the next one (warning; ALBW_STRICT_FALLTHROUGH=1: fatal; exit 2: the check did not run) and the
+    # the next one (fatal here, where the pinned llvm-objdump always runs and the scan finds nothing
+    # on a good link; ALBW_STRICT_FALLTHROUGH=0: a warning; exit 2: the check did not run) and the
     # save-state never_blocks[] list (ALBW_NO_NEVER_BLOCKS_CHECK=1: skipped)
     ft = subprocess.run([sys.executable, 'tools/fallthrough_bin.py', str(out)],
                         env=dict(os.environ, LLVM_OBJDUMP=os.environ.get('LLVM_OBJDUMP') or str(LLVM / 'llvm-objdump')))
     if ft.returncode:
         what = 'fall-through check not run' if ft.returncode == 2 else 'functions without a return'
-        if os.environ.get('ALBW_STRICT_FALLTHROUGH', '0') == '1':
+        if os.environ.get('ALBW_STRICT_FALLTHROUGH', '1') == '1':
             raise SystemExit(f'link: ERROR: {what} (above)')
         print(f'link: WARNING: {what} (above)', file=sys.stderr, flush=True)
     if os.environ.get('ALBW_NO_NEVER_BLOCKS_CHECK', '0') == '1':

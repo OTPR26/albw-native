@@ -16,7 +16,24 @@ import sys
 
 NORETURN = re.compile(r'__stack_chk_fail|abort|exit|runtime_fatal|longjmp|__assert|_Unwind|albw_ctx_jump|'
                       r'pthread_exit|__cxa_|fatal|tripwire|panic|terminate|stub_|unreachable|quit_now|'
-                      r'albw_ctx_run_on|func_0010A98C')
+                      r'albw_ctx_run_on|func_0010A98C|'
+                      # port functions that never return; clang infers it (no epilogue after the call)
+                      # but they are not declared so. Matched as the whole <operand> name: a bare
+                      # thread_main would also take sound_thread_main.
+                      #   plat_restart (native/platform/platform.c): every path ends in execv or _exit
+                      #   rom_reject (native/sdk/fs.c): declared __attribute__((noreturn))
+                      #   thread_main (native/sdk/os.c): ends in pthread_exit; thread_main_pinned calls it
+                      #   vessel_main (native/sdk/os.c): ends in albw_ctx_run_on; vessel_main_pinned calls it
+                      r'<(?:plat_restart|rom_reject|thread_main|vessel_main)>')
+# functions that end in a call by design
+KNOWN_NORETURN_FN = {
+    'albw_ctx_run_on',   # asm trampoline (native/runtime): calls the entry on a new stack, then ud2 / brk
+}
+CALLS = ('call', 'calll', 'callq', 'bl', 'blx', 'blr')
+# one disassembled line: the address (right-aligned to 8 columns, so an address of 0x10000000 or more,
+# every ARM64 one, starts in column 0), the raw bytes llvm-objdump keeps for ARM literal pools even
+# under --no-show-raw-insn ("606be368: 6a b5 8d 00  .word 0x008db56a"), the mnemonic, the operands
+INSN = re.compile(r'^\s*[0-9a-f]+:\s+(?:[0-9a-f]{2} )*\s*(\S+)\s*(.*)$')
 # functions with no instructions at all (clang dropped the whole body: uninitialised reads in a
 # permuter source, BOOT_LOG 144/145) run straight into the next function when called
 KNOWN_EMPTY = {
@@ -55,29 +72,37 @@ def main():
     hits = []
     empty = []
     seen = False
-    nfuncs = 0
+    nfuncs = ninsns = 0
+
+    def close():
+        if fn and last and last[0] in CALLS and not NORETURN.search(last[1]) \
+                and fn not in KNOWN_DEAD and fn not in KNOWN_NORETURN_FN:
+            hits.append((fn, last[1]))
+        if fn and seen and last is None and fn not in KNOWN_EMPTY and re.match(r'(func|FUN|f)_', fn):
+            empty.append(fn)
+
     for line in dis.splitlines():
         m = re.match(r'^([0-9a-f]+) <(.+)>:$', line)
         if m:
-            if fn and last and last[0] in ('call', 'calll', 'callq', 'bl', 'blx') and not NORETURN.search(last[1]) and fn not in KNOWN_DEAD:
-                hits.append((fn, last[1]))
-            if fn and seen and last is None and fn not in KNOWN_EMPTY and re.match(r'(func|FUN|f)_', fn):
-                empty.append(fn)
+            close()
             fn, last, seen = m.group(2), None, False
             nfuncs += 1
             continue
-        m = re.match(r'^\s+[0-9a-f]+:\s+(\S+)\s*(.*)$', line)
-        if m:
-            seen = True
-        if m and not m.group(1).startswith('nop') and m.group(1) not in ('xchg', 'xchgl', 'xchgq', 'int3', 'ud2'):
+        m = INSN.match(line)
+        if not m or m.group(1).startswith('.'):   # .word / .short / .byte: literal pool data
+            continue
+        seen = True
+        ninsns += 1
+        if not m.group(1).startswith('nop') and m.group(1) not in ('xchg', 'xchgl', 'xchgq', 'int3', 'ud2'):
             last = (m.group(1), m.group(2))
-    if fn and last and last[0] in ('call', 'calll', 'callq', 'bl', 'blx') and not NORETURN.search(last[1]) and fn not in KNOWN_DEAD:
-        hits.append((fn, last[1]))
-    if fn and seen and last is None and fn not in KNOWN_EMPTY and re.match(r'(func|FUN|f)_', fn):
-        empty.append(fn)
+    close()
     if nfuncs == 0:
         sys.stderr.write('fallthrough_bin: no functions disassembled from %s (using %s)\n' % (binary, objdump))
         return 1
+    if ninsns == 0:   # labels, but no line read as an instruction: a listing format this scan does not know
+        sys.stderr.write('fallthrough_bin: %d functions but no instruction decoded from %s (using %s): '
+                         'the check did not run\n' % (nfuncs, binary, objdump))
+        return 2
     for f, c in hits:
         print('fall-through: %s ends in `call %s` (no return: check uninitialised extraout_* / in_r* reads)' % (f, c))
     for f in empty:
