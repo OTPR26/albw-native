@@ -63,6 +63,34 @@ int main(int argc, char **argv) {
     err.print(argv[0], errs());
     return 1;
   }
+  // A variadic definition in game-layout code reads an ARM32 va_list (a four-byte pointer into
+  // the ARM32 save area); AArch64's va_list is a 32-byte struct and its variadic arguments
+  // arrive in other places. Nothing below converts one into the other, so lowering such a
+  // function would miscompile it silently. Refuse it: compile the file natively instead
+  // (native_varargs in tools/arm64/link.py, with explicit u32 game layouts).
+  if (!native) {
+    unsigned refused = 0;
+    for (auto &f : *in)
+      for (auto &i : instructions(f)) {
+        const char *what = nullptr;
+        if (isa<VAArgInst>(&i))
+          what = "va_arg";
+        else if (auto *ii = dyn_cast<IntrinsicInst>(&i)) {
+          if (ii->getIntrinsicID() == Intrinsic::vastart)
+            what = "va_start";
+          else if (ii->getIntrinsicID() == Intrinsic::vacopy)
+            what = "va_copy";
+        }
+        if (what) {
+          errs() << argv[1] << ": unsupported variadic " << what << " in " << f.getName()
+                 << ": game-layout code has an ARM32 va_list; compile this source natively "
+                    "(native_varargs in tools/arm64/link.py)\n";
+          ++refused;
+        }
+      }
+    if (refused)
+      return 1;
+  }
   GameTypes tm;
   std::unique_ptr<Module> out;
   if (native) {

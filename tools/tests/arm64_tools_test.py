@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """The experimental Android ARM64 build's own tools (tools/arm64): when the layout bridge executable is
-rebuilt, and when tools/arm64/link.py's retry mode may reuse a native object. No NDK, no LLVM
-development headers: llvm-config and clang++ are stand-ins in a temporary directory.
+rebuilt, and when tools/arm64/link.py's retry mode may reuse a native object (no NDK, no LLVM
+development headers: llvm-config and clang++ are stand-ins in a temporary directory); and the bridge's
+golden IR and AArch64 assembly (Golden: needs the pinned LLVM, tools/llvm_version, with its development
+headers, else skipped with a message).
 
     python3 tools/tests/arm64_tools_test.py
+    python3 tools/tests/arm64_tools_test.py --regen   # rewrite the golden inputs and expected outputs
 """
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -156,5 +160,125 @@ class RetryRecord(unittest.TestCase):
         self.assertFalse(self.reusable())
 
 
+GOLDEN = Path(ROOT) / "tools" / "arm64" / "tests" / "golden"
+# the ARM32 frontend flags of tools/arm64/compile.py game_commands, minus the NDK sysroot (the golden
+# sources include only clang's own headers)
+FRONT = ["--target=armv7a-linux-gnueabihf", "-S", "-emit-llvm", "-O1", "-g0", "-w", "-fPIC",
+         "-ffunction-sections", "-fdata-sections", "-fno-common", "-fno-strict-aliasing", "-fwrapv",
+         "-ftrivial-auto-var-init=zero", "-ffp-contract=off", "-fsigned-char", "-march=armv8-a",
+         "-mfpu=neon-fp-armv8", "-mfloat-abi=hard"]
+LLC = ["-relocation-model=pic", "-filetype=asm", "--function-sections", "--data-sections", "--emulated-tls"]
+REJECTED = {"va_start": "va_start", "va_copy": "va_copy", "va_arg": "va_arg"}
+
+
+def pinned_llvm():
+    """(bin dir, None) of the pinned LLVM with development headers, or (None, why not)."""
+    cand = os.environ.get("ALBW_LLVM_BIN") or "/usr/lib/llvm-%s/bin" % PIN
+    b = Path(cand)
+    cfg = b / "llvm-config"
+    if not cfg.exists():
+        return None, "no %s (LLVM %s, tools/llvm_version)" % (cfg, PIN)
+    try:
+        ver = subprocess.check_output([str(cfg), "--version"], text=True).strip()
+        inc = Path(subprocess.check_output([str(cfg), "--includedir"], text=True).strip())
+    except (OSError, subprocess.CalledProcessError) as e:
+        return None, "%s failed: %s" % (cfg, e)
+    if ver.split(".")[0] != PIN:
+        return None, "%s is LLVM %s, the pin is %s" % (cfg, ver, PIN)
+    if not (inc / "llvm" / "IR" / "Module.h").exists():
+        return None, "LLVM %s development headers missing (%s)" % (PIN, inc)
+    for t in ("clang", "clang++", "llc"):
+        if not (b / t).exists():
+            return None, "no %s in %s" % (t, b)
+    return b, None
+
+
+LLVM_BIN, NO_LLVM = pinned_llvm() if os.name != "nt" else (None, "Windows host")
+
+
+def normalize(text):
+    """bridge output without the lines that name the input path"""
+    return "".join(l for l in text.splitlines(True)
+                   if not l.startswith("; ModuleID") and not l.startswith("source_filename"))
+
+
+def bridge_exe():
+    return a64.build_bridge(LLVM_BIN, Path(ROOT) / "build" / "arm64-tools")
+
+
+def golden_inputs():
+    return sorted(p for p in GOLDEN.glob("*.ll") if not p.name.endswith(".expected.ll"))
+
+
+@unittest.skipIf(LLVM_BIN is None, "golden IR skipped: %s" % NO_LLVM)
+class Golden(unittest.TestCase):
+    """The bridge's output for tiny modules, pinned: an LLVM bump or a bridge change that alters what it
+    makes shows here as a diff (review it, then --regen). Game-layout variadic definitions are refused."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.bridge = bridge_exe()
+        cls.tmp = tempfile.TemporaryDirectory()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def lower(self, src):
+        out = Path(self.tmp.name) / (src.stem + ".out.ll")
+        r = subprocess.run([str(self.bridge), str(src), str(out)], capture_output=True, text=True)
+        return r, out
+
+    def test_inputs_present(self):
+        names = {p.stem for p in golden_inputs()}
+        self.assertIn("layout", names)
+        self.assertTrue(set(REJECTED) <= names, names)
+
+    def test_layout_ir(self):
+        src = GOLDEN / "layout.ll"
+        r, out = self.lower(src)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(normalize(out.read_text()), (GOLDEN / "layout.expected.ll").read_text())
+
+    def test_layout_asm(self):
+        r, out = self.lower(GOLDEN / "layout.ll")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        asm = Path(self.tmp.name) / "layout.s"
+        subprocess.run([str(LLVM_BIN / "llc"), *LLC, str(out), "-o", str(asm)], check=True)
+        self.assertEqual(normalize_asm(asm.read_text()), (GOLDEN / "layout.expected.s").read_text())
+
+    def test_variadics_refused(self):
+        for name, what in REJECTED.items():
+            with self.subTest(name=name):
+                r, out = self.lower(GOLDEN / (name + ".ll"))
+                self.assertNotEqual(r.returncode, 0, "%s.ll was lowered" % name)
+                self.assertIn("unsupported variadic", r.stderr)
+                self.assertIn(what, r.stderr)
+
+
+def normalize_asm(text):
+    """llc output without the file name it names"""
+    return "".join(l for l in text.splitlines(True) if not l.lstrip().startswith(".file"))
+
+
+def regen():
+    if LLVM_BIN is None:
+        sys.exit("cannot regenerate: %s" % NO_LLVM)
+    for c in sorted(GOLDEN.glob("*.c")):
+        subprocess.run([str(LLVM_BIN / "clang"), *FRONT, c.name, "-o", c.stem + ".ll"], check=True, cwd=GOLDEN)
+    bridge = bridge_exe()
+    with tempfile.TemporaryDirectory() as t:
+        out = Path(t) / "layout.out.ll"
+        subprocess.run([str(bridge), str(GOLDEN / "layout.ll"), str(out)], check=True)
+        (GOLDEN / "layout.expected.ll").write_text(normalize(out.read_text()))
+        asm = Path(t) / "layout.s"
+        subprocess.run([str(LLVM_BIN / "llc"), *LLC, str(out), "-o", str(asm)], check=True)
+        (GOLDEN / "layout.expected.s").write_text(normalize_asm(asm.read_text()))
+    print("regenerated %s (review the diff)" % GOLDEN)
+
+
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    if "--regen" in sys.argv:
+        regen()
+    else:
+        unittest.main(verbosity=2)

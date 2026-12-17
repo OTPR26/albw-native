@@ -27,6 +27,12 @@ arguments: a cast from a packed 64-bit pair must discard the upper word before
 calling a native SDK replacement. The hardware formatting test includes this
 case.
 
+Variadic definitions are not converted: a game-layout function that uses
+`va_start`, `va_copy` or a `va_arg` instruction reads an ARM32 `va_list`, and
+the bridge refuses it with an "unsupported variadic" error naming the function.
+Compile such a file natively instead (`native_varargs` in `link.py`). Calls *to*
+variadic functions are fine.
+
 The platform, renderer, audio, and SDK replacements use the Android LP64 ABI.
 Game pointer fields in those modules use `ALBW_GP`. The three handwritten
 variadic formatting overrides also use LP64 compilation, so `va_list` has the
@@ -71,6 +77,15 @@ rebuilds every object without asking the cache. The bridge executable itself is
 rebuilt when its source text, `llvm-config --version`, the LLVM flags or the
 clang++ differ from what built it (a stamp in `build/arm64-tools`), not by
 timestamp. `--native-only` compiles just the native layer.
+
+## Golden IR
+
+`tools/tests/arm64_tools_test.py` (host suite `arm64_tools`) lowers
+`tests/golden/layout.ll` through the bridge and through `llc`, and compares the
+results with `layout.expected.ll` and `layout.expected.s`; it also checks the
+variadic refusals. It needs the pinned LLVM (`tools/llvm_version`) with its
+development headers and skips with a message otherwise. After an intended
+bridge or LLVM change, run it with `--regen` and review the diff.
 
 ## ROM-free hardware tests
 
