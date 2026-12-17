@@ -74,6 +74,12 @@ class StubNames(unittest.TestCase):
                "__start_albw_hooks", "__stop_albw_hooks"]
         self.assertEqual(sorted(self.check(bad)), sorted(bad))
 
+    def test_forbidden_prefix_any_suffix(self):
+        """a forbidden prefix fails whatever follows it, as the old link.sh / link.py prefix checks did:
+        a ThinLTO promotion suffix, a dot, a dollar"""
+        bad = ["albw_helper.llvm.42", "ALBW_macro.1", "rtl_foo$special"]
+        self.assertEqual(sorted(self.check(bad)), sorted(bad))
+
     def test_allowed(self):
         self.assertEqual(self.check(["func_00100000", "FUN_0013066c", "data_00700000", "albwx", "malbw_x"]), [])
 

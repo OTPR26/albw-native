@@ -13,8 +13,9 @@ text and right-to-left layers (rumble_*, arabic_*, rtl_*) and the bounds of the 
 import re
 import sys
 
-FORBIDDEN_STUB = re.compile(r'__asm__\("((?:ALBW|albw|interp|rumble|arabic|rtl)_[A-Za-z0-9_]*'
-                            r'|__(?:start|stop)_albw_[A-Za-z0-9_]*)"')
+# a prefix match: whatever follows the prefix (a ThinLTO ".llvm.N", a "$") is still a port name
+FORBIDDEN_STUB = re.compile(r'__asm__\("((?:ALBW|albw|interp|rumble|arabic|rtl)_[^"]*'
+                            r'|__(?:start|stop)_albw_[^"]*)"')
 
 
 def forbidden_stubs(text):
