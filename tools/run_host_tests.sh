@@ -594,6 +594,136 @@ suite_platform_standalone() {
     local m
     local -a SDL_CFLAGS=()
     sed -n '/ALBW_RB_BLOCK_BEGIN/,/ALBW_RB_BLOCK_END/p' native/platform/platform.c > "$TMP/rb_block.inc" || return 1
+    # screenshot folder: mkdir -p without a shell (ALBW_MKDIRS_BLOCK; mkdirs_test below)
+    sed -n '/ALBW_MKDIRS_BLOCK_BEGIN/,/ALBW_MKDIRS_BLOCK_END/p' native/platform/platform.c > "$TMP/mkdirs_block.inc" || return 1
+    grep -q 'static int plat_mkdirs' "$TMP/mkdirs_block.inc" || return 1
+    # native/ lint, comments and string / char literals blanked first (neither hides a hit nor makes one):
+    #  system: no system() / popen() in the port's code (a path with a quote broke it, and the Windows loader
+    #    only fakes one exact command): also "(system)(cmd)", one after a comment, a line that starts
+    #    "* p = popen(", a #define that calls it; not "obj->system(" or a mention in a comment
+    #  weak: a weak attribute after a declarator covers that name only (savestate.c g_eft_tex_lo was strong):
+    #    one name per declaration with a weak attribute after its first declarator, whatever the spelling
+    #    (weak, __weak__, __weak, "__attribute__ ((used, weak))"), over lines and inside blocks
+    cat > "$TMP/native_lint.py" <<'PY'
+import os, re, sys
+TOK = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'', re.S)
+PRE = re.compile(r'(?m)^[ \t]*#(?:[^\n]*\\\n)*[^\n]*')   # a preprocessor line and its continuations
+CALL = re.compile(r'\b(?:system|popen|_popen|_wsystem|_wpopen)\b(?=\s*\)?\s*\()')
+ATTR = re.compile(r'\b__attribute__\s*\(')
+WEAKW = re.compile(r'\b(?:weak|__weak__)\b')
+LEAD = re.compile(r'^(?:\s|\b(?:extern|static|inline|__inline__|const|volatile|__extension__)\b)*$')
+
+def blank(m):
+    return re.sub(r'[^\n]', ' ', m.group(0))
+
+def weak_at(st):
+    """offset of the first weak attribute in the statement, or -1"""
+    for m in ATTR.finditer(st):
+        d, i = 0, m.end() - 1
+        while i < len(st):
+            d += st[i] == '('
+            d -= st[i] == ')'
+            if d == 0:
+                break
+            i += 1
+        if WEAKW.search(st, m.end(), i):
+            return m.start()
+    m = re.search(r'\b__weak\b', st)
+    return m.start() if m else -1
+
+def scan(src):
+    """(line, kind, text) for every hit in one file's text"""
+    s = TOK.sub(blank, src)
+    hits = []
+    for m in CALL.finditer(s):
+        if not re.search(r'(?:\.|->)\s*$', s[max(0, m.start() - 64):m.start()]):
+            hits.append((s.count('\n', 0, m.start()) + 1, 'system', m.group(0)))
+    s = PRE.sub(blank, s)
+    at = 0
+    for st in re.split(r'[;{}]', s):
+        start, at = at, at + len(st) + 1
+        w = weak_at(st)
+        if w < 0 or LEAD.match(st[:w]):   # none, or before the first declarator: it covers every name
+            continue
+        d = 0
+        for ch in st:
+            d += ch in '(['
+            d -= ch in ')]'
+            if ch == ',' and d == 0:
+                lead = len(st) - len(st.lstrip())
+                hits.append((s.count('\n', 0, start + lead) + 1, 'weak', ' '.join(st.split())))
+                break
+    return hits
+
+bad = 0
+for root, dirs, files in os.walk(sys.argv[1]):
+    dirs[:] = sorted(d for d in dirs if d != 'test')
+    for f in sorted(files):
+        if f.endswith(('.c', '.h', '.cpp', '.cc', '.hpp', '.inc')):
+            p = os.path.join(root, f)
+            with open(p, encoding='utf-8', errors='replace') as fh:
+                for ln, kind, text in scan(fh.read()):
+                    print(f"{p}:{ln}: {kind}: {text}")
+                    bad = 1
+sys.exit(bad)
+PY
+    # the fixture: every "HIT:<kind>" line must be reported, nothing else (the grep / regex gates this replaced
+    # missed "/* fallback */ system(", "(system)(", a line starting "* pp = popen(" and the weak lines a to n,
+    # and flagged "obj->system(", a "// system()" comment and a string)
+    mkdir -p "$TMP/lintfx/native" || return 1
+    cat > "$TMP/lintfx/native/fx.c" <<'EOF'
+void f1(char *cmd) {
+    FILE ** pp; * pp = popen(cmd, "r");                    /* HIT:system */
+    * pp = popen(cmd,                                       /* HIT:system */
+                 "r");
+}
+void f2(char *cmd) {
+    /* fallback */ system(cmd);                             /* HIT:system */
+}
+void f3(char *cmd) {
+    (system)(cmd);                                          /* HIT:system */
+}
+void f5(char *cmd) {
+    *p = popen(cmd, "r");                                   /* HIT:system */
+}
+#define RUN(c) std::system(c)                               /* HIT:system */
+void f4(struct s *obj) { obj->system(1); obj . popen(2); }
+int x = 1; // see system() above
+const char *s = "system(cmd); extern int a, b __attribute__((weak));", c = '(';
+/* system(cmd); extern int a, b __attribute__((weak)); */
+int my_system(int); int systemd(int);
+extern int a(void), b(void) __attribute__((weak));          /* HIT:weak */
+extern int c __attribute__((weak)), d;                      /* HIT:weak */
+extern int e, f __attribute__((__weak__));                  /* HIT:weak */
+extern int g, h __attribute__((used, weak));                /* HIT:weak */
+extern int i, j __weak;                                     /* HIT:weak */
+extern int (*k)(void), (*l)(void) __attribute__((weak));    /* HIT:weak */
+unsigned m, n __attribute__((weak));                        /* HIT:weak */
+extern int o, p __attribute__((weak));                      /* HIT:weak */
+extern long q,                                              /* HIT:weak */
+    r __attribute__ ((weak));
+void g1(void) { extern long s, t __attribute__((weak)); }   /* HIT:weak */
+extern int u __attribute__((weak));
+extern int v(int a, int b) __attribute__((weak));
+extern int (*vv)(int, int) __attribute__((weak));
+__attribute__((weak)) extern int pa, pb;
+extern __weak int pc, pd;
+extern int w1 __attribute__((weakref("x"))), w2;
+#define __weak __attribute__((weak))
+__attribute__((weak)) void w(void) { int y, z; }
+EOF
+    python3 "$TMP/native_lint.py" "$TMP/lintfx/native" | sed -E 's/^[^:]+:([0-9]+): ([a-z]+): .*/\1 \2/' > "$TMP/lintfx/got"
+    grep -n 'HIT:' "$TMP/lintfx/native/fx.c" | sed -E 's/^([0-9]+):.*HIT:([a-z]+).*/\1 \2/' > "$TMP/lintfx/want"
+    if ! sort -n "$TMP/lintfx/got" | cmp -s - <(sort -n "$TMP/lintfx/want"); then
+        echo "native lint fixture: reported (left) vs wanted (right):" >&2
+        diff <(sort -n "$TMP/lintfx/got") <(sort -n "$TMP/lintfx/want") >&2
+        return 1
+    fi
+    if ! python3 "$TMP/native_lint.py" native; then
+        echo "native/: system: no system() / popen() in the port's code (use plat_mkdirs-style direct calls);" \
+             "weak: an attribute after a declarator covers that name only, declare each name on its own" >&2
+        return 1
+    fi
     # single-screen SCREEN flip decision (ALBW_SSFLIP_BLOCK: a bottom screen shown by hand goes back in the field)
     sed -n '/ALBW_SSFLIP_BLOCK_BEGIN/,/ALBW_SSFLIP_BLOCK_END/p' native/platform/platform.c > "$TMP/ssflip_block.inc" || return 1
     grep -q 'static int ss_screen_flips' "$TMP/ssflip_block.inc" || return 1
@@ -692,6 +822,13 @@ suite_platform_standalone() {
         clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-unused-function -Inative/platform -I"$TMP" \
             native/platform/layout.c native/platform/ui_layout.c native/platform/test/vpad_test.c -lm -o "$TMP/vpad_test$m" || return 1
         "$TMP/vpad_test$m" || return 1
+        clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-unused-function -I"$TMP" \
+            native/platform/test/mkdirs_test.c -o "$TMP/mkdirs_test$m" || return 1
+        "$TMP/mkdirs_test$m" || return 1
+        # the Windows build's separators ('\\', a drive root) and trailing-separator stripping, run on the host
+        clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-unused-function -DALBW_WINDOWS -I"$TMP" \
+            native/platform/test/mkdirs_test.c -o "$TMP/mkdirs_test_win$m" || return 1
+        "$TMP/mkdirs_test_win$m" || return 1
         resolve_sdl_cflags "$m"
         clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror "${SDL_CFLAGS[@]}" \
             native/platform/test/rumble_test.c -lm -o "$TMP/rumble_test$m" || return 1
@@ -899,12 +1036,30 @@ suite_runtime_ss_compile() {
                   -msse2 -mfpmath=sse -ffp-contract=off -Inative/include)
         clang "${cf[@]}" -Werror -c native/runtime/ss_convert.c -o "$TMP/ss_convert_$m.o" || return 1
         clang "${cf[@]}" -c native/runtime/savestate.c -o "$TMP/savestate_$m.o" || return 1
+        # the effect texture section bounds stay weak references (no eft.c in a harness: &g_eft_tex_lo is
+        # tested before every use; a strong one made that test always true)
+        local eft und
+        und=$(nm -u "$TMP/savestate_$m.o") || return 1   # not piped into grep -q: pipefail and an early exit
+        for eft in g_eft_tex_lo g_eft_tex_hi; do
+            grep -qE "^[[:space:]]*w[[:space:]]+$eft\$" <<<"$und" || {
+                echo "savestate.c: $eft must be a weak undefined reference (nm -u: $(grep -w "$eft" <<<"$und"))" >&2
+                return 1; }
+        done
         # state byte streams: a huge section length cannot wrap the bounds checks (GitHub #119)
         mkdir -p "$TMP/ssbuf" || return 1
         sed -n '/ALBW_SSBUF_BLOCK_BEGIN/,/ALBW_SSBUF_BLOCK_END/p' native/runtime/pmem.c > "$TMP/ssbuf/ssbuf_block.inc" || return 1
         grep -q 'const void \*ss_get_section' "$TMP/ssbuf/ssbuf_block.inc" || return 1
         clang "${cf[@]}" -Werror -I"$TMP/ssbuf" native/runtime/test/ssbuf_test.c -o "$TMP/ssbuf_test_$m" || return 1
         "$TMP/ssbuf_test_$m" || return 1
+        # load: memory / VRAM sizes refused before anything changes, grow first, a failed grow taken back,
+        # shrink last (savestate.c ALBW_SSRESIZE_BLOCK)
+        sed -n '/ALBW_SSRESIZE_BLOCK_BEGIN/,/ALBW_SSRESIZE_BLOCK_END/p' native/runtime/savestate.c > "$TMP/ssbuf/ss_resize_block.inc" || return 1
+        grep -q 'static int ss_resize_regions' "$TMP/ssbuf/ss_resize_block.inc" || return 1
+        grep -q 'ss_sizes_check(memn, vn, vsz)' native/runtime/savestate.c \
+            && grep -q 'ss_resize_regions(memn, was, albw_mem_ss_resize)' native/runtime/savestate.c \
+            || { echo "savestate.c: do_load must check and resize through ss_sizes_check / ss_resize_regions" >&2; return 1; }
+        clang "${cf[@]}" -Werror -I"$TMP/ssbuf" native/runtime/test/ss_resize_test.c -o "$TMP/ss_resize_test_$m" || return 1
+        "$TMP/ss_resize_test_$m" || return 1
         # the LSID section check (sdk/light.c), run before the game state is replaced (GitHub #119)
         { echo '#include <stdlib.h>'
           sed -n '/ALBW_LIGHT_SIDE_BEGIN/,/ALBW_LIGHT_SIDE_END/p' native/sdk/light.c

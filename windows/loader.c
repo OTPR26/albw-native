@@ -1585,7 +1585,8 @@ static long lx_sysconf(int name) {
     return -1;
 }
 static int lx_getpid(void) { return (int)GetCurrentProcessId(); }
-/* system(): only `mkdir -p '<dir>'` (screenshot folder) */
+/* system(): the game no longer calls it (the screenshot folder is made with mkdir, platform.c plat_mkdirs;
+   run_host_tests.sh rejects system() in native/). Kept for `mkdir -p '<dir>'` from older builds' code. */
 static int lx_system(const char *cmd) {
     if (cmd && !strncmp(cmd, "mkdir -p '", 10)) {
         char d[MAX_PATH * 2];

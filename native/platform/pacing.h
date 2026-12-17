@@ -408,11 +408,11 @@ static inline int pace_late_allowed(int legacy, int low_latency, int locked, int
  * in-between picture (one present: a slot is given back). The drop is decided at the end of a tick for the next one, so the tick that came
  * back late is late by up to about a refresh (the 119.88 Hz simulation in pacing_test bounds it below half a tick);
  * the guest never steps twice, and the driver's queue does not grow. A faster display shows the canonical picture for
- * an extra refresh now and then. PACE_SUB_LOST_DROPS such ticks within PACE_SUB_LOST_WINDOW judged ticks whose
+ * an extra refresh now and then. PACE_SUB_LOST_DROPS such ticks within PACE_SUB_LOST_WINDOW ticks whose
  * presents made them late (pace_sub_late_present: frames too slow for two presents a tick - not a tick whose own work
- * already ran past the vblank, which is late with or without an in-between picture; a tick submitted past the vblank
- * gives its presents one refresh, the canonical swap's wait for the in-between picture's refresh) - lateness that
- * persists, not a few transient one-refresh slips, which the drops alone absorb (PR #157 r4) - lose the schedule for
+ * ran to or past the vblank, which is late with or without an in-between picture: every tick's presents have until the
+ * later of the vblank and its submit plus one refresh, the canonical swap's wait for the in-between picture's
+ * refresh) - lateness that persists, not a few transient one-refresh slips, which the drops alone absorb (PR #157 r4) - lose the schedule for
  * 60 << fails ticks (at most PACE_SUB_RETRY_CAP), the last of which tries again; PACE_SUB_FORGIVE ticks in the
  * schedule forgive the failures. A transient episode does not count: a hitch (a tick whose own work ran more than PACE_SUB_LATE_DROP_NS past
  * the vblank: an area load, a texture decode, a shader compile) or a snapped replay (the scene changed) clears the loss
@@ -433,7 +433,8 @@ static inline int pace_late_allowed(int legacy, int low_latency, int locked, int
  * tick showed, so it always progresses and never writes a texture between the two pictures of a tick. */
 
 #define PACE_SUB_LATE_DROP_NS 4000000ull   /* a sub-frame tick back this late past the next guest vblank: drop the next one */
-/* late-from-the-presents ticks within PACE_SUB_LOST_WINDOW judged ticks that lose the schedule. PR #157 r4 (Sean's log,
+/* late-from-the-presents ticks within the last PACE_SUB_LOST_WINDOW ticks of the schedule that lose it (every tick
+   not lost ages the window, judged or not: a menu's too). PR #157 r4 (Sean's log,
    G-Sync at 120 Hz): 3 within 60 lost it on 3 one-refresh slips in steady play, twice, with nothing late after them;
    each slip's drop had already given its slot back. 6 within 120 (2 s) is lateness that persists: a display too slow
    for two presents a tick (late every other tick) loses within 11 ticks, slips every 24 ticks or more never do */
@@ -444,7 +445,7 @@ static inline int pace_late_allowed(int legacy, int low_latency, int locked, int
 #define PACE_SUB_RETRY_CAP    300          /* ... at most 5 s (60, 120, 240, 300, 300 ...) */
 #define PACE_SUB_GRACE        60           /* ticks after a hitch or a snap whose late presents do not count */
 #define PACE_SUB_GRACE_MAX    180          /* one episode's grace at most, however many hitches renew it (3 s) */
-/* judged ticks after a grace before the next episode may open one: a whole loss window, so that the late ticks a
+/* ticks after a grace (every tick not lost, judged or not) before the next episode may open one: a whole loss window, so that the late ticks a
    next episode would clear can reach PACE_SUB_LOST_DROPS first (Codex 2026-12-15, loss persistence, F1: 60 with a
    120-tick window let a snap every 30 ticks hide a display slipping 5 times a second) */
 #define PACE_SUB_GRACE_COOL   PACE_SUB_LOST_WINDOW
@@ -564,27 +565,31 @@ typedef struct PaceSub {
     int drop_next;         /* the next tick presents the canonical picture alone */
     int have_last;         /* last_count holds the guest vblank of the previous present */
     uint64_t last_count;
-    uint64_t drops_win[2]; /* bit i (of 128, [0] the low word): the judged tick i ticks ago came back late after a
-                              sub-frame, because of its presents (pace_sub_win_*) */
+    uint64_t drops_win[2]; /* bit i (of 128, [0] the low word): the tick i ticks ago came back late after a sub-frame,
+                              because of its presents (pace_sub_win_*; every tick not lost shifts it, judged or not) */
     /* counts: ticks of the schedule (not lost, may show one), in-between pictures shown, ticks without one (by reason),
        late sub-frame ticks, those of them late because of their presents, losses, ticks while lost */
     uint64_t ticks, subs, snaps, gaps, drops, late_ticks, present_late, losses, lost_ticks;
     int grace;             /* ticks left in which late presents are excused (pace_sub_grace) */
     int grace_run;         /* ticks of the current episode's grace so far (at most PACE_SUB_GRACE_MAX) */
-    int grace_cool;        /* ticks before another episode may open a grace (judged ticks: PACE_SUB_GRACE_COOL) */
+    int grace_cool;        /* ticks before another episode may open a grace (PACE_SUB_GRACE_COOL ticks not lost) */
     uint64_t excused;      /* late-from-the-presents ticks in a grace (a hitch's or a scene change's: not counted) */
     /* the game's own vblank wait (pace_sub_frame): ticks of the schedule whose game waited inside the tick for the
        pacer's vblank or a later one, and sub-frame ticks back past the pacer's vblank by more than
        PACE_SUB_LATE_DROP_NS but in time for the one after the game's wait (their next in-between picture kept: the
        drops it excused) */
     uint64_t vwait_ticks, vwait_kept;
+    /* ticks of the running schedule (not lost) the caller let show no in-between picture (pace_sub_show's tick_ok 0:
+       a menu or overlay, layout editing, a hidden top screen, Debug > Speed): not judged (telemetry, PR #157 r6) */
+    uint64_t unjudged;
 } PaceSub;
 
 _Static_assert(PACE_SUB_LOST_WINDOW > 0 && PACE_SUB_LOST_WINDOW <= 128, "PaceSub.drops_win holds 128 ticks");
 _Static_assert(PACE_SUB_LOST_DROPS > 0 && PACE_SUB_LOST_DROPS <= PACE_SUB_LOST_WINDOW, "PACE_SUB_LOST_DROPS");
 _Static_assert(PACE_SUB_GRACE_COOL >= PACE_SUB_LOST_WINDOW, "a grace's cool-down judges a whole loss window");
 
-/* the loss window (drops_win): clear it, age it by a judged tick, count the late ticks in its PACE_SUB_LOST_WINDOW */
+/* the loss window (drops_win): clear it, age it by a tick (pace_sub_end: every tick not lost), count the late ticks in
+   its PACE_SUB_LOST_WINDOW */
 static inline void pace_sub_win_clear(PaceSub *s) { s->drops_win[0] = s->drops_win[1] = 0; }
 static inline void pace_sub_win_shift(PaceSub *s) {
     s->drops_win[1] = s->drops_win[1] << 1 | s->drops_win[0] >> 63;
@@ -640,7 +645,8 @@ static inline void pace_sub_grace(PaceSub *s) {
 
 /* the tick's submit was work_late past the next guest vblank (pace_sub_work_late; call before pace_sub_end): more than
  * PACE_SUB_LATE_DROP_NS is a hitch. A submit a little past it (a game that waits for the vblank inside its frame, then
- * draws: the title, the file select) is none: pace_sub_late_present gives such a tick's presents a refresh instead */
+ * draws: the title, the file select) is none: pace_sub_late_present gives every tick's presents a refresh after the
+ * submit instead */
 static inline void pace_sub_note_work(PaceSub *s, uint64_t work_late) {
     if (work_late > PACE_SUB_LATE_DROP_NS) pace_sub_grace(s);
 }
@@ -658,7 +664,11 @@ static inline int pace_sub_show(PaceSub *s, int have_sub, uint64_t count, int ti
     int step1 = !s->have_last || count == s->last_count + 1;
     s->last_count = count;
     s->have_last = 1;
-    if (s->lost || !tick_ok) return 0;
+    if (s->lost) return 0;
+    if (!tick_ok) {
+        s->unjudged++;
+        return 0;
+    }
     s->ticks++;
     s->counted = 1;
     if (s->drop_next) {
@@ -702,7 +712,7 @@ static inline int pace_sub_end(PaceSub *s, int showed_sub, uint64_t late, uint64
     int ev = PACE_SUB_EV_NONE, grace = s->grace > 0;
     if (grace) {
         s->grace_run++;
-        if (--s->grace == 0) s->grace_cool = PACE_SUB_GRACE_COOL;   /* the next episode after this many judged ticks */
+        if (--s->grace == 0) s->grace_cool = PACE_SUB_GRACE_COOL;   /* the next episode after this many ticks */
     } else if (s->grace_cool > 0) {
         s->grace_cool--;
     }
@@ -782,19 +792,33 @@ static inline uint64_t pace_sub_work_late(const PaceClock *c, uint64_t frame, ui
 
 /* the part of that lateness the tick's presents added (pace_sub_end's loss window): how far `swap_ret` (platform.c: the
  * canonical swap's return, not `now` after the work that follows it - the Esc menu, plat_qol_frame, a render-scale
- * change: Codex 2026-12-15 F2) is past the tick's deadline: the guest vblank after `frame` or, for a tick submitted past
- * it (work_end: its last composite before the swaps, platform.c g_work.end; 0 or stale: unknown, the vblank), the
- * submit plus one display refresh (refresh: 0 unknown). A tick whose own work already ran past the vblank is late with
- * or without an in-between picture, and its two presents start at once: the in-between picture is shown at the next
- * refresh and the canonical swap waits for it - up to a refresh on a display that keeps up. Only what the swaps added
- * beyond that counts. (PR #157 r2, Sean's log: at the title and the file select the game waits for the vblank inside
- * its frame and submits just past it; that refresh was counted, and lost the schedule.) A display too slow for two
- * presents a tick makes the swaps wait longer, which counts */
+ * change: Codex 2026-12-15 F2) is past the tick's deadline for its presents: the later of the guest vblank after
+ * `frame` and the submit plus one display refresh (work_end: the tick's last composite before the swaps, platform.c
+ * g_work.end; 0, or after swap_ret: unknown, the vblank alone; refresh: 0 unknown). Once the frame is submitted the two
+ * presents follow: the in-between picture is shown at the next refresh and the canonical swap may wait for it (and
+ * the second composite runs between them) - up to a refresh after the submit on a display that keeps up, wherever the
+ * submit fell. A tick whose own work ran up to the vblank or past it is late with or without an in-between picture;
+ * only what the swaps added beyond that refresh counts. (PR #157 r2, Sean's log: at the title and the file select the
+ * game waits for the vblank inside its frame and submits just past it; that refresh was counted, and lost the
+ * schedule. r6: the refresh was given only to a submit past the vblank, so one just before it had none - a step of a
+ * whole refresh at the vblank - and in 1:3, on swaps that never waited, the 4-4.5 ms second composite and flip of
+ * ticks submitted a little early counted, and lost the schedule twice.) A display too slow for two presents a tick
+ * makes the canonical swap return more than a refresh after the submit, which counts */
 static inline uint64_t pace_sub_late_present(const PaceClock *c, uint64_t frame, uint64_t work_end, uint64_t swap_ret,
                                              uint64_t refresh) {
     uint64_t t = pace_clock_time(c, frame + 1);
-    if (work_end > t && work_end <= swap_ret) t = work_end + refresh;
+    if (work_end && work_end <= swap_ret && work_end + refresh > t) t = work_end + refresh;
     return swap_ret > t ? swap_ret - t : 0;
+}
+
+/* telemetry: the canonical swap's return (swap_ret) modulo the display refresh, from the guest vblank the tick started
+ * at (frame, the pacer's). On a present path whose swaps return at their own latch on a fixed refresh cadence (PR
+ * #164's 2f2-r1 run) it is the display's slot phase against the guest grid: a tight value that drifts slowly with the
+ * two crystals, and a submit past the in-between picture's slot slips a refresh. Spread out on VRR or on swaps that
+ * never wait. 0: before the vblank, or no refresh known */
+static inline uint64_t pace_sub_slot_phase(const PaceClock *c, uint64_t frame, uint64_t swap_ret, uint64_t refresh) {
+    uint64_t t = pace_clock_time(c, frame);
+    return refresh && swap_ret > t ? (swap_ret - t) % refresh : 0;
 }
 
 /* the FPS overlay / title: game frames (ticks) and pictures presented a second, over windows of at least

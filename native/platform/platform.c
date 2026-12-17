@@ -34,6 +34,7 @@ __attribute__((weak)) void prof_frame(void) {}
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include <sys/stat.h>
 #include <signal.h>
 #ifndef ALBW_WINDOWS
 #include "video_driver.h"   /* plat_init's second SDL_Init: SDL's own environment copy (GitHub #81) */
@@ -2278,17 +2279,63 @@ static void plat_layout_cursor(int which) {
     if (g_layout_cursor[which]) SDL_SetCursor(g_layout_cursor[which]);
 }
 
+/* ALBW_MKDIRS_BLOCK_BEGIN: plat_mkdirs up to ALBW_MKDIRS_BLOCK_END builds on its own (mkdirs_test.c) */
+/* mkdir -p without a shell: every level of dir, then a check that it is a folder. Each mkdir's error is
+ * ignored ("exists" reads differently through the Windows loader); stat decides. Not system("mkdir -p"):
+ * a quote in the path broke it, and the Windows loader had to parse that exact command. 0 = ok.
+ * '\\' separates and a bare drive ("C:") is skipped only in the Windows build: on POSIX both ':' and '\\'
+ * are ordinary name bytes. Mode 0777: the umask decides, as it did for mkdir -p. */
+#ifdef ALBW_WINDOWS
+#define PLAT_DIRSEP(c) ((c) == '/' || (c) == '\\')
+#else
+#define PLAT_DIRSEP(c) ((c) == '/')
+#endif
+static int plat_mkdirs(const char *dir) {
+    char d[600];
+    if (snprintf(d, sizeof d, "%s", dir) >= (int)sizeof d || !d[0]) return -1;
+    /* no trailing separator: MSVCRT's stat (the Windows loader's) answers ENOENT for "C:/dir/". The root
+       ("/") and a drive root ("C:/", not "C:": that is the drive's current folder) keep theirs */
+    size_t n = strlen(d);
+    while (n > 1 && PLAT_DIRSEP(d[n - 1])
+#ifdef ALBW_WINDOWS
+           && !(n == 3 && d[1] == ':')
+#endif
+          )
+        d[--n] = 0;
+    for (char *p = d + 1; *p; p++)
+        if (PLAT_DIRSEP(*p)) {
+            char c = *p;
+            *p = 0;
+#ifdef ALBW_WINDOWS
+            if (!(p == d + 2 && d[1] == ':'))   /* not a bare drive ("C:") */
+#endif
+                (void)mkdir(d, 0777);
+            *p = c;
+        }
+    (void)mkdir(d, 0777);
+    struct stat st;
+    /* EOVERFLOW: it is there, but the 32-bit build's stat cannot report a 64-bit inode number (XFS inode64);
+       opening the screenshot file decides */
+    if (stat(d, &st) != 0) return errno == EOVERFLOW ? 0 : -1;
+    return S_ISDIR(st.st_mode) ? 0 : -1;
+}
+
+/* the screenshot folder: $XDG_DATA_HOME/albw-port/screenshots, else ~/.local/share/albw-port/screenshots.
+   0 = ok, -1 = it does not fit in n (an error, not a cut-off folder) */
+static int plat_shot_dir(char *dir, size_t n, const char *xdg, const char *home) {
+    int len = xdg && *xdg ? snprintf(dir, n, "%s/albw-port/screenshots", xdg)
+                          : snprintf(dir, n, "%s/.local/share/albw-port/screenshots", home ? home : ".");
+    return len < 0 || (size_t)len >= n ? -1 : 0;
+}
+/* ALBW_MKDIRS_BLOCK_END */
+
 /* F12: save both screens (the last finished frame) to ~/.local/share/albw-port/screenshots/
  * shot_<time>_top.ppm / _bottom.ppm. Kept out of plat_end_frame (save states record its code).
  * Returns bitmask of saved screens: bit 0 = top, bit 1 = bottom. */
 static int __attribute__((noinline)) plat_screenshot_now(void) {
     const char *home = getenv("HOME"), *xdg = getenv("XDG_DATA_HOME");
     char dir[600];
-    if (xdg && *xdg) snprintf(dir, sizeof dir, "%s/albw-port/screenshots", xdg);
-    else snprintf(dir, sizeof dir, "%s/.local/share/albw-port/screenshots", home ? home : ".");
-    char cmd[700];
-    snprintf(cmd, sizeof cmd, "mkdir -p '%s'", dir);
-    if (system(cmd) != 0) return 0;
+    if (plat_shot_dir(dir, sizeof dir, xdg, home) || plat_mkdirs(dir)) return 0;
     time_t now = time(NULL);
     struct tm tmv;
     localtime_r(&now, &tmv);
@@ -3349,6 +3396,19 @@ static PaceHist g_swap_hist, g_swapa_hist, g_swapb_hist, g_late_hist;
    change of regime: from about s119 the canonical swap waited a refresh, and its cumulative p99 moved only once enough
    of those had piled up) */
 static PaceHist g_swapa_win, g_swapb_win;
+/* since the last pace-sub line too, ticks that showed an in-between picture (telemetry, PR #157 r6 / PR #164 2f2-r1):
+   the tick's submit to the canonical swap's return (what pace_sub_late_present allows a refresh for: the in-between
+   swap, the second composite, the canonical swap), the second composite alone (the in-between swap's return to the
+   canonical swap's call: r6's driver blocked inside GL calls there), and the display's slot phase
+   (pace_sub_slot_phase: tight on a fixed cadence whose swaps return at their latch) */
+static PaceHist g_post_win, g_comp2_win, g_phase_win;
+/* ... and how many of those were over half a refresh (submit to return, second composite) and over a refresh +
+   PACE_SUB_LATE_DROP_NS (submit to return), against each tick's own refresh when it was sampled: not the display's at
+   the report, which a move to another monitor changes, nor a histogram bin's width (Codex 2026-12-16 F4) */
+static uint64_t g_post_half, g_post_over, g_comp2_half;
+/* ticks of the running schedule not judged (pacing.h PaceSub.unjudged), by reason: a menu or overlay, layout editing,
+   the top screen hidden, Debug > Speed (the first that applies) */
+static uint64_t g_sub_nj[4];
 static PaceSwapSeries g_swap_series;      /* the primary swaps' returns (pacing.h: none across a pause) */
 static unsigned g_sub_report_n;
 
@@ -3620,14 +3680,16 @@ static void plat_swap_note(uint64_t t, int tick_end, uint32_t missed, uint64_t l
 static __attribute__((noinline)) int plat_sub_show(void) {
     int top = (g_separate ? layout_separate_visible(&g_layout_cfg, SCREEN_TOP) : g_layout.visible[SCREEN_TOP]) &&
               plat_sub_top_shown();
-    int ok = (g_dbg_speed == 100 || g_sub_force) && !g_menu_open && !g_menu_overlay && !g_layout_editing &&
-             g_layout_edit.mode == LAYOUT_EDIT_NONE && top;
+    int speed_ok = g_dbg_speed == 100 || g_sub_force, menu = g_menu_open || g_menu_overlay,
+        editing = g_layout_editing || g_layout_edit.mode != LAYOUT_EDIT_NONE;
+    int ok = speed_ok && !menu && !editing && top;
     /* the guest vblank of this present: one past the last one's when the grid is not real time (ALBW_FPS_FORCE at
        another speed: the headless gates run unlimited, where the clock steps at every tick's pacing) */
     uint64_t count = g_dbg_speed == 100 ? pace_clock_count(&g_clk, plat_ticks_ns()) : g_sub.last_count + 1;
-    uint64_t drops = g_sub.drops;
+    uint64_t drops = g_sub.drops, unjudged = g_sub.unjudged;
     int s = pace_sub_show(&g_sub, g_present_top != 0, count, ok);
     g_sub_dropped = g_sub.drops != drops;   /* this tick's in-between slot was given back (telemetry) */
+    if (g_sub.unjudged != unjudged) g_sub_nj[menu ? 0 : editing ? 1 : !top ? 2 : 3]++;   /* (telemetry) */
     if (!s) g_present_top = 0;
     return s;
 }
@@ -3661,18 +3723,22 @@ static const char *plat_pct_ms(char *buf, size_t n, const PaceHist *h, unsigned 
 }
 static __attribute__((noinline)) void plat_sub_report(FILE *f, const char *tag) {
     const PaceHist *h = &g_swap_hist, *a = &g_swapa_hist, *b = &g_swapb_hist, *lt = &g_late_hist;
-    const PaceHist *wa = &g_swapa_win, *wb = &g_swapb_win;
+    const PaceHist *wa = &g_swapa_win, *wb = &g_swapb_win, *po = &g_post_win, *c2 = &g_comp2_win, *ph = &g_phase_win;
     uint64_t canon = g_sub.snaps + g_sub.gaps + g_sub.drops;
     /* half a refresh: a swap that waited this long waited for a refresh, not for the driver */
     uint64_t half = g_vsync_hz > 1.0f ? (uint64_t)(0.5e9 / g_vsync_hz) : PACE_PERIOD_NS / 4;
-    char p[11][16];
+    char p[11][16], q[8][16];
     fprintf(f, "pace-sub: %sframe rate 120 %s | ticks %llu: in-between %llu, canonical only %llu (snapped %llu, gap %llu, "
             "dropped %llu) | late ticks %llu (%llu from the presents, %llu of them excused after a hitch or a scene "
             "change), losses %llu (%llu ticks lost) | game's vblank wait: %llu ticks, %llu drops excused | swaps %llu: "
             "interval p50 %s p95 %s p99 %s ms (min %.3f "
             "max %.3f) | swap wait in-between p50 %s p99 %s, canonical p50 %s p99 %s ms | late p50 %s p99 %s "
             "max %.3f ms | since the last line: swap wait p99 in-between %s, canonical %s ms; waits over half a "
-            "refresh: in-between %llu of %llu, canonical %llu of %llu\n", tag,
+            "refresh: in-between %llu of %llu, canonical %llu of %llu | since the last line, ticks with an in-between "
+            "picture: submit to canonical return p50 %s p99 %s ms, over half a refresh %llu, over a refresh + %.0f ms "
+            "%llu of %llu; second composite p50 %s p99 %s ms, over half a refresh %llu of %llu; canonical swap wait "
+            "p50 %s ms; slot phase p10 %s p50 %s p90 %s ms | not judged %llu (menu or overlay %llu, layout editing "
+            "%llu, top screen hidden %llu, Debug > Speed %llu)\n", tag,
             g_sub.active ? (g_sub.lost ? "lost (the canonical picture alone until the retry)" : "on")
                          : pace_sub_reason_name(g_sub_reason),
             (unsigned long long)g_sub.ticks, (unsigned long long)g_sub.subs, (unsigned long long)canon,
@@ -3685,36 +3751,63 @@ static __attribute__((noinline)) void plat_sub_report(FILE *f, const char *tag) 
             h->max / 1e6, plat_pct_ms(p[3], 16, a, 50), plat_pct_ms(p[4], 16, a, 99), plat_pct_ms(p[5], 16, b, 50),
             plat_pct_ms(p[6], 16, b, 99), plat_pct_ms(p[7], 16, lt, 50), plat_pct_ms(p[8], 16, lt, 99), lt->max / 1e6,
             plat_pct_ms(p[9], 16, wa, 99), plat_pct_ms(p[10], 16, wb, 99), (unsigned long long)pace_hist_over(wa, half),
-            (unsigned long long)wa->n, (unsigned long long)pace_hist_over(wb, half), (unsigned long long)wb->n);
+            (unsigned long long)wa->n, (unsigned long long)pace_hist_over(wb, half), (unsigned long long)wb->n,
+            plat_pct_ms(q[0], 16, po, 50), plat_pct_ms(q[1], 16, po, 99), (unsigned long long)g_post_half,
+            PACE_SUB_LATE_DROP_NS / 1e6, (unsigned long long)g_post_over, (unsigned long long)po->n,
+            plat_pct_ms(q[2], 16, c2, 50), plat_pct_ms(q[3], 16, c2, 99), (unsigned long long)g_comp2_half,
+            (unsigned long long)c2->n, plat_pct_ms(q[4], 16, wb, 50),
+            plat_pct_ms(q[5], 16, ph, 10), plat_pct_ms(q[6], 16, ph, 50), plat_pct_ms(q[7], 16, ph, 90),
+            (unsigned long long)g_sub.unjudged, (unsigned long long)g_sub_nj[0], (unsigned long long)g_sub_nj[1],
+            (unsigned long long)g_sub_nj[2], (unsigned long long)g_sub_nj[3]);
     pace_hist_reset(&g_swapa_win);   /* the next line's window */
     pace_hist_reset(&g_swapb_win);
+    pace_hist_reset(&g_post_win);
+    pace_hist_reset(&g_comp2_win);
+    pace_hist_reset(&g_phase_win);
+    g_post_half = g_post_over = g_comp2_half = 0;
 }
 static void plat_sub_final_report(void) {
     if (g_sub_ever) plat_sub_report(stderr, "final ");
 }
-/* frame_rate 120, plat_end_frame's pacing: the software grid, a late tick starting at once (pace_soft_late_now) and
- * never the vsync lock, so no present moves the guest clock; then the schedule's end of tick. Lost: the same grid at the
- * same swap interval 1 (pace_sub_asks_interval1), the canonical picture alone, while the retry counts down - a loss or a
- * retry changes neither the interval nor the clock. Debug > Speed other than 100 %: pace_to (the software pacer: interval
- * 1 at ~120 Hz never locks). now: as frame_pace's; g_swap_ret: the canonical swap's return; g_work.end: the tick's
- * submit (its last composite before the swaps); waited: the guest vblank the game's own wait inside this tick waited for
- * (plat_vblank_waited; 0: none), blocked: how long those waits blocked: the tick is judged from the vblank after it when
- * that is later and the tick's own work (g_work less blocked) fit in a tick (pace_sub_frame) */
+/* plat_sub_pace's end of tick: the loss / retry messages and, with ALBW_PACE_TRACE=1, the pace-sub line every 600
+ * ticks */
+static void plat_sub_events(int ev) {
+    if (ev == PACE_SUB_EV_LOST)
+        fprintf(stderr, "platform: frame rate 120: %d ticks within %d came back late from their presents after their "
+                "in-between picture: the canonical picture alone (60 Hz, swap interval 1), retry in %ld ticks\n",
+                PACE_SUB_LOST_DROPS, PACE_SUB_LOST_WINDOW, g_sub.wait);
+    else if (ev == PACE_SUB_EV_TRY)
+        fprintf(stderr, "platform: frame rate 120: in-between pictures again\n");
+    if (g_pcfg.trace && ++g_sub_report_n % 600 == 0) plat_sub_report(stderr, "");
+}
+/* frame_rate 120, plat_end_frame's pacing: the schedule's end of tick (and the trace report), then the software grid, a
+ * late tick starting at once (pace_soft_late_now: so the report before the sleep never costs a period) and never the
+ * vsync lock, so no present moves the guest clock. Lost:
+ * the same grid at the same swap interval 1 (pace_sub_asks_interval1), the canonical picture alone, while the retry
+ * counts down - a loss or a retry changes neither the interval nor the clock. Debug > Speed other than 100 %: pace_to
+ * (the software pacer: interval 1 at ~120 Hz never locks), then the end of tick and the report. now: as
+ * frame_pace's; g_swap_ret: the canonical swap's return; g_work.end: the tick's submit (its last composite before the
+ * swaps); waited: the guest vblank the game's own wait inside this tick waited for (plat_vblank_waited; 0: none),
+ * blocked: how long those waits blocked: the tick is judged from the vblank after it when that is later and the tick's
+ * own work (g_work less blocked) fit in a tick (pace_sub_frame) */
 static __attribute__((noinline)) void plat_sub_pace(uint64_t now, uint64_t waited, uint64_t blocked) {
     int ev, sub = g_sub_tick && g_swap_ret;   /* (no primary window presented: nothing was shown) */
     if (g_dbg_speed != 100 && !g_sub_force) {
         /* Debug > Speed (no in-between pictures): the normal pacer, as with frame_rate 60 (the swap interval stays 1 at
-           another speed: plat_apply_vsync does not follow Debug > Speed). No swap noted meanwhile */
+           another speed: plat_apply_vsync does not follow Debug > Speed). No swap noted meanwhile. The pacer first, as
+           before PR #157 r6: without late-now a trace report that ran past the deadline before pace_soft read the
+           clock would make the tick wait a whole further period (Codex 2026-12-16 F2) */
         pace_to(now, g_dbg_speed);
         ev = pace_sub_end(&g_sub, 0, 0, 0);
         pace_series_stop(&g_swap_series);
+        plat_sub_events(ev);
     } else {
         if (!g_pcfg.init) pace_cfg_load();
         uint64_t late = 0, late_present = 0, late_vblank = 0;
         if (g_dbg_speed == 100) {
             uint64_t ret = g_swap_ret ? g_swap_ret : now;
-            /* one refresh of the display: what the canonical swap of a tick submitted past the vblank may wait for the
-               in-between picture's (pace_sub_late_present; unknown rate: half a tick) */
+            /* one refresh of the display: what a tick's presents may take after its submit, the canonical swap waiting
+               for the in-between picture's refresh (pace_sub_late_present; unknown rate: half a tick) */
             uint64_t refresh = g_vsync_hz > 1.0f ? (uint64_t)(1e9 / g_vsync_hz) : PACE_PERIOD_NS / 2;
             /* the deadline: the vblank after the pacer's frame, or after the one the game itself waited for inside
                the tick (PR #157 r3: that wait is not a lag) */
@@ -3741,23 +3834,34 @@ static __attribute__((noinline)) void plat_sub_pace(uint64_t now, uint64_t waite
                 if (sub) {
                     pace_hist_add(&g_swapb_hist, g_swap_ret - g_sub_b_call);
                     pace_hist_add(&g_swapb_win, g_swap_ret - g_sub_b_call);
+                    /* (the refresh pace_sub_late_present allowed this tick) */
+                    uint64_t rf = g_vsync_hz > 1.0f ? (uint64_t)(1e9 / g_vsync_hz) : PACE_PERIOD_NS / 2;
+                    if (g_sub_b_call > g_sub_a_ret) {
+                        pace_hist_add(&g_comp2_win, g_sub_b_call - g_sub_a_ret);
+                        g_comp2_half += g_sub_b_call - g_sub_a_ret > rf / 2;
+                    }
+                    if (g_work.end && g_work.end <= g_swap_ret) {
+                        uint64_t post = g_swap_ret - g_work.end;
+                        pace_hist_add(&g_post_win, post);
+                        g_post_half += post > rf / 2;
+                        g_post_over += post > rf + PACE_SUB_LATE_DROP_NS;
+                    }
+                    if (g_vsync_hz > 1.0f)
+                        pace_hist_add(&g_phase_win, pace_sub_slot_phase(&g_clk, g_clk_frame, g_swap_ret, rf));
                 }
                 /* the guest tick's delay: past the pacer's vblank (not the drop rule's deadline: GPT review F3) */
                 plat_swap_note(g_swap_ret, 1, (uint32_t)g_sub_dropped, late_vblank);
             }
             if (sub) pace_hist_add(&g_late_hist, late);
         }
-        pace_soft(g_dbg_speed, 1);
+        /* the end of tick (it reads nothing pace_soft changes), its messages and the trace report come before the
+           sleep, which absorbs their time: after it they delayed the next tick's start (the report about 1.3 ms
+           every 600 ticks, PR #157 r6) */
         ev = pace_sub_end(&g_sub, sub, late, late_present);
+        plat_sub_events(ev);
+        pace_soft(g_dbg_speed, 1);
     }
-    if (ev == PACE_SUB_EV_LOST)
-        fprintf(stderr, "platform: frame rate 120: %d ticks within %d came back late from their presents after their "
-                "in-between picture: the canonical picture alone (60 Hz, swap interval 1), retry in %ld ticks\n",
-                PACE_SUB_LOST_DROPS, PACE_SUB_LOST_WINDOW, g_sub.wait);
-    else if (ev == PACE_SUB_EV_TRY)
-        fprintf(stderr, "platform: frame rate 120: in-between pictures again\n");
     plat_sub_alpha();
-    if (g_pcfg.trace && ++g_sub_report_n % 600 == 0) plat_sub_report(stderr, "");
 }
 
 /* plat_end_frame's pacing (Debug > Speed), out of its stack frame. swap_ret: the primary swap's return (0: no

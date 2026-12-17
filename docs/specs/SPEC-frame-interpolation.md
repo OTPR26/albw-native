@@ -567,6 +567,15 @@ best-effort item, not part of Phase 2. The 144 Hz and Free-mode text below is ke
        unavailable or under nested gamescope). No platform provides that feedback, so it is not built.
      - Advance display phase over missed slots without advancing guest time; if a compositor swap
        stalls, drop remaining sub-frames of the tick immediately to protect 60 Hz audio/sim.
+     - *Present paths differ (8.4, the r6 / 2f2-r1 allowance).* On some (NVIDIA with G-Sync in r6) swaps
+       never block and the flip wait lands inside GL calls; on others (a fixed 120 Hz cadence in 2f2-r1,
+       likely windowed or DWM-composed) the swaps' timing reads as each returning when its own picture
+       latches - a hypothesis, not a measured latch: no platform here gives presentation feedback, and a
+       saturated queue that returns when an older picture latches shows the same wait and return phase, a
+       refresh earlier. If so, on such a path the display's slot phase against the guest grid decides
+       slips: a submit past the in-between picture's slot shows it a refresh later, and the tick comes back
+       that phase past its deadline. The phase drifts with the two crystals (about 1 ms a minute there) and
+       is set at start-up.
    - **Free Mode (VRR / G-Sync / FreeSync or VSync OFF) — later, best effort (D8):**
      - `swap_interval = 0`. Software-paced at an **integer multiple of 60 Hz** inside the VRR
        panel's range (e.g., 120 FPS on 144/165 Hz VRR -> `alpha = [0.5, 1.0]`, 1 replay/tick) or
@@ -885,16 +894,17 @@ cross-build save states are best-effort, AGENTS.md section 2.)
      swap). The guest clock is the software grid with late-now (`pace_soft(speed, 1)`): no present re-anchors it, the
      vsync lock is not used. `PaceSub` (pacing.h) drops the next in-between picture when a sub-frame tick came back more
      than 4 ms past the next guest vblank (past the vblank after the one the game itself waited for inside the tick,
-     when it did: `pace_sub_frame`, the r3 run below), loses the schedule after 6 such ticks within 120 judged ticks
-     whose presents made them late (3 within 60 until the r4 run below)
-     (`pace_sub_late_present`: how far the canonical swap's return is past the next guest vblank or, for a tick
-     submitted past it, past its submit plus one display refresh: such a tick still drops, and only what its swaps
-     added beyond that refresh counts; a tick whose work after the swap ran long, the Esc menu or `plat_qol_frame`,
+     when it did: `pace_sub_frame`, the r3 run below), loses the schedule after 6 such ticks within 120 ticks (every
+     tick not lost ages the window, judged or not) whose presents made them late (3 within 60 until the r4 run below)
+     (`pace_sub_late_present`: how far the canonical swap's return is past the later of the next guest vblank and the
+     tick's submit plus one display refresh: a tick whose work ran up to the vblank or past it still drops, and only
+     what its swaps added beyond that refresh counts - continuous since the r6 run below, before which only a submit
+     past the vblank had the refresh; a tick whose work after the swap ran long, the Esc menu or `plat_qol_frame`,
      does not count, and a hitch's late presents, an area load's, are excused in its grace), and while lost presents the canonical picture alone
      at the same swap interval 1 on the same software grid (`pace_sub_asks_interval1`: no interval change, no vsync
      lock, no clock re-anchor at a loss or a retry; retried after 60, 120, 240, then 300 ticks at most, forgiven after
-     300 ticks in the schedule; a tick submitted past the vblank gives its presents one display refresh, and a hitch or
-     a snapped replay opens a 60-tick grace: see the r2 loss policy below). Only ticks that may show an
+     300 ticks in the schedule; every tick's presents have one display refresh after its submit, and a hitch or
+     a snapped replay opens a 60-tick grace: see the r2 loss policy and the r6 allowance below). Only ticks that may show an
      in-between picture forgive the failures (not a minimized window's or Debug > Speed's), and the schedule active
      again after a pause in it, or the primary window on another monitor, ends a loss from before (a new trial; a move
      to another monitor also forgets the backoff). Until the 2026-12-15 fix
@@ -986,7 +996,8 @@ cross-build save states are best-effort, AGENTS.md section 2.)
        tick submitted past the vblank has one refresh plus the usual 4 ms tolerance for its presents (the same
        tolerance an on-time tick has past the vblank); a display whose presents need between a refresh and a refresh
        plus 4 ms after such a submit keeps the schedule at about 90 pictures a second (every other in-between picture
-       dropped) rather than losing it. Whether that should count is the same vblank-wait ambiguity as the drop rule
+       dropped) rather than losing it. Since the r6 allowance below this holds for every submit, also one just before
+       the vblank (where the step gave none). Whether that should count is the same vblank-wait ambiguity as the drop rule
        (resolved after r3 for ticks whose game waited for the vblank itself; a submit past the vblank without such a
        wait is judged as here).
    - **Drop rule after the owner's r3 run (2026-12-15; RTX 3090, 120 Hz, G-Sync on, 234 s, `albw.log` of build r3).**
@@ -1122,6 +1133,108 @@ cross-build save states are best-effort, AGENTS.md section 2.)
        strip and vertex lights stay current (2G); mode 2 (Softimage) skeletons under a non-uniform parent scale cut (no
        model uses mode 2); palette tags share the op pool with canonical ops, as model tags do (at `POOL_MAX` a tag can
        take the slot of the canonical op after it; `interp.h`).
+   - **Late-present allowance after the owner's r6 and 2f2-r1 runs (2026-12-16; r6: merged #157 + #159, 649 s;
+     2f2-r1: #164's 2F.2 build, 292 s; both RTX 3090 at 120 Hz).**
+     - *The step (r6, fixed).* `pace_sub_late_present` gave a tick's presents a refresh only when its submit was past
+       the vblank: a tick submitted just before it had none, so the allowance jumped from 0 to a refresh at the
+       vblank. In r6's 1:3 stretch (work estimate 15-16.7 ms) on swaps that never waited (0 of 449 over half a refresh
+       in loss 1's window: the driver blocks inside GL calls instead) the usual 4-4.5 ms second composite and flip of a
+       tick submitted a little early counted as late from the presents; r6 lost the schedule twice (s153, s187).
+       Every tick's presents now have until the later of the vblank and the submit plus one display refresh (`work_end`
+       known and not after the swap's return): continuous, no step. Loss 1 is probably this (no tick that second came
+       back more than 5.67 ms late, so its counted ticks were submitted before the deadline); loss 2 (up to 9.46 ms
+       late, the work estimate jumping from 5 to 12.1 ms after about 450 ticks of the Items / Map page) is undetermined
+       from the log. Not chosen: counting a tick only when a swap waited (swaps never wait on that driver: it would turn
+       the rule off). A display too slow for two presents a tick still loses when its presents pile up: its canonical
+       swap returns more than a refresh plus 4 ms after the submit (every 60 Hz display modeled, and light work on a
+       100 Hz one). One that can show more than one picture a tick but not two may instead keep the schedule at its own
+       capacity (fork F3 below).
+     - *Trade-off.* A scene whose submit plus second composite regularly overruns the deadline now keeps the schedule
+       and drops every other in-between picture (about 90 pictures a second) instead of losing it - what r2 already
+       accepted for a submit past the vblank, now for every submit (`test_sub_sim_near_deadline`: Q 3, a 6 ms second
+       composite, every submit 1 ms early: 6 losses and 1134 of 1200 ticks at 60 before; 0 losses, every other
+       in-between picture dropped after). `test_sub_sim_heavy` (13 ms of work, Q 1, the canonical swap waiting for the
+       in-between picture's latch: in step with the display) is now "heavy but in step": 0 losses, a drop after every
+       late tick (it lost within 60 ticks before). Its "a display too slow loses within a second" guarantee moved to
+       `test_sub_sim_slow_display_real`: a display really at 60 or 100 Hz that the platform reads as 120, with 4 ms of
+       work, on Q 1, a deeper queue (Q 3: its swaps wait once 3 frames are waiting) and swaps that return at their own
+       latch, loses within 60 ticks and spends 3000 or more of 3600 ticks at 60, before and after; at 60 Hz also on
+       swaps that never wait, the GL calls waiting for the queue instead (r6's path: the display model's `nb`, added
+       after the Codex review of 2026-12-16, F3). There the queue's wait lands before the submit, so the first ticks
+       read as a hitch and their late presents are excused for the grace's 3 s at most (`PACE_SUB_GRACE_MAX`) before
+       the loss - under the step rule too (open, not changed here). A continuous allowance of two refreshes was
+       rejected: the 100 Hz display then never loses
+       (1200 drops instead), and 16 checks fail, the slow-display controls among them. Unit test: the result moves by
+       at most the step of a submit swept across the vblank, and equals the swap's time after the submit less a
+       refresh wherever the submit plus a refresh reaches the vblank (`test_sub_late_present`; the step rule jumped by
+       4.5 ms to a whole refresh there).
+     - *Display capacity (fork F3; Codex review 2026-12-16, F1).* The allowance and the 4 ms tolerance add up: a tick
+       submitted within a refresh of the vblank counts only when its canonical swap returns more than a refresh plus 4
+       ms (12.33 ms at 120 Hz) after the submit. A display that can show more than one picture a tick but not two - 100
+       Hz that the platform reads as 120 - then keeps the schedule whenever its presents come back inside that: with 7.5
+       ms of work or more on Q 1 or Q 3 (the canonical swap about 9.5 ms after the submit), with any on swaps that never
+       wait (their queue's wait lands before the submit). Each late tick drops the next in-between picture, so the
+       presents settle at the display's capacity: about 100 pictures a second, 2400 in-between pictures in 3600 ticks,
+       the guest at 60 ticks a second, the queue never past the driver's, the clock never moved
+       (`test_sub_sim_display_capacity`, known behaviour). The step rule lost these. In a sweep (60 / 100 Hz read as
+       120; Q 1, Q 3, own-latch; 4 phases; 1-12 ms of work) 87 of 552 slow-display runs keep the schedule, all at 100
+       Hz, against none under the step rule; every 60 Hz run loses. Options: (a) accept it and narrow the guarantee to
+       "a display whose presents pile up loses": the kept schedule shows what the display can show and never slows the
+       guest (recommended, until a playtest shows such a display); (b) count a tick past both the vblank plus 4 ms and
+       its submit plus a refresh (the review's proposal): 73 of the 87 then lose, but so does a 120 Hz display that
+       keeps up on a path whose swaps return at their own latch with 13 ms of work (5 losses, 964 of 1200 ticks at 60) -
+       the path 2f2-r1's timing suggests; (c) a capacity measure (a drop on most judged ticks while the presents take more than a refresh
+       after the submit) - its own design, after the r7 telemetry. The owner's call.
+     - *Not fixed by it: the 2f2-r1 slips (fork F1).* 2f2-r1 had 12 losses (1132 ticks, 19 s at 60). Its present path
+       was different from r6's: the canonical swap waited about a refresh on almost every tick (580-599 of 600 per line
+       over half a refresh), consistent with each swap returning at its own picture's latch (a hypothesis: a saturated
+       queue returning when an older picture latches would show the same wait and return phase, a refresh earlier; only
+       presentation feedback or an outside measurement can tell them apart, and the slips' lateness of about the slot
+       phase past the deadline fits the own-latch reading), on a fixed 120 Hz cadence (the slot phase fell in a straight
+       line at -17 us a second through 9 losses and 8 area changes: no VRR re-phasing; likely windowed or DWM-composed
+       without G-Sync - to confirm with the owner). The in-between picture's display slot sat 5-7.5 ms after the guest
+       vblank, inside the light work's submit range (4-7 ms in the outdoor areas 0:20, 0:23, 0:31, 0:24): a tick
+       submitted past the slot slips a refresh and returns that phase past its deadline, which counts when over 4 ms.
+       The submit plus a refresh is still before the deadline there, so the continuous allowance judges these ticks
+       exactly as the step did (the display model reproduces it: `test_sub_sim_fixed_cadence_slips`, known behaviour -
+       losses at slot phases 5 and 6.5 ms, none at 3.5 or 8 ms, under both rules). After about t = 250 s the phase fell
+       under 4 ms and the slips stopped counting; the next session's phase is the panel's at start-up. A naive rule
+       tolerating a steady one-refresh delay removes these losses but hides a 60 Hz display (40 ticks a second) and
+       fails 36 checks: it needs its own design. Candidates: (i) tolerate a steady sub-refresh delay only on a path
+       whose swaps wait for a latch (canonical wait p50 about a refresh, measured), while the lateness does not grow and
+       the guest never steps 2 vblanks between presents (2:1 one refresh later, +8.3 ms latency, instead of a drop and a
+       hitch per slip); (ii) estimate the slot phase and, when it sits inside the work range, present the in-between
+       picture at the slot after it every tick; (iii) accept it and only measure. Both (i) and (ii) change 7.1's drop
+       rule: the owner's call, after the telemetry below has confirmed the slip model in a playtest.
+     - *Not a pacing issue: the Game Over screen (2f2-r1, fork F2).* In its last ~10 s every present took about 20 ms:
+       51-52 ticks a second in the schedule and while lost alike (one present a tick lost: s281 every tick 19-21.6 ms),
+       on light CPU work (estimate 5-10 ms). The game's own vblank wait did not run there (its count stayed at 3759 from
+       t = 250 s to the end; the 1310 -> 3759 climb was at t = 200-250 s in 0:31 / 0:32 / 0:25 / 0:26 with no loss). The
+       loss there is the rule working as designed (presents slower than one a tick) and cost nothing: lost ran as
+       slowly (`test_sub_sim_present_bound`: such presents lose, and lost ticks at least as fast as the schedule). A game
+       that waits 2 vblanks a tick is handled already (every tick a gap, the canonical picture alone, never late:
+       `test_sub_sim_game_waits_two`); interpolating across it would be a new feature. No pacing change: what needs
+       measuring is why that screen's presents take 20 ms - at frame_rate 60 and 120 with `ALBW_FRAME_MS=20`,
+       `ALBW_PACE_TRACE=1`, `ALBW_INTERP_PERF=1`; if 60 also runs at about 51 a second, it is a renderer cost on that
+       screen (a full-screen effect at the internal scale, or a readback that makes the present synchronous).
+     - *Telemetry (no behaviour change).* The pace-sub line ends with, since the last line, for ticks with an
+       in-between picture: the submit to the canonical swap's return (what the allowance gives a refresh for) p50 / p99,
+       how many over half a refresh and over a refresh + 4 ms (counted per tick against the refresh its allowance
+       used, Codex 2026-12-16 F4); the second composite alone (the in-between swap's return
+       to the canonical swap's call) p50 / p99 and over half a refresh; the canonical swap wait p50 (the present-path
+       class: about a refresh on a path whose swaps wait for a latch - their own picture's or, on a saturated queue, an
+       older one's -, about 0 when they never wait); the slot phase
+       p10 / p50 / p90 (`pace_sub_slot_phase`: the canonical return modulo the refresh from the tick's guest vblank -
+       tight on a fixed cadence, spread on VRR or swaps that never wait); then the ticks not judged (`PaceSub.unjudged`:
+       the schedule running and not lost, the tick not allowed an in-between picture) by reason: menu or overlay,
+       layout editing, top screen hidden, Debug > Speed. The end of tick, its loss / retry messages and the pace-sub
+       line now come before the schedule's sleep (`plat_sub_events`; under Debug > Speed after `pace_to` as before,
+       whose sleep has no late-now: Codex 2026-12-16 F2), which absorbs their time: after it the line shifted
+       the next tick by about 1.3 ms every 600 ticks, and with the slot phase inside the work range it could turn that
+       tick into a slip. The loss window and the grace's cool-down age on every tick that is not lost, judged or not
+       (a menu's ticks too, so about 450 menu ticks empty the window); the comments said "judged ticks" - wording
+       fixed, behaviour kept.
+
 5. **Phase 3 PR (Follow-on Polish) — Per-Particle Motion & Animated 2D HUD/Minimap:**
    - Per-particle instanced interpolation (`c[1+10n..10+10n]` keyed by emitter + slot + monotonic
      age + bounded velocity fallback) and animated `nw::lyt` pane interpolation (`c32..c95`).
