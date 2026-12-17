@@ -15,6 +15,7 @@ from data_fixups import rewrite
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import buildcache  # noqa: E402  (tools/buildcache.py: the tree lock tools/link.sh and build_decomp.py take)
+import link_checks  # noqa: E402  (tools/link_checks.py: the forbidden-stub list tools/link.sh uses too)
 
 TREE_LOCK = None
 
@@ -237,8 +238,9 @@ def main():
         stubs.write_text(output([sys.executable, 'tools/gen_stubs.py', gameobj, *native]))
     stubs.write_text(stubs.read_text().replace('"../native/runtime/runtime.h"',
                                                '"../../native/runtime/runtime.h"'))
-    if re.search(r'__asm__\("(?:(?:ALBW|albw|interp|rumble|arabic|rtl)_|__start_albw_|__stop_albw_)', stubs.read_text()):
-        raise SystemExit('Undefined native helper in stubs.c; refusing link')
+    bad = link_checks.forbidden_stubs(stubs.read_text())
+    if bad:
+        raise SystemExit('link: undefined port helper(s) stubbed; refusing link:\n' + '\n'.join(bad))
     stubobj = B / 'stubs.o'; run([CC, *FLAGS, '-w', '-c', stubs, '-o', stubobj])
     defined = B / 'defined.txt'
     defined.write_text(output(['llvm-nm', '--defined-only', '--format=just-symbols', *native, gameobj]))
@@ -253,8 +255,21 @@ def main():
         fields = line.split()
         if len(fields) >= 8 and fields[6] != 'UND' and re.match(r'^(gl|egl|glX)[A-Z]', fields[7]):
             raise SystemExit('Exported GL variable: ' + fields[7])
-    run([sys.executable, HERE / 'check_never_blocks.py', LLVM / 'llvm-nm', out,
-         ROOT / 'native/runtime/ss_convert.c'])
+    # the checks tools/link.sh runs on what it links, from the same scripts: functions that run on into
+    # the next one (warning; ALBW_STRICT_FALLTHROUGH=1: fatal; exit 2: the check did not run) and the
+    # save-state never_blocks[] list (ALBW_NO_NEVER_BLOCKS_CHECK=1: skipped)
+    ft = subprocess.run([sys.executable, 'tools/fallthrough_bin.py', str(out)],
+                        env=dict(os.environ, LLVM_OBJDUMP=os.environ.get('LLVM_OBJDUMP') or str(LLVM / 'llvm-objdump')))
+    if ft.returncode:
+        what = 'fall-through check not run' if ft.returncode == 2 else 'functions without a return'
+        if os.environ.get('ALBW_STRICT_FALLTHROUGH', '0') == '1':
+            raise SystemExit(f'link: ERROR: {what} (above)')
+        print(f'link: WARNING: {what} (above)', file=sys.stderr, flush=True)
+    if os.environ.get('ALBW_NO_NEVER_BLOCKS_CHECK', '0') == '1':
+        print('link: never_blocks check skipped (ALBW_NO_NEVER_BLOCKS_CHECK=1)', file=sys.stderr, flush=True)
+    else:
+        run([sys.executable, 'tools/check_never_blocks.py', LLVM / 'llvm-nm', out,
+             ROOT / 'native/runtime/ss_convert.c'])
     with open(str(out) + '.ssmap', 'w') as stream:
         run([sys.executable, 'tools/gen_ssmap.py', str(out) + '.map', out], stdout=stream)
     print(f'linked {out}', flush=True)

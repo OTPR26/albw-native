@@ -1,8 +1,22 @@
 #!/usr/bin/env python3
-"""The same save-state symbol invariant enforced by tools/link.sh."""
+"""The save-state never_blocks[] check of a linked program, for both link paths (tools/link.sh and
+tools/arm64/link.py; tools/tests/link_checks_test.py keeps it the only copy).
+
+    tools/check_never_blocks.py <llvm-nm> <program> native/runtime/ss_convert.c
+    tools/check_never_blocks.py --list native/runtime/ss_convert.c     (parse only: print the names)
+
+never_blocks[] (native/runtime/ss_convert.c) names the native functions a frame may be suspended in. A
+duplicate entry is a typo; a name defined more than once in the binary (two static functions in
+different files) makes the name ambiguous, so both are fatal. A name with no definition is fine:
+inlined helpers, other-platform code and older builds' functions stay listed so their save states keep
+converting. A malformed list (a missing comma joins two literals) is fatal."""
 import collections, re, subprocess, sys
 
-nm, out, src = sys.argv[1:4]
+if len(sys.argv) == 3 and sys.argv[1] == "--list":
+    nm = out = None
+    src = sys.argv[2]
+else:
+    nm, out, src = sys.argv[1:4]
 text = open(src, encoding="utf-8").read()
 # comments out of the whole file first (string-aware: "//" or "/*" inside a literal stays), so a
 # commented-out "};" or a commented-out second initializer cannot cut or duplicate the match
@@ -34,6 +48,11 @@ if not names:
     sys.exit(f"link: ERROR: never_blocks[] in {src} has no entries")
 
 dups = sorted(n for n, c in collections.Counter(names).items() if c > 1)
+if nm is None:
+    for n in dups:
+        sys.stderr.write(f"link: ERROR: never_blocks[] lists {n!r} more than once\n")
+    print("\n".join(names))
+    sys.exit(1 if dups else 0)
 r = subprocess.run([nm, "--defined-only", "--format=bsd", out], capture_output=True, text=True)
 if r.returncode != 0:
     sys.exit(f"link: ERROR: {nm} failed on {out}: {r.stderr.strip()} "

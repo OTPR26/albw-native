@@ -377,11 +377,9 @@ if (( BC )); then
 fi
 fi
 python3 tools/gen_stubs.py $B/albw_game.o "${NATIVE[@]}" > $B/stubs.c
-# a port helper macro (ALBW_*), native port hook (albw_*) or frame-interpolation entry (interp_*) must never
-# become a fatal tripwire stub
-if grep -qE '__asm__\("(ALBW|albw|interp)_' $B/stubs.c; then
-    echo "link: undefined port helper(s) stubbed:"; grep -oE '__asm__\("(ALBW|albw|interp)_[A-Za-z0-9_]*' $B/stubs.c | sort -u; exit 1
-fi
+# a port helper (ALBW_*, albw_*, interp_*, rumble_*, arabic_*, rtl_*, the albw_ hook section bounds) must
+# never become a fatal tripwire stub (tools/link_checks.py: the one list, tools/arm64/link.py uses it too)
+python3 tools/link_checks.py stubs $B/stubs.c || exit 1
 clang "${CFLAGS[@]}" -w -c $B/stubs.c -o $B/native/stubs.o
 # descriptive names (native/names.txt) as aliases of the func_<ADDR> they name
 llvm-nm --defined-only --format=just-symbols "${NATIVE[@]}" $B/albw_game.o 2>/dev/null | sort -u > $B/defined_syms.txt
@@ -464,6 +462,7 @@ if [[ $ARCH == android ]]; then python3 tools/armpatch.py $OUT || exit 1; fi
 CHECK_KEY=
 if (( BC )); then
     bc_key CHECK_KEY --str "checks 1" --file tools/link.sh --file tools/fallthrough_bin.py --file tools/gen_ssmap.py \
+        --file tools/check_never_blocks.py \
         --file native/runtime/ss_convert.c --file "$OUT" --file "$OUT.map" \
         --env ALBW_STRICT_FALLTHROUGH --env ALBW_NO_STRICT_SSMAP --env ALBW_SANITIZE --env ALBW_NO_NEVER_BLOCKS_CHECK \
         --env LLVM_OBJDUMP ${LLVM_OBJDUMP:+--tool "$LLVM_OBJDUMP"} \
@@ -525,10 +524,8 @@ else
     echo "link: WARNING: gen_ssmap failed (save states unavailable)" | bc_tee checks >&2
 fi
 # save-state conversion: never_blocks[] (native/runtime/ss_convert.c) names the native functions a
-# frame may be suspended in. A duplicate entry is a typo; a name defined more than once in the binary
-# (two static functions in different files) makes the name ambiguous, so both are fatal. A name with
-# no definition is fine: inlined helpers, other-platform code and older builds' functions stay listed
-# so their save states keep converting. Skip with ALBW_NO_NEVER_BLOCKS_CHECK=1.
+# frame may be suspended in; tools/check_never_blocks.py (shared with tools/arm64/link.py) refuses
+# duplicates, ambiguous names and a malformed list. Skip with ALBW_NO_NEVER_BLOCKS_CHECK=1.
 NM=$(command -v llvm-nm || true)
 [[ -z "$NM" && -x $NDK/toolchains/llvm/prebuilt/$NDK_HOST/bin/llvm-nm ]] && NM=$NDK/toolchains/llvm/prebuilt/$NDK_HOST/bin/llvm-nm
 if [[ "${ALBW_NO_NEVER_BLOCKS_CHECK:-0}" == 1 ]]; then
@@ -536,67 +533,7 @@ if [[ "${ALBW_NO_NEVER_BLOCKS_CHECK:-0}" == 1 ]]; then
 elif [[ -z "$NM" ]]; then
     echo "link: WARNING: never_blocks check skipped (llvm-nm not found)" | bc_tee checks >&2
 else
-    python3 - "$NM" "$OUT" native/runtime/ss_convert.c <<'PY' | bc_tee checks || exit 1
-import collections, re, subprocess, sys
-
-nm, out, src = sys.argv[1:4]
-text = open(src, encoding="utf-8").read()
-# comments out of the whole file first (string-aware: "//" or "/*" inside a literal stays), so a
-# commented-out "};" or a commented-out second initializer cannot cut or duplicate the match
-text = re.sub(r'"(?:[^"\\\n]|\\.)*"|/\*.*?\*/|//[^\n]*',
-              lambda m: m.group(0) if m.group(0).startswith('"') else " ", text, flags=re.S)
-blocks = re.findall(r"\bnever_blocks\s*\[\s*\]\s*=\s*\{(.*?)\};", text, re.S)
-if len(blocks) != 1:
-    sys.exit(f"link: ERROR: expected one never_blocks[] initializer in {src}, found {len(blocks)}")
-items = [s.strip() for s in blocks[0].split(",")]
-items = [s for s in items if s]
-if not items or items[-1] != "NULL":
-    sys.exit(f"link: ERROR: could not parse never_blocks[] in {src} (last entry is not NULL)")
-# every entry one identifier literal: a missing comma makes C join two literals ("a" "b" -> "ab"),
-# silently dropping both names from the list
-names, malformed = [], []
-for s in items[:-1]:
-    m = re.fullmatch(r'"([A-Za-z_][A-Za-z0-9_]*)"', s)
-    if m:
-        names.append(m.group(1))
-    else:
-        malformed.append(s)
-if malformed:
-    for s in malformed:
-        why = ("NULL before the end ends the list early" if s == "NULL"
-               else "missing comma between two strings?")
-        sys.stderr.write(f"link: ERROR: never_blocks[] entry {s!r} is not one \"identifier\" ({why})\n")
-    sys.exit(1)
-if not names:
-    sys.exit(f"link: ERROR: never_blocks[] in {src} has no entries")
-
-dups = sorted(n for n, c in collections.Counter(names).items() if c > 1)
-r = subprocess.run([nm, "--defined-only", "--format=bsd", out], capture_output=True, text=True)
-if r.returncode != 0:
-    sys.exit(f"link: ERROR: {nm} failed on {out}: {r.stderr.strip()} "
-             "(set ALBW_NO_NEVER_BLOCKS_CHECK=1 to bypass)")
-# BSD lines "<addr> <type> <name>": only code symbols (T/t global/local, W/w weak) count, so a
-# static variable that shares a function's name is no collision
-defs = collections.Counter()
-for line in r.stdout.splitlines():
-    f = line.split()
-    if len(f) == 3 and f[1] in ("T", "t", "W", "w"):
-        defs[f[2]] += 1
-if not defs:
-    sys.exit(f"link: ERROR: {nm} listed no function symbols in {out} (stripped binary?) "
-             "(set ALBW_NO_NEVER_BLOCKS_CHECK=1 to bypass)")
-collisions = sorted(n for n in set(names) if defs[n] > 1)
-if dups or collisions:
-    for n in dups:
-        sys.stderr.write(f"link: ERROR: never_blocks[] lists {n!r} more than once\n")
-    for n in collisions:
-        sys.stderr.write(f"link: ERROR: never_blocks[] entry {n!r} is defined {defs[n]} times in {out} "
-                         "(ambiguous in save states: rename one of the definitions)\n")
-    sys.exit(1)
-defined = sum(1 for n in names if defs[n] == 1)
-print(f"never_blocks: {len(names)} entries ({defined} defined, {len(names) - defined} inlined/platform, "
-      "0 dups, 0 collisions)")
-PY
+    python3 tools/check_never_blocks.py "$NM" "$OUT" native/runtime/ss_convert.c | bc_tee checks || exit 1
 fi
 # (a run whose save-state map failed in a non-strict build, or whose fall-through check could not
 # disassemble the program, is not remembered: it runs again)
