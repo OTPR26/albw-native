@@ -1597,6 +1597,41 @@ InputPadProfile *input_edit_profile(InputConfig *c, const char *guid, int field,
     return set ? o : &c->pad;
 }
 
+/* "this controller" (own = 1): its section sets at least one binding, the rows the menu marks "(this
+ * controller)"; a section with only a layout or stick settings has no bindings of its own to clear */
+void input_pad_reset_arm(InputPadReset *r) {
+    memset(r, 0, sizeof *r);
+    pthread_mutex_lock(&in_mu);
+    in_ensure_cfg();
+    in_Pad *p = in_find_pad(in_active_id);
+    if (p) {
+        r->id = p->id;
+        snprintf(r->guid, sizeof r->guid, "%s", p->guid);
+        const InputPadProfile *o = in_find_override(&g_input_cfg, r->guid);
+        for (int a = 0; o && a < IN_ACTION_COUNT && !r->own; a++) r->own = o->bind[a][0] != 0;
+    }
+    pthread_mutex_unlock(&in_mu);
+}
+
+int input_pad_reset_apply(const InputPadReset *r, InputConfig *c) {
+    pthread_mutex_lock(&in_mu);
+    int gone = r->id && !in_find_pad(r->id);   /* disconnected since armed (a reconnect gets a new id) */
+    pthread_mutex_unlock(&in_mu);
+    if (gone) return -1;
+    if (r->own) {
+        InputPadProfile *o = (InputPadProfile *)in_find_override(c, r->guid);
+        if (!o) return -1;
+        for (int a = 0; a < IN_ACTION_COUNT; a++) o->bind[a][0] = 0;   /* inherit the [gamepad] values again */
+        return 1;
+    }
+    InputConfig *d = malloc(sizeof *d);
+    if (!d) return -1;
+    input_defaults(d);
+    memcpy(c->pad.bind, d->pad.bind, sizeof c->pad.bind);
+    free(d);
+    return 0;
+}
+
 int input_effective_binding(uint32_t id, InAction a, char *out, size_t n) {
     if ((unsigned)a >= IN_ACTION_COUNT || !n) return -1;
     pthread_mutex_lock(&in_mu);

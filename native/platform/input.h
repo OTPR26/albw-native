@@ -203,6 +203,15 @@ int input_active_pad_guid(char *guid, size_t size);
  * (inherited fields; NULL / "" GUID: the defaults). A pointer into c. */
 enum { IN_EDIT_LAYOUT = -1 };
 InputPadProfile *input_edit_profile(InputConfig *c, const char *guid, int field, int *is_override);
+/* PR #152 F8: the controller half of the menu's "Reset controls to default", one scope per reset. Armed for
+ * the active controller: when its own [gamepad <GUID>] section sets a binding ("this controller"), the reset
+ * clears only that section's bindings (they inherit the [gamepad] values again); otherwise it restores the
+ * [gamepad] bindings, which every controller without its own binding uses ("all controllers"). The target is
+ * fixed when armed. apply returns 1 (this controller), 0 (all controllers), or -1 and changes nothing when
+ * the armed controller is gone or its section no longer exists. */
+typedef struct InputPadReset { uint32_t id; char guid[33]; int own; } InputPadReset;
+void input_pad_reset_arm(InputPadReset *r);
+int input_pad_reset_apply(const InputPadReset *r, InputConfig *c);
 int input_pad_count(void);                              /* controllers connected now */
 /* Once per frame: fills in->cpad_*, cstick_*, menu, motion, accel, gyro, controllers and
  * returns the 3DS button bits from the keyboard (*kb), controllers (*gp) and the circle-pad

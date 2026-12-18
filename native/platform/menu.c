@@ -66,6 +66,10 @@ static int g_bind_pad;
 static int g_bind_wait = -1;
 static int g_confirm_mi = -1;
 static uint32_t g_confirm_pad;   /* the active controller when g_confirm_mi was armed (0: none) */
+/* F8: "Reset controls to default" as armed: the device, and for a controller its target and scope
+ * (input_pad_reset_arm); confirm resets that, whichever controller is active by then */
+static int g_bind_reset_pad;
+static InputPadReset g_bind_reset;
 static uint64_t g_confirm_armed_ns, g_upd_install_armed_ns, set_armed_ns;
 static int g_hover_row = -1;
 static int g_hover_sec = -1;
@@ -96,6 +100,10 @@ static MENU_NOINLINE void menu_disarm_confirm(void) {
 static void menu_arm_confirm(int i) {
     g_confirm_mi = i;
     g_confirm_pad = input_active_pad(NULL, 0);   /* whose buttons the prompt's legend names */
+    if (i == MI_BIND_RESET) {
+        g_bind_reset_pad = g_bind_pad;
+        input_pad_reset_arm(&g_bind_reset);
+    }
     g_confirm_armed_ns = plat_ticks_ns();
     g_menu_wl_valid = 0;
 }
@@ -866,7 +874,8 @@ static MENU_NOINLINE const char *menu_help(int i) {
     case MI_RUMBLE: return "Controller vibration intensity preset (Off, Low, Medium, High).";
     case MI_RUMBLE_SUSTAIN: return "Continuous tremor and ambient rumble scaling (0% to 100%).";
     case MI_RUMBLE_LOW_HP: return "Gentle double-heartbeat pulse when Link has low hearts.";
-    case MI_BIND_RESET: return "Restore every binding on the currently selected input device to defaults.";
+    case MI_BIND_RESET: return "Keyboard: restore its default bindings. Controller: clear this controller's own "
+                               "bindings if it has any, else restore the bindings shared by all controllers.";
     case MI_TOUCH: return "On-screen virtual controls for touchscreens. Auto hides when a controller is used.";
     case MI_SCREEN2: return "Display the 3DS bottom screen on a connected external display.";
     case MI_WINDOWS: return "Use separate OS windows per 3DS screen or one joined window (shortcut F5).";
@@ -1098,7 +1107,10 @@ static MENU_NOINLINE void menu_describe_row(int i, char *lbl, size_t ln, char *v
         break;
     }
     case MI_BIND_RESET:
-        snprintf(lbl, ln, g_confirm_mi == i ? "Reset device bindings?" : "Reset controls to default");
+        snprintf(lbl, ln, "%s", g_confirm_mi != i ? "Reset controls to default"
+                                : !g_bind_reset_pad ? "Reset keyboard bindings?"
+                                : g_bind_reset.own ? "Reset this controller's bindings?"
+                                : "Reset bindings for all controllers?");
         snprintf(val, vn, "Reset");
         spec->kind = UI_ROW_CONFIRM;
         spec->armed = (g_confirm_mi == i);
@@ -1518,18 +1530,23 @@ static MENU_NOINLINE void menu_exec_confirm(int i) {
     case MI_SET_LOAD: set_armed_ns = plat_ticks_ns(); g_confirm_mi = MI_SET_LOAD; set_load(); break;
     case MI_UPD_INSTALL: g_upd_install_armed_ns = plat_ticks_ns(); g_confirm_mi = MI_UPD_INSTALL; menu_upd_install_press(); break;
     case MI_BIND_RESET: {
+        /* F8: one scope, as armed (D4): this controller's own bindings, or the shared ones, or the keyboard */
         InputConfig c, d;
         input_get_config(&c);
-        input_defaults(&d);
-        for (int a = 0; a < IN_ACTION_COUNT; a++) {
-            int scope = 0;
-            InputPadProfile *prof = g_bind_pad ? menu_pad_profile(&c, a, &scope) : NULL;
-            if (prof && scope == 1) prof->bind[a][0] = 0;   /* D4: the controller's own binding inherits again */
-            else if (prof) memcpy(c.pad.bind[a], d.pad.bind[a], IN_BIND_LEN);
-            else memcpy(c.key[a], d.key[a], IN_BIND_LEN);
+        int scope = -2;
+        if (g_bind_reset_pad) scope = input_pad_reset_apply(&g_bind_reset, &c);
+        else {
+            input_defaults(&d);
+            memcpy(c.key, d.key, sizeof c.key);
+        }
+        if (scope == -1) {
+            menu_set_note("Controller changed: nothing reset");
+            break;
         }
         if (input_set_config(&c) == 0 && input_save(NULL) == 0) {
-            menu_set_note("Bindings restored to defaults (saved)");
+            menu_set_note("%s (saved)", scope == 1 ? "This controller's bindings reset"
+                                        : scope == 0 ? "Bindings reset for all controllers"
+                                        : "Keyboard bindings restored to defaults");
             ui_osd_toast("Controls", "Defaults restored", 1, 1600);
         } else {
             menu_set_note("Cannot save: %s", input_last_error());
@@ -2204,6 +2221,15 @@ static MENU_NOINLINE void menu_event(const SDL_Event *e) {
     if (e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && g_confirm_mi >= 0 && e->gbutton.which != g_confirm_pad) {
         input_handle_event(e);
         menu_disarm_confirm();
+        return;
+    }
+    /* Controller hot-plug while the menu is open (plat_poll does not run): keep input.c's list current, and
+     * disarm a prompt whose controller went away (F8: a reset armed for it must not fall to another one). */
+    if (e->type == SDL_EVENT_JOYSTICK_ADDED || e->type == SDL_EVENT_GAMEPAD_ADDED ||
+        e->type == SDL_EVENT_GAMEPAD_REMOVED || e->type == SDL_EVENT_GAMEPAD_REMAPPED) {
+        input_handle_event(e);
+        if (e->type == SDL_EVENT_GAMEPAD_REMOVED && g_confirm_mi >= 0 && e->gdevice.which == g_confirm_pad)
+            menu_disarm_confirm();
         return;
     }
     /* Keep the active controller and axis threshold state current during navigation. */

@@ -54,8 +54,15 @@ float SDL_sqrtf(float x) { return sqrtf(x); }
 long SDL_lroundf(float x) { return lroundf(x); }
 const char *SDL_GetError(void) { return "mock error"; }
 void SDL_free(void *mem) { free(mem); }
-bool SDL_IsGamepad(SDL_JoystickID id) { return id == MOCK_PAD_ID; }
-SDL_Gamepad *SDL_OpenGamepad(SDL_JoystickID id) { return (id == MOCK_PAD_ID && g_pad_open_ok) ? MOCK_PAD : NULL; }
+/* a second controller (GUID 02...), only for the two-controller cases (test_pad_reset) */
+static char g_pad2_obj;
+#define MOCK_PAD2 ((SDL_Gamepad *)(void *)&g_pad2_obj)
+#define MOCK_PAD2_ID ((SDL_JoystickID)2)
+bool SDL_IsGamepad(SDL_JoystickID id) { return id == MOCK_PAD_ID || id == MOCK_PAD2_ID; }
+SDL_Gamepad *SDL_OpenGamepad(SDL_JoystickID id) {
+    if (!g_pad_open_ok) return NULL;
+    return id == MOCK_PAD_ID ? MOCK_PAD : id == MOCK_PAD2_ID ? MOCK_PAD2 : NULL;
+}
 void SDL_CloseGamepad(SDL_Gamepad *g) { (void)g; }
 const char *SDL_GetGamepadName(SDL_Gamepad *g) { (void)g; return "Mock Pad"; }
 SDL_GUID SDL_GetGamepadGUIDForID(SDL_JoystickID id) {
@@ -688,6 +695,107 @@ static void test_edit_profile(void) {
     input_shutdown();
 }
 
+/* F8 (PR #152): "Reset controls to default" for controllers has one scope per reset, fixed when armed: the
+ * armed controller's own [gamepad <GUID>] bindings only, or else the shared [gamepad] bindings only. A
+ * controller switch between arming and confirming does not move it; a disconnect cancels it. */
+static void pad_event(Uint32 type, SDL_JoystickID id) {
+    SDL_Event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.type = type;
+    if (type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) ev.gbutton.which = id, ev.gbutton.button = SDL_GAMEPAD_BUTTON_SOUTH;
+    else ev.gdevice.which = id;
+    input_handle_event(&ev);
+}
+static void test_pad_reset(void) {
+    const char *g1 = "01000000000000000000000000000000";   /* MOCK_PAD_ID's GUID; MOCK_PAD2_ID has no section */
+    static InputConfig cfg, def, c, before;
+    input_defaults(&def);
+    cfg = def;
+    snprintf(cfg.pad.bind[IN_B], IN_BIND_LEN, "north");   /* a shared binding changed for all controllers */
+    CHECK(strcmp(def.pad.bind[IN_B], "north") != 0);
+    cfg.n_overrides = 1;
+    InputPadProfile *o = &cfg.overrides[0];
+    memset(o, 0, sizeof *o);
+    snprintf(o->guid, sizeof o->guid, "%s", g1);
+    o->layout = o->circle_pad = o->c_stick = IN_UNSET;
+    o->stick_deadzone = o->cstick_deadzone = o->stick_outer = o->trigger_threshold = IN_UNSET;
+    snprintf(o->bind[IN_A], IN_BIND_LEN, "west");          /* controller 1's own binding */
+    CHECK(input_set_config(&cfg) == 0);
+    InputPadReset r;
+
+    /* 1. controller 1 has its own binding: only that is cleared; the shared B stays */
+    pad_event(SDL_EVENT_GAMEPAD_ADDED, MOCK_PAD_ID);
+    input_pad_reset_arm(&r);
+    CHECK(r.id == MOCK_PAD_ID && !strcmp(r.guid, g1) && r.own == 1);
+    input_get_config(&c);
+    CHECK(input_pad_reset_apply(&r, &c) == 1);
+    CHECK(c.n_overrides == 1 && c.overrides[0].bind[IN_A][0] == 0);
+    CHECK(!strcmp(c.pad.bind[IN_B], "north"));
+
+    /* 2. armed on controller 1, then controller 2 (no section) presses: still controller 1's reset */
+    pad_event(SDL_EVENT_GAMEPAD_ADDED, MOCK_PAD2_ID);
+    CHECK(input_active_pad(NULL, 0) == MOCK_PAD_ID);
+    input_pad_reset_arm(&r);
+    pad_event(SDL_EVENT_GAMEPAD_BUTTON_DOWN, MOCK_PAD2_ID);
+    CHECK(input_active_pad(NULL, 0) == MOCK_PAD2_ID);
+    input_get_config(&c);
+    CHECK(input_pad_reset_apply(&r, &c) == 1);
+    CHECK(c.overrides[0].bind[IN_A][0] == 0);
+    CHECK(!strcmp(c.pad.bind[IN_B], "north"));
+
+    /* 3. controller 2 has no section: the shared bindings go back to the defaults, controller 1's stay */
+    input_pad_reset_arm(&r);
+    CHECK(r.id == MOCK_PAD2_ID && r.own == 0);
+    input_get_config(&c);
+    CHECK(input_pad_reset_apply(&r, &c) == 0);
+    CHECK(!strcmp(c.pad.bind[IN_B], def.pad.bind[IN_B]));
+    CHECK(!strcmp(c.overrides[0].bind[IN_A], "west"));
+
+    /* 4. armed on controller 1, which then disconnects: nothing is reset (not controller 2's scope) */
+    pad_event(SDL_EVENT_GAMEPAD_BUTTON_DOWN, MOCK_PAD_ID);
+    input_pad_reset_arm(&r);
+    CHECK(r.own == 1);
+    pad_event(SDL_EVENT_GAMEPAD_REMOVED, MOCK_PAD_ID);
+    CHECK(input_active_pad(NULL, 0) == MOCK_PAD2_ID);
+    input_get_config(&c);
+    before = c;
+    CHECK(input_pad_reset_apply(&r, &c) == -1);
+    CHECK(!memcmp(&c, &before, sizeof c));
+
+    /* 5. armed for controller 1's section, which is gone by the confirm: nothing is reset */
+    pad_event(SDL_EVENT_GAMEPAD_ADDED, MOCK_PAD_ID);
+    pad_event(SDL_EVENT_GAMEPAD_BUTTON_DOWN, MOCK_PAD_ID);
+    input_pad_reset_arm(&r);
+    CHECK(r.own == 1);
+    input_get_config(&c);
+    c.n_overrides = 0;
+    before = c;
+    CHECK(input_pad_reset_apply(&r, &c) == -1);
+    CHECK(!memcmp(&c, &before, sizeof c));
+
+    /* 6. a section that sets no binding (only a layout) is not "this controller's bindings" */
+    InputConfig lay = cfg;
+    lay.overrides[0].bind[IN_A][0] = 0;
+    lay.overrides[0].layout = IN_LAYOUT_XBOX;
+    CHECK(input_set_config(&lay) == 0);
+    input_pad_reset_arm(&r);
+    CHECK(r.id == MOCK_PAD_ID && r.own == 0);
+    input_get_config(&c);
+    CHECK(input_pad_reset_apply(&r, &c) == 0);
+    CHECK(!strcmp(c.pad.bind[IN_B], def.pad.bind[IN_B]) && c.overrides[0].layout == IN_LAYOUT_XBOX);
+
+    /* 7. no controller connected: the shared bindings */
+    pad_event(SDL_EVENT_GAMEPAD_REMOVED, MOCK_PAD_ID);
+    pad_event(SDL_EVENT_GAMEPAD_REMOVED, MOCK_PAD2_ID);
+    CHECK(input_set_config(&cfg) == 0);
+    input_pad_reset_arm(&r);
+    CHECK(r.id == 0 && r.guid[0] == 0 && r.own == 0);
+    input_get_config(&c);
+    CHECK(input_pad_reset_apply(&r, &c) == 0);
+    CHECK(!strcmp(c.pad.bind[IN_B], def.pad.bind[IN_B]) && !strcmp(c.overrides[0].bind[IN_A], "west"));
+    input_shutdown();
+}
+
 int main(void) {
     test_boot_held_l3();   /* first: needs the process-start edge state */
     test_defaults_and_migration();
@@ -696,6 +804,7 @@ int main(void) {
     test_face_layouts();
     test_menu_legend_labels();
     test_edit_profile();
+    test_pad_reset();
     printf("input: %d checks, %d failed (%d-bit)\n", g_checks, g_fail, (int)(sizeof(void *) * 8));
     return g_fail != 0;
 }

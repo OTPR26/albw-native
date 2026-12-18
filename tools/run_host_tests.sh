@@ -855,6 +855,12 @@ EOF
         clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror -DRUMBLE_TEST_NO_GAME "${SDL_CFLAGS[@]}" \
             native/platform/test/rumble_test.c -lm -o "$TMP/rumble_test_nogame$m" || return 1
         "$TMP/rumble_test_nogame$m" || return 1
+        # PR #152 F8: the Esc menu's controller reset goes through input_pad_reset_* (one scope, fixed when armed;
+        # input_test.c test_pad_reset), and an armed prompt disarms when its controller is removed
+        grep -q 'input_pad_reset_arm(&g_bind_reset)' native/platform/menu.c &&
+            grep -q 'input_pad_reset_apply(&g_bind_reset, &c)' native/platform/menu.c &&
+            grep -q 'SDL_EVENT_GAMEPAD_REMOVED && g_confirm_mi >= 0 && e->gdevice.which == g_confirm_pad' native/platform/menu.c ||
+            { echo "menu.c: MI_BIND_RESET must arm / apply input_pad_reset_* and disarm on its controller's removal" >&2; return 1; }
         if [[ "${SDL_CFLAGS[0]:-}" != -I"$TMP/sdl_stub" ]]; then
             clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-unused-parameter -Inative/include -Inative/platform "${SDL_CFLAGS[@]}" \
                 native/platform/qol.c native/platform/test/input_test.c -lm -lpthread -o "$TMP/input_test$m" || return 1
