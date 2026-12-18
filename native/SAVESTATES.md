@@ -5,7 +5,9 @@ Save state, Load state. The outcome shows as an on-screen OSD toast (and in the 
 and on stderr.
 Headless test: `ALBW_SS_AT=<frame>:save|load:<slot>[,...]`.
 
-States are files: ~/.local/share/albw-port/states/slot<N>.state (ALBW_STATE_DIR overrides), zlib
+States are files: ~/.local/share/albw-port/states/slot<N>.state with the European ROM, states-usa/ with
+the American one (runtime/state_dir.h: named at the first request, after portable mode; made at the first
+save; ALBW_STATE_DIR overrides both), zlib
 compressed (~17 MB), loadable by any later run of the same binary. A state of another build is
 converted on load on a best-effort basis (section "Other builds" below): it may be refused, and
 across updates the game's own save file is the reliable way to keep progress. The slot list shows

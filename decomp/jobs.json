@@ -2053,7 +2053,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/001/func_001138EC.c",
+"src/work8/lead/matched_1020/001138EC_replace_rauto_1211.c",
 [
 "001138EC"
 ]
@@ -3073,7 +3073,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/001/func_00127C14.c",
+"src/work8/lead/matched_1020/00127C14_replace_rauto_1211.c",
 [
 "00127C14"
 ]
@@ -6545,7 +6545,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/001/func_0016656C.c",
+"src/work8/lead/matched_1020/0016656C_replace_drafter_1211.cpp",
 [
 "0016656C"
 ]
@@ -8073,7 +8073,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/001/func_00184440.c",
+"src/work8/lead/matched_1020/00184440_replace_rauto_1211.c",
 [
 "00184440"
 ]
@@ -8193,7 +8193,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/001/func_001873A8.c",
+"src/work8/lead/matched_1020/001873A8_replace_open_1208.c",
 [
 "001873A8"
 ]
@@ -8229,7 +8229,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/001/func_00187DA4.c",
+"src/work8/lead/matched_1020/00187DA4_replace_residue_1211.cpp",
 [
 "00187DA4"
 ]
@@ -9267,7 +9267,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/001/func_0019BD14.c",
+"src/work8/lead/matched_1020/0019BD14_replace_open_1208.c",
 [
 "0019BD14"
 ]
@@ -9297,7 +9297,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/001/func_0019C424.c",
+"src/work8/lead/matched_1020/0019C424_replace_residue_1211.cpp",
 [
 "0019C424"
 ]
@@ -10594,7 +10594,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/001/func_001B537C.c",
+"src/work8/lead/matched_1020/001B537C_replace_missing_1211.cpp",
 [
 "001B537C"
 ]
@@ -12197,7 +12197,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/001/func_001D4854.c",
+"src/work8/lead/matched_1020/001D4854_replace_residue_1211.cpp",
 [
 "001D4854"
 ]
@@ -12392,7 +12392,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/001/func_001D87DC.c",
+"src/work8/lead/matched_1020/001D87DC_replace_rauto_1211.cpp",
 [
 "001D87DC"
 ]
@@ -14260,7 +14260,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/002/func_0021CC38.c",
+"src/work8/lead/matched_1020/0021CC38.cpp",
 [
 "0021CC38"
 ]
@@ -14680,7 +14680,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/002/func_00223970.c",
+"src/work8/lead/matched_1020/00223970_replace_missing_1211.c",
 [
 "00223970"
 ]
@@ -15196,7 +15196,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/002/func_0022E3B4.c",
+"src/work8/lead/matched_1020/0022E3B4_replace_missing_1211.cpp",
 [
 "0022E3B4"
 ]
@@ -18243,7 +18243,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/002/func_0025F414.c",
+"src/work8/lead/matched_1020/0025F414_replace_residue_1211.cpp",
 [
 "0025F414"
 ]
@@ -19112,7 +19112,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/002/func_0026DF10.c",
+"src/work8/lead/matched_1020/0026DF10.cpp",
 [
 "0026DF10"
 ]
@@ -21021,7 +21021,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/002/func_002902CC.c",
+"src/work8/lead/matched_1020/002902CC_replace_missing_1211.c",
 [
 "002902CC"
 ]
@@ -21543,7 +21543,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/002/func_00296434.c",
+"src/work8/lead/matched_1020/00296434_replace_rauto_1211.cpp",
 [
 "00296434"
 ]
@@ -22559,7 +22559,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/002/func_002A5350.c",
+"src/work8/lead/matched_1020/002A5350_replace_open_1208.cpp",
 [
 "002A5350"
 ]
@@ -26157,7 +26157,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/002/func_002E8AA4.c",
+"src/work8/lead/matched_1020/002E8AA4_replace_open_1208.c",
 [
 "002E8AA4"
 ]
@@ -27844,7 +27844,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/003/func_0030A0A4.c",
+"src/work8/lead/matched_1020/0030A0A4_replace_residue_1211.cpp",
 [
 "0030A0A4"
 ]
@@ -28438,7 +28438,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/003/func_003156A4.c",
+"src/work8/lead/matched_1020/003156A4_replace_rauto_1211.cpp",
 [
 "003156A4"
 ]
@@ -30887,7 +30887,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/003/func_0033DB6C.c",
+"src/work8/lead/matched_1020/0033DB6C_replace_open_1208.cpp",
 [
 "0033DB6C"
 ]
@@ -32813,7 +32813,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/003/func_003686A8.c",
+"src/work8/lead/matched_1020/003686A8_replace_residue_1211.cpp",
 [
 "003686A8"
 ]
@@ -32945,7 +32945,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/003/func_0036B06C.c",
+"src/work8/lead/matched_1020/0036B06C_replace_open_1208.c",
 [
 "0036B06C"
 ]
@@ -33793,7 +33793,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/003/func_00379AF4.c",
+"src/work8/lead/matched_1020/00379AF4_replace_missing_1211.cpp",
 [
 "00379AF4"
 ]
@@ -34725,7 +34725,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/003/func_00388BF0.c",
+"src/work8/lead/matched_1020/00388BF0_replace_open_1208.c",
 [
 "00388BF0"
 ]
@@ -34888,7 +34888,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/003/func_0038C150.c",
+"src/work8/lead/matched_1020/0038C150_replace_drafter_1211.cpp",
 [
 "0038C150"
 ]
@@ -35827,7 +35827,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/003/func_0039A8C8.c",
+"src/work8/lead/matched_1020/0039A8C8.c",
 [
 "0039A8C8"
 ]
@@ -36756,7 +36756,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/003/func_003AAC44.c",
+"src/work8/lead/matched_1020/003AAC44_replace_open_1208.c",
 [
 "003AAC44"
 ]
@@ -37119,7 +37119,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/003/func_003AF388.c",
+"src/work8/lead/matched_1020/003AF388_replace_open_1208.c",
 [
 "003AF388"
 ]
@@ -43035,7 +43035,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/004/func_00404C78.c",
+"src/work8/lead/matched_1020/00404C78.c",
 [
 "00404C78"
 ]
@@ -43077,7 +43077,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/004/func_00405684.c",
+"src/work8/lead/matched_1020/00405684_replace_drafter_1211.cpp",
 [
 "00405684"
 ]
@@ -43383,7 +43383,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/004/func_00409454.c",
+"src/work8/lead/matched_1020/00409454_replace_drafter_1211.cpp",
 [
 "00409454"
 ]
@@ -43545,7 +43545,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/004/func_0040C73C.c",
+"src/work8/lead/matched_1020/0040C73C_replace_drafter_1211.cpp",
 [
 "0040C73C"
 ]
@@ -44523,7 +44523,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/004/func_00416044.c",
+"src/work8/lead/matched_1020/00416044_replace_residue_1211.cpp",
 [
 "00416044"
 ]
@@ -45927,7 +45927,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/004/func_004288B0.c",
+"src/work8/lead/matched_1020/004288B0_replace_missing_1211.cpp",
 [
 "004288B0"
 ]
@@ -46833,7 +46833,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/004/func_00438D98.c",
+"src/work8/lead/matched_1020/00438D98_replace_open_1208.c",
 [
 "00438D98"
 ]
@@ -47973,7 +47973,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/004/func_0044B264.c",
+"src/work8/lead/matched_1020/0044B264_replace_drafter_1211.cpp",
 [
 "0044B264"
 ]
@@ -49383,7 +49383,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/004/func_00466B38.c",
+"src/work8/lead/matched_1020/00466B38_replace_drafter_1211.cpp",
 [
 "00466B38"
 ]
@@ -49461,7 +49461,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/004/func_00467F44.c",
+"src/work8/lead/matched_1020/00467F44_replace_drafter_1211.cpp",
 [
 "00467F44"
 ]
@@ -51663,7 +51663,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/004/func_0048C378.c",
+"src/work8/lead/matched_1020/0048C378_replace_rauto_1211.c",
 [
 "0048C378"
 ]
@@ -54762,7 +54762,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/004/func_004B0730.c",
+"src/work8/lead/matched_1020/004B0730_replace_missing_1211.c",
 [
 "004B0730"
 ]
@@ -56548,7 +56548,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/004/func_004CE768.c",
+"src/work8/lead/matched_1020/004CE768_replace_rauto_1211.c",
 [
 "004CE768"
 ]
@@ -57066,7 +57066,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/004/func_004D9480.c",
+"src/work8/lead/matched_1020/004D9480_replace_rauto_1211.cpp",
 [
 "004D9480"
 ]
@@ -57769,7 +57769,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/004/func_004E70AC.c",
+"src/work8/lead/matched_1020/004E70AC_replace_rauto_1211.cpp",
 [
 "004E70AC"
 ]
@@ -58055,7 +58055,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/004/func_004EB194.c",
+"src/work8/lead/matched_1020/004EB194_replace_rauto_1211.c",
 [
 "004EB194"
 ]
@@ -58890,7 +58890,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/004/func_004F9458.c",
+"src/work8/lead/matched_1020/004F9458_replace_missing_1211.c",
 [
 "004F9458"
 ]
@@ -60407,7 +60407,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/005/func_00513148.c",
+"src/work8/lead/matched_1020/00513148_replace_missing_1211.c",
 [
 "00513148"
 ]
@@ -60881,7 +60881,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/005/func_0051D034.c",
+"src/work8/lead/matched_1020/0051D034_replace_missing_1211.cpp",
 [
 "0051D034"
 ]
@@ -62411,7 +62411,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/005/func_0052E2B8.c",
+"src/work8/lead/matched_1020/0052E2B8_replace_missing_1211.cpp",
 [
 "0052E2B8"
 ]
@@ -65477,7 +65477,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/005/func_005548EC.c",
+"src/work8/lead/matched_1020/005548EC_replace_rauto_1211.c",
 [
 "005548EC"
 ]
@@ -65753,7 +65753,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/005/func_00556FA4.c",
+"src/work8/lead/matched_1020/00556FA4_replace_drafter_1211.cpp",
 [
 "00556FA4"
 ]
@@ -66713,7 +66713,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/005/func_005612E4.c",
+"src/work8/lead/matched_1020/005612E4_replace_missing_1211.c",
 [
 "005612E4"
 ]
@@ -83355,7 +83355,7 @@
 ]
 ],
 [
-"ghidra_fallback/ghidra_analyzed5_v4/006/func_0067FFC8.c",
+"src/work8/lead/matched_1020/0067FFC8_replace_drafter_1211.cpp",
 [
 "0067FFC8"
 ]

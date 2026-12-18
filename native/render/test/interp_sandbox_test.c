@@ -95,7 +95,8 @@
  *      overlapping writes and other programs own nothing; the replay's uniform cache is keyed by the patch; C after a
  *      patched B is unchanged; tag ops are inert canonically, recorded only while interpolation is on, and pooled once.
  *  31. camera / NormMtx / effects / light scopes (Phase 1, Wave 2E): a paired replay renders exactly the current frame
- *      with interp_view's view for every paired camera instance (per target, by ordinal; the projection current), the
+ *      with interp_view's view for every paired camera instance (per target, by ordinal; the projection interpolated
+ *      when it changed without a cut, the current one under ALBW_INTERP_PROJ=0), the
  *      matched camera's rotation in NormMtx (own / another / near / ambiguous / none), an effects draw's matched view
  *      and camera 0's eye delta, and world-recovered fragment lights (paired by pass, id, ordinal; world-hold for an
  *      unpaired or cut value; verbatim for a bit-identical one); count changes, cuts (a main-camera cut: the current
@@ -5357,6 +5358,161 @@ static void subframes_child(void) {
     CHECK(interp_enabled() && interp_tags_wanted());
 }
 static void test_subframes(void) { run_child(subframes_child); }
+/* ALBW_INTERP_CAMTRACE through the producer and the presentation (review F3, F4): each presented picture's line is the
+   record that travelled with it - the debug present's replay at frame_rate 60 (alpha 0.5, not the canonical frame's
+   alpha 1), another top buffer shown or a cleared top screen (not the sealed frame's camera), a present with no
+   sealed frame behind it, and frame_rate 120's in-between picture then its canonical one. Nothing is written between
+   the swaps (the in-between line waits for the canonical swap's call); ALBW_INTERP_CAMTRACE_MAX bounds the file; a
+   write error stops the trace with a message */
+typedef struct { char kind[16], res[24]; unsigned sid; double alpha, swap; } CtLine;
+static void ct_dump(const char *path) {   /* a failed check's trace file, for the log */
+    FILE *fp = fopen(path, "r");
+    char line[512];
+    fprintf(stderr, "camera trace %s:\n", path);
+    while (fp && fgets(line, sizeof line, fp)) fprintf(stderr, "  %s", line);
+    if (fp) fclose(fp);
+}
+static int ct_read(const char *path, CtLine *l, int max, int *comments) {
+    FILE *fp = fopen(path, "r");
+    int n = 0;
+    *comments = 0;
+    if (!fp) return -1;
+    char line[512];
+    while (fgets(line, sizeof line, fp)) {
+        if (line[0] == '#') { (*comments)++; continue; }
+        double t, e[3], f[3], q[4];
+        if (n < max && sscanf(line, "%lf %15s %u %lf %23s %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf", &t, l[n].kind, &l[n].sid,
+                              &l[n].alpha, l[n].res, &e[0], &e[1], &e[2], &f[0], &f[1], &f[2], &q[0], &q[1], &q[2], &q[3],
+                              &l[n].swap) == 16)
+            n++;
+        else
+            n = max + 1;
+    }
+    fclose(fp);
+    return n;
+}
+static void ct_env(const char *path, const char *max) {
+    if (path) setenv("ALBW_INTERP_CAMTRACE", path, 1); else unsetenv("ALBW_INTERP_CAMTRACE");
+    if (max) setenv("ALBW_INTERP_CAMTRACE_MAX", max, 1); else unsetenv("ALBW_INTERP_CAMTRACE_MAX");
+    interp_debug_cfg_reload();   /* (closes and flushes the file of the last setting) */
+    interp_set_enabled(1);
+}
+static void camtrace_child(void) {
+    char path[256];
+    const char *tmp = getenv("TMPDIR");
+    snprintf(path, sizeof path, "%s/albw_camtrace_%d.txt", tmp && *tmp ? tmp : "/tmp", (int)getpid());
+    remove(path);
+    CtLine l[16];
+    int nc = 0, n;
+    ct_env(path, NULL);
+    interp_debug_set_producer_modes(0, 0, "");
+    /* frame_rate 60, ALBW_INTERP_ALPHA's debug present (0.5): the canonical swap shows the replay */
+    interp_debug_set_present_alpha(0.5f);
+    prod_frame(0, 1);
+    render_frame_end();
+    (void)interp_present_take();
+    interp_camtrace_present(INTERP_CT_CANON, 0, 1000);
+    uint32_t id2 = prod_frame(0, 1);
+    CHECK(interp_last_admit() == INTERP_ADMIT_PAIRED);
+    CHECK(interp_present_take() != 0);
+    interp_camtrace_present(INTERP_CT_REPLAY, 0, 2000);
+    render_frame_end();
+    interp_debug_set_present_alpha(-1.0f);
+    /* another top buffer shown: not the sealed frame */
+    g_prod_shown_top = g_disp_bot;
+    uint32_t id3 = prod_frame(0, 1);
+    g_prod_shown_top = NULL;
+    CHECK(interp_present_take() == 0);
+    interp_camtrace_present(INTERP_CT_CANON, 0, 3000);
+    render_frame_end();
+    /* the top screen cleared (its display image holds no copy) */
+    uint32_t id4 = interp_producer_begin((uintptr_t)g_disp_top);
+    game_frame(0);
+    g_inject_canon_incomplete = 0;
+    g_injected_incomplete = 0;
+    render_block_copy(g_rtt, g_disp_top, sizeof g_rtt);
+    g_inject_canon_incomplete = -1;
+    (void)mk_glGetError();
+    InterpProducerKick k = prod_kick(1);
+    interp_producer_end(id4, &k);
+    g_scr_may_clear = 1;
+    prod_present();
+    g_scr_may_clear = 0;
+    CHECK(g_scr_scanned[0] == 0);
+    interp_camtrace_present(INTERP_CT_CANON, 0, 4000);
+    render_frame_end();
+    /* a present with no sealed frame behind it */
+    interp_camtrace_present(INTERP_CT_CANON, 0, 5000);
+    /* frame_rate 120: the in-between picture, then the canonical one, both of the sealed frame */
+    CHECK(interp_subframes_enable(1) == 1);
+    interp_subframe_alpha(0.5f);
+    prod_frame(0, 1);
+    render_frame_end();
+    (void)interp_present_take();
+    interp_camtrace_present(INTERP_CT_CANON, 0, 6000);
+    uint32_t id7 = prod_frame(0, 1);
+    CHECK(interp_last_admit() == INTERP_ADMIT_PAIRED && interp_present_take() != 0);
+    interp_camtrace_present(INTERP_CT_SUB, 7000000, 7004000);
+    interp_camtrace_present(INTERP_CT_CANON, 7005000, 7010000);
+    render_frame_end();
+    CHECK(interp_subframes_enable(0) == 1);
+    interp_set_enabled(1);
+    ct_env(NULL, NULL);
+    n = ct_read(path, l, 16, &nc);
+    CHECK(n == 8 && nc == 1);
+    if (n != 8 || nc != 1) ct_dump(path);
+    if (n == 8) {
+        CHECK(!strcmp(l[1].kind, "replay") && l[1].sid == id2 && fabs(l[1].alpha - 0.5) < 1e-6);   /* not "canon" 1.000 */
+        CHECK(!strcmp(l[2].kind, "canon") && l[2].sid == id3 && !strcmp(l[2].res, "other-top"));
+        CHECK(!strcmp(l[3].kind, "canon") && l[3].sid == id4 && !strcmp(l[3].res, "cleared"));
+        CHECK(!strcmp(l[4].kind, "canon") && l[4].sid == 0 && !strcmp(l[4].res, "unavailable"));
+        CHECK(!strcmp(l[6].kind, "sub") && l[6].sid == id7 && fabs(l[6].alpha - 0.5) < 1e-6 && fabs(l[6].swap - 0.004) < 1e-6);
+        CHECK(!strcmp(l[7].kind, "canon") && l[7].sid == id7 && l[7].alpha == 1.0 && fabs(l[7].swap - 0.005) < 1e-6);
+        CHECK(strcmp(l[7].res, "unavailable") && strcmp(l[7].res, "other-top") && strcmp(l[7].res, "cleared"));
+    }
+    remove(path);
+    /* nothing is written between the swaps: an in-between picture's line waits for the canonical swap's call */
+    ct_env(path, NULL);
+    interp_camtrace_present(INTERP_CT_SUB, 1, 2);
+    CHECK(access(path, F_OK) != 0);
+    interp_camtrace_present(INTERP_CT_CANON, 3, 4);
+    ct_env(NULL, NULL);
+    n = ct_read(path, l, 16, &nc);
+    CHECK(n == 2 && !strcmp(l[0].kind, "sub") && !strcmp(l[0].res, "unavailable") && !strcmp(l[1].kind, "canon"));
+    remove(path);
+    /* ALBW_INTERP_CAMTRACE_MAX: n lines, then a closing comment */
+    ct_env(path, "3");
+    for (int i = 0; i < 6; i++) interp_camtrace_present(INTERP_CT_CANON, 0, 1000 + (uint64_t)i);
+    ct_env(NULL, NULL);
+    n = ct_read(path, l, 16, &nc);
+    CHECK(n == 3 && nc == 2);
+    remove(path);
+    /* a write error stops the trace, said once */
+    char err[256];
+    snprintf(err, sizeof err, "%s.err", path);
+    FILE *ef = fopen(err, "w+");
+    CHECK(ef != NULL);
+    if (ef) {
+        fflush(stderr);
+        int save = dup(2);
+        dup2(fileno(ef), 2);
+        ct_env("/dev/full", NULL);
+        for (int i = 0; i < 3000; i++) interp_camtrace_present(INTERP_CT_CANON, 0, 1000 + (uint64_t)i);
+        ct_env(NULL, NULL);
+        fflush(stderr);
+        dup2(save, 2);
+        close(save);
+        rewind(ef);
+        char line[512];
+        int stops = 0;
+        while (fgets(line, sizeof line, ef))
+            if (strstr(line, "ALBW_INTERP_CAMTRACE=/dev/full") && strstr(line, "no more lines")) stops++;
+        CHECK(stops == 1);
+        fclose(ef);
+        remove(err);
+    }
+}
+static void test_camtrace(void) { run_child(camtrace_child); }
 /* 32 (review): ALBW_INTERP_VERIFY without ALBW_INTERP is reported ignored at the first read - and stays off when
    frame_rate 120 turns interpolation on later (the Esc menu), as the ignored ALPHA switches do */
 static void subframes_verify_ignored_child(void) {
@@ -6118,6 +6274,13 @@ static void tc_cam_want(float w[28], const float c1[28], const float v0[12], con
     memcpy(w, c1, 16 * sizeof(float));
     CHECK(interp_view(v0, v1, 0.5f, w + 16) == 0);
 }
+/* ... with ALBW_INTERP_PROJ (default on) a changed, uncut projection's clip xy rows are the midpoint of the two, entry by
+   entry; its depth and w rows the current ones (written out here, independently of interp_proj) */
+static void tc_cam_want_proj(float w[28], const float c0[28], const float c1[28], const float v0[12], const float v1[12]) {
+    if (memcmp(v0, v1, 12 * sizeof(float))) tc_cam_want(w, c1, v0, v1);
+    else memcpy(w, c1, 28 * sizeof(float));   /* a still view: the current one */
+    for (int k = 0; k < 8; k++) w[k] = c0[k] + (c1[k] - c0[k]) * 0.5f;
+}
 static void tc_xform(const float v[12], const float p[3], float o[3]) {   /* a world point into view space */
     for (int i = 0; i < 3; i++) o[i] = v[i * 4] * p[0] + v[i * 4 + 1] * p[1] + v[i * 4 + 2] * p[2] + v[i * 4 + 3];
 }
@@ -6145,6 +6308,7 @@ static void tc_delta(const InterpPerf *a, const InterpPerf *b) {
     TCDA(eft, INTERP_EFT_COUNT); TCD(eft_patched); TCD(eft_eye_patched); TCDA(eft_eye_dev, 4); TCDA(light, INTERP_LIGHT_COUNT);
     TCD(lit_draws); TCD(fl_patched); TCD(fl_not_main); TCD(texgen_cam); TCD(vertl); TCD(cam_pairs); TCDA(model, INTERP_MODEL_COUNT);
     TCD(light_swap);
+    TCD(cam_proj_lerped); TCD(cam_draws_proj_patched);
     TCD(paired);
 #undef TCD
 #undef TCDA
@@ -6212,10 +6376,70 @@ static void test_cam_scope(void) {
         CHECK(tc_cam_only(g_tc.cam, INTERP_CAM_LERPED, 1) && tc_cam_only(g_tc.cam_main, INTERP_CAM_LERPED, 1));
         CHECK(g_tc.cam_draws == (g_h3d_on ? 3u : 2u) && g_tc.cam_draws_patched == g_tc.cam_draws);
         CHECK(g_tc.cam_frame_cut == 0 && g_tc.cam_proj_diff == 0 && g_tc.cam_pairs == 1);
+        CHECK(g_tc.cam_proj_lerped == 0 && g_tc.cam_draws_proj_patched == 0);
         CHECK(interp_debug_frame_info(0, &fi) && fi.cam_instances == 1 && fi.cam_targets == 1 && fi.cam_main == 0);
     }
-    /* ... a projection change (a zoom) keeps the current projection (E3, counted) */
+    /* ... a projection change (a zoom easing, E3): the in-between picture takes the midpoint projection with the
+       interpolated view (ALBW_INTERP_PROJ, default on), so the zoom moves in two steps a tick, not one */
     {
+        float cz[28], wz[28];
+        tc_cam(cz, g_va1, 1.6f);
+        tc_cam_want_proj(wz, g_ca0, cz, g_va0, g_va1);
+        CHECK(wz[0] != cz[0] && wz[0] != g_ca0[0]);
+        const TStep p[] = {S_NOLIGHT, S_NONRM, S_CAM(g_ca0), S_DRAW, S_END};
+        const TStep c[] = {S_NOLIGHT, S_NONRM, S_CAM(cz), S_DRAW, S_END};
+        const TStep w[] = {S_NOLIGHT, S_NONRM, S_CAM(wz), S_DRAW, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(tc_cam_only(g_tc.cam, INTERP_CAM_LERPED, 1) && g_tc.cam_proj_diff == 1);
+        CHECK(g_tc.cam_proj_lerped == 1 && g_tc.cam_draws_proj_patched == 1 && g_tc.cam_draws_patched == 1);
+    }
+    /* ... a still view under an easing projection (the wall-merge camera lowering its lens shift while Link stands):
+       the view stays, the projection is the midpoint */
+    {
+        float c0[28], c1[28], w1[28];
+        tc_cam(c0, g_va1, 1.5f);
+        tc_cam(c1, g_va1, 1.55f);
+        c0[6] = 0.00f;   /* the lens shift (offset_y) term */
+        c1[6] = -0.08f;
+        memcpy(w1, c1, sizeof w1);
+        for (int k = 0; k < 8; k++) w1[k] = c0[k] + (c1[k] - c0[k]) * 0.5f;
+        const TStep p[] = {S_NOLIGHT, S_NONRM, S_CAM(c0), S_DRAW, S_DRAW, S_END};
+        const TStep c[] = {S_NOLIGHT, S_NONRM, S_CAM(c1), S_DRAW, S_DRAW, S_END};
+        const TStep w[] = {S_NOLIGHT, S_NONRM, S_CAM(w1), S_DRAW, S_DRAW, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(tc_cam_only(g_tc.cam, INTERP_CAM_SAME, 1) && g_tc.cam_proj_diff == 1 && g_tc.cam_proj_lerped == 1);
+        CHECK(g_tc.cam_draws_proj_patched == 2 && g_tc.cam_draws_patched == 0 && g_tc.cam_frame_cut == 0);
+    }
+    /* ... a depth-only change (near 1 -> 2: the depth row alone): the current projection, the replay's fog LUT and
+       polygon offset were made for its depth row (review F1) */
+    {
+        float c0[28], c1[28];
+        tc_cam(c0, g_va1, 1.5f);
+        tc_cam(c1, g_va1, 1.5f);
+        c1[11] = -0.4f;
+        const TStep p[] = {S_NOLIGHT, S_NONRM, S_CAM(c0), S_DRAW, S_END};
+        const TStep c[] = {S_NOLIGHT, S_NONRM, S_CAM(c1), S_DRAW, S_END};
+        TC_PAIR(p, c, c);
+        CHECK(tc_cam_only(g_tc.cam, INTERP_CAM_SAME, 1) && g_tc.cam_proj_diff == 1);
+        CHECK(g_tc.cam_proj_lerped == 0 && g_tc.cam_draws_proj_patched == 0);
+    }
+    /* ... a mirrored projection (row 0 negated: equal focal lengths) is no ease: cut, the current frame (review F2) */
+    {
+        float c0[28], c1[28];
+        tc_cam(c0, g_va1, 1.5f);
+        tc_cam(c1, g_va1, 1.5f);
+        c1[0] = -c1[0];
+        const TStep p[] = {S_NOLIGHT, S_NONRM, S_CAM(c0), S_DRAW, S_END};
+        const TStep c[] = {S_NOLIGHT, S_NONRM, S_CAM(c1), S_DRAW, S_END};
+        TC_PAIR(p, c, NULL);
+        CHECK(g_tc.cam_frame_cut == 1 && tc_cam_only(g_tc.cam_main, INTERP_CAM_CUT_PROJ, 1));
+        CHECK(g_tc.cam_proj_lerped == 0 && g_tc.cam_draws_proj_patched == 0);
+    }
+    /* ... ALBW_INTERP_PROJ=0 (the A/B switch): the current projection, as before */
+    {
+        setenv("ALBW_INTERP_PROJ", "0", 1);
+        interp_debug_cfg_reload();
+        interp_set_enabled(1);
         float cz[28], wz[28];
         tc_cam(cz, g_va1, 1.6f);
         tc_cam_want(wz, cz, g_va0, g_va1);
@@ -6224,6 +6448,67 @@ static void test_cam_scope(void) {
         const TStep w[] = {S_NOLIGHT, S_NONRM, S_CAM(wz), S_DRAW, S_END};
         TC_PAIR(p, c, w);
         CHECK(tc_cam_only(g_tc.cam, INTERP_CAM_LERPED, 1) && g_tc.cam_proj_diff == 1);
+        CHECK(g_tc.cam_proj_lerped == 0 && g_tc.cam_draws_proj_patched == 0);
+        unsetenv("ALBW_INTERP_PROJ");
+        interp_debug_cfg_reload();
+        interp_set_enabled(1);
+    }
+    /* ALBW_INTERP_CAMTRACE: one line per presented picture - the in-between one with the main camera it drew (the
+       interpolated eye and the midpoint projection), then the canonical one (no producer present here: unavailable;
+       the producer's records: camtrace_child) */
+    {
+        char path[] = "/tmp/albw_camtrace_XXXXXX";
+        int fd = mkstemp(path);
+        CHECK(fd >= 0);
+        if (fd >= 0) close(fd);
+        setenv("ALBW_INTERP_CAMTRACE", path, 1);
+        interp_debug_cfg_reload();
+        interp_set_enabled(1);
+        float cz[28], wz[28];
+        tc_cam(cz, g_va1, 1.6f);
+        tc_cam_want_proj(wz, g_ca0, cz, g_va0, g_va1);
+        const TStep p[] = {S_NOLIGHT, S_NONRM, S_CAM(g_ca0), S_DRAW, S_END};
+        const TStep c[] = {S_NOLIGHT, S_NONRM, S_CAM(cz), S_DRAW, S_END};
+        const TStep w[] = {S_NOLIGHT, S_NONRM, S_CAM(wz), S_DRAW, S_END};
+        TC_PAIR(p, c, w);
+        InterpFallback cwhy = INTERP_FB_NONE;   /* the pair's alpha 0.5 replay again (TC_PAIR's last one is alpha 1) */
+        CHECK(run_b_at(0.5f, &cwhy) == INTERP_REPLAYED);
+        render_frame_end();
+        interp_debug_camtrace_take_last();   /* (as the producer's present would hand it out) */
+        interp_camtrace_present(INTERP_CT_SUB, 1000000000ull, 1004000000ull);
+        interp_camtrace_present(INTERP_CT_CANON, 1008000000ull, 1012000000ull);
+        unsetenv("ALBW_INTERP_CAMTRACE");   /* (the file is block-buffered: closed, so flushed, before it is read) */
+        interp_debug_cfg_reload();
+        interp_set_enabled(1);
+        float e0[3], e1[3];
+        interp_view_eye(g_va0, e0);
+        interp_view_eye(g_va1, e1);
+        FILE *fp = fopen(path, "r");
+        CHECK(fp != NULL);
+        char line[512], kind[2][16] = {{0}}, res[2][24] = {{0}};
+        unsigned sid[2] = {0, 0};
+        double t[2], al[2], ex[2], ey[2], ez[2], fx[2], fy[2], fz[2], f0[2], f1[2], s0[2], s1[2], sw[2];
+        int n = 0, hdr = 0;
+        while (fp && fgets(line, sizeof line, fp)) {
+            if (line[0] == '#') { hdr++; continue; }
+            if (n < 2 && sscanf(line, "%lf %15s %u %lf %23s %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf", &t[n], kind[n],
+                                &sid[n], &al[n], res[n], &ex[n], &ey[n], &ez[n], &fx[n], &fy[n], &fz[n], &f0[n], &f1[n],
+                                &s0[n], &s1[n], &sw[n]) == 16)
+                n++;
+            else n = 99;
+        }
+        if (fp) fclose(fp);
+        if (!(hdr == 1 && n == 2)) ct_dump(path);
+        unlink(path);
+        CHECK(hdr == 1 && n == 2);
+        if (n == 2) {
+            CHECK(!strcmp(kind[0], "sub") && !strcmp(res[0], "lerped") && fabs(al[0] - 0.5) < 1e-6);
+            CHECK(fabs(t[0] - 1.004) < 1e-6 && fabs(sw[0] - 4.0) < 1e-3);
+            CHECK(fabs(ex[0] - 0.5 * (e0[0] + e1[0])) < 1e-4 && fabs(ez[0] - 0.5 * (e0[2] + e1[2])) < 1e-4);
+            CHECK(fabs(f0[0] - 0.5 * (1.5 + 1.6)) < 1e-5 && fabs(f1[0] - 0.5 * (1.5 + 1.6)) < 1e-5);
+            CHECK(!strcmp(kind[1], "canon") && !strcmp(res[1], "unavailable") && sid[1] == 0 && ex[1] == 0.0);
+            CHECK(fabs(t[1] - 1.012) < 1e-6 && fabs(sw[1] - 4.0) < 1e-3);
+        }
     }
     /* a still camera: nothing to patch */
     {
@@ -6310,16 +6595,19 @@ static void test_cam_scope(void) {
                             S_END};
         TC_PAIR(pp, cp, NULL);
         CHECK(g_tc.cam_frame_cut == 1 && tc_cam_only(g_tc.cam_main, INTERP_CAM_CUT_PROJ, 1));
-        /* ... a projection change under the cut ratio with the same view is no cut (a zoom: E3 keeps the current one) */
-        float cz[28];
+        /* ... a projection change under the cut ratio with the same view is no cut (a zoom, E3: the model interpolates
+           and the projection is the midpoint) */
+        float cz[28], wzp[28];
         tc_cam(cz, g_va1, 1.6f);
+        tc_cam_want_proj(wzp, co0, cz, g_va1, g_va1);
         float ah0[12];
         CHECK(interp_rigid(a0, a1, 0.5f, ah0) == 0);
         const TStep cz2[] = {S_NOLIGHT, S_NONRM, {TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1}, S_CAM(cz), S_DRAW,
                              S_END};
-        const TStep wz2[] = {S_NOLIGHT, S_NONRM, {TS_VSF, 0, 0, TM_REG, ah0}, S_CAM(cz), S_DRAW, S_END};
+        const TStep wz2[] = {S_NOLIGHT, S_NONRM, {TS_VSF, 0, 0, TM_REG, ah0}, S_CAM(wzp), S_DRAW, S_END};
         TC_PAIR(pp, cz2, wz2);
         CHECK(g_tc.cam_frame_cut == 0 && tc_cam_only(g_tc.cam_main, INTERP_CAM_SAME, 1) && g_tc.cam_proj_diff == 1);
+        CHECK(g_tc.cam_proj_lerped == 1 && g_tc.cam_draws_proj_patched == 1);
         /* the same pair without the cut: the model interpolates */
         const TStep c2[] = {S_NOLIGHT, S_NONRM, {TS_TAG, TA, TRA, TM_REG, NULL}, {TS_VSF, 0, 0, TM_REG, a1}, S_CAM(g_ca1), S_DRAW,
                             S_END};
@@ -6491,6 +6779,23 @@ static void test_eft_scope(void) {
         CHECK(g_tc.eft_eye_dev[0] == 1);
         InterpFrameInfo fi;
         CHECK(interp_debug_frame_info(0, &fi) && fi.cam_eft_draws == 1 && fi.cam_instances == 1);   /* no instance of its own */
+    }
+    /* ... under a zooming camera: the effects draw takes the camera's midpoint projection too (the particles stay on the
+       scene they belong to) */
+    {
+        float cz[28], wz[28], e0[32], e1[32], we[32], wc85[3];
+        tc_cam(cz, g_va1, 1.6f);
+        tc_cam_want_proj(wz, g_ca0, cz, g_va0, g_va1);
+        tc_eft_cam(e0, g_ca0, ea0);
+        tc_eft_cam(e1, cz, ea1);
+        for (int k = 0; k < 3; k++) wc85[k] = ea1[k] + da[k];
+        tc_eft_cam(we, wz, wc85);
+        const TStep p[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(g_ca0), S_DRAW, S_EFTCAM(e0), S_EFT, S_END};
+        const TStep c[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(cz), S_DRAW, S_EFTCAM(e1), S_EFT, S_END};
+        const TStep w[] = {S_NOLIGHT, S_NONRM, S_EYE0, S_CAM(wz), S_DRAW, S_EFTCAM(we), S_EFT, S_END};
+        TC_PAIR(p, c, w);
+        CHECK(g_tc.eft[INTERP_EFT_MATCHED] == 1 && g_tc.eft_patched == 1 && g_tc.eft_eye_patched == 1);
+        CHECK(g_tc.cam_proj_lerped == 1 && g_tc.cam_draws_proj_patched == 2);
     }
     /* one ulp, or -0.0 for +0.0, anywhere in c86..c92: not that camera - verbatim */
     {
@@ -8920,6 +9225,10 @@ static int run_suite(void) {
     setenv("ALBW_INTERP_PERF", "1", 1);
     unsetenv("ALBW_NO_SPEC");
     unsetenv("ALBW_NO_GLSHADOW");
+    /* the projection A/B switch and the camera trace at their defaults (on / none), not the caller's: the camera-scope
+       cases set them where they test them (review F5) */
+    unsetenv("ALBW_INTERP_PROJ");
+    unsetenv("ALBW_INTERP_CAMTRACE");
     init_mock_gl();
     CHECK(render_ready() == 1);
     CHECK(interp_enabled());
@@ -9008,6 +9317,7 @@ static int run_suite(void) {
     test_present_failed_copy();
     test_present_alpha_env();
     test_subframes();       /* forks */
+    test_camtrace();        /* forks */
     test_subframes_verify_ignored();   /* forks */
     test_final_canon_read_fallback();
     test_final_pending_unpresented();

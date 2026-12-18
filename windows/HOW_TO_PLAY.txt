@@ -1,14 +1,23 @@
 A Link Between Worlds - native PC port (Windows)
 ================================================
 
-You need your own decrypted dump of the European release. No game data is included.
-The file:
+You need your own decrypted dump of the European or the American (USA) release. No game data
+is included. The European file:
 
   0487 - Legend of Zelda, The - A Link Between Worlds (Europe) (En,Fr,De,Es,It) Decrypted.3ds
   748,580,864 bytes, SHA-1 4d2da91fa0edef9eef07e471527461396cc3faf2
 
-The name does not matter (a renamed copy works); the contents must match. The USA and Japanese
-releases do not work.
+The name does not matter (a renamed copy works); the contents must match. A decrypted
+dump of the American (USA) release works too (English, French or Spanish text). The
+Japanese release does not. Save states are tied to the release they were saved with, so
+each release has its own 10 slots: the European ROM's in the "states" folder, the American
+ROM's in "states-usa" (both in your user folder, below).
+Which file is played: ALBW.exe --rom path\to\usa.3ds always plays that file. Otherwise the
+file you chose before (step 3 below) is used; without one, ALBW.exe takes, from the "roms"
+folder and next to it, a dump with the European dump's size, else the first dump it finds.
+With both releases there, that is the European one (the first one found, should the two
+files have the same size): to play the American one, use --rom, or keep only the American
+file there (and delete rom_path if it names the European one).
 
 1. Unzip this folder anywhere (keep all files together).
 2. Put your .3ds file in the "roms" folder inside it (or next to ALBW.exe).
@@ -16,6 +25,7 @@ releases do not work.
    choice is remembered (in %USERPROFILE%\.config\albw-port\rom_path - delete that file to choose again).
 
 Saves, save states and settings live in %USERPROFILE%\.local\share\albw-port\
+(save states: states\ for the European ROM, states-usa\ for the American one).
 The game's log is albw.log, next to ALBW.exe - attach it when reporting a problem.
 
 Controls: keyboard or any controller (Xbox, PlayStation, Switch Pro ...).

@@ -748,6 +748,9 @@ EOF
         echo "plat_poll: plat_qol_rec_menu() must follow albw_menu_input() and come before plat_qol_input()" >&2
         return 1
     }
+    # UI baseline (docs/testing/UI-BASELINE.md): key Esc-menu items on desktop and Android, default MENU / SCREEN /
+    # Start / Select bindings on keyboard and controller
+    python3 native/platform/test/ui_menu_check.py || return 1
     # perf metrics: hook placement around the swap, the core and the event pump; smoke summary wait (SPEC 4.3)
     python3 native/platform/test/perf_wiring_check.py || return 1
     # GitHub #102: a layout-editor drag bumps the render configuration generation on every move, not only at mouse-up
@@ -808,6 +811,17 @@ EOF
         clang -m"$m" -std=gnu11 -O2 -Wall -Wextra -Werror \
             native/platform/test/update_install_test.c -lz -o "$TMP/update_install_test$m" || return 1
         "$TMP/update_install_test$m" || return 1
+        # windows/loader.c pick_rom: a game file found next to ALBW.exe is used only when it is the European or
+        # American release, or (last) an image without a product code (PR #168 review G6, F3)
+        mkdir -p "$TMP/romcode" "$TMP/romcode_$m" || return 1
+        sed -n '/ALBW_ROMCODE_BLOCK_BEGIN/,/ALBW_ROMCODE_BLOCK_END/p' windows/loader.c > "$TMP/romcode/rom_code_block.inc" || return 1
+        grep -q 'static int rom_is_albw(const char \*path)' "$TMP/romcode/rom_code_block.inc" \
+            || { echo "windows/loader.c: ALBW_ROMCODE block with rom_is_albw() not found" >&2; return 1; }
+        grep -q 'int rank = rom_rank(code, ' windows/loader.c \
+            || { echo "windows/loader.c: pick_rom's discovery must order files by rom_rank(rom_is_albw(...))" >&2; return 1; }
+        clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror -I"$TMP/romcode" \
+            native/platform/test/rom_discovery_test.c -o "$TMP/rom_discovery_test$m" || return 1
+        "$TMP/rom_discovery_test$m" "$TMP/romcode_$m" || return 1
         clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror \
             native/platform/qol.c native/platform/test/qol_test.c -lm -lz -o "$TMP/qol_test$m" || return 1
         "$TMP/qol_test$m" || return 1
@@ -822,6 +836,11 @@ EOF
         clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-unused-function -Inative/platform -I"$TMP" \
             native/platform/layout.c native/platform/ui_layout.c native/platform/test/vpad_test.c -lm -o "$TMP/vpad_test$m" || return 1
         "$TMP/vpad_test$m" || return 1
+        # UI reachability baseline (docs/testing/UI-BASELINE.md): every key on-screen control reachable by touch
+        # on phones / tablets / foldables, both orientations, every screen mode; known gaps listed in the test
+        clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-unused-function -Inative/platform \
+            native/platform/layout.c native/platform/ui_layout.c native/platform/test/ui_reach_test.c -lm -o "$TMP/ui_reach_test$m" || return 1
+        "$TMP/ui_reach_test$m" > /dev/null || return 1
         clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-unused-function -I"$TMP" \
             native/platform/test/mkdirs_test.c -o "$TMP/mkdirs_test$m" || return 1
         "$TMP/mkdirs_test$m" || return 1
@@ -925,6 +944,8 @@ suite_linux_launch() {
     echo "  AppRun driver choice: 10 cases ok"
     # AppImage update check and one-click update (SPEC-update-flow 5.4): stubbed requests, local "downloads"
     bash tools/tests/appimage_update_test.sh || return 1
+    # run.sh's ROM choice: --usa / --eu, rom_path_usa, ALBW_ROM; the other region's file refused (PR #168 review)
+    bash tools/tests/run_sh_region_test.sh || return 1
     for m in "${ARCHES[@]}"; do
         clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror -fPIC -shared \
             native/platform/test/gl_interpose_probe.c -ldl -o "$TMP/gl_probe$m.so" || return 1
@@ -977,6 +998,9 @@ suite_layout() {
         clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror -fno-strict-aliasing \
             native/platform/layout.c native/platform/test/layout_test.c -o "$TMP/layout_test$m" || return 1
         "$TMP/layout_test$m" || return 1
+        # the Esc menu cycles languages through layout_language_next with the ROM's region (PR #168 review G7)
+        grep -q 'layout_language_next(menu_language(), dir, albw_rom_usa())' native/platform/menu.c \
+            || { echo "menu.c: MI_LANG must cycle with layout_language_next(..., albw_rom_usa())" >&2; return 1; }
         # the game (services.c ALBW_CFGLANG_BLOCK) and the Esc menu (layout.c) agree on `language arabic`
         sed -n '/ALBW_CFGLANG_BLOCK_BEGIN/,/ALBW_CFGLANG_BLOCK_END/p' native/sdk/services.c > "$TMP/cfgsvc_block.inc" || return 1
         grep -q 'int cfg_language(void)' "$TMP/cfgsvc_block.inc" || return 1
@@ -1100,6 +1124,31 @@ suite_runtime_ss_compile() {
         clang "${cf[@]}" "${SDL_CFLAGS[@]}" -fms-extensions -ffunction-sections -fdata-sections -Wl,--gc-sections \
             native/arabic/state_test.c native/sdk/fs.c native/runtime/pmem.c -o "$TMP/arabic_state_$m" || return 1
         "$TMP/arabic_state_$m" || return 1
+        # the American ROM: detection, US_ folders, states kept apart from the European ROM's (sdk/rom_region.c)
+        clang "${cf[@]}" "${SDL_CFLAGS[@]}" -fms-extensions -ffunction-sections -fdata-sections -Wl,--gc-sections \
+            native/sdk/test/rom_usa_test.c native/sdk/fs.c native/runtime/pmem.c -o "$TMP/rom_usa_$m" || return 1
+        rm -rf "$TMP/rom_usa_dir_$m"; mkdir "$TMP/rom_usa_dir_$m" || return 1
+        "$TMP/rom_usa_$m" "$TMP/rom_usa_dir_$m" || return 1
+        # the save-state folder: states (European ROM) / states-usa (American ROM), ALBW_STATE_DIR first, portable
+        # mode (entry.c albw_portable_dirs, cut out between its markers) moves both, made at the first save (PR #168 G1)
+        rm -rf "$TMP/state_dir_$m"; mkdir -p "$TMP/state_dir_$m/inc" "$TMP/state_dir_$m/run" || return 1
+        sed -n '/ALBW_PORTABLE_DIRS_BEGIN/,/ALBW_PORTABLE_DIRS_END/p' native/runtime/entry.c > "$TMP/state_dir_$m/inc/portable_dirs_block.inc" || return 1
+        grep -q 'static void albw_portable_dirs(void)' "$TMP/state_dir_$m/inc/portable_dirs_block.inc" ||
+            { echo "entry.c: albw_portable_dirs not found between ALBW_PORTABLE_DIRS_BEGIN / _END" >&2; return 1; }
+        clang "${cf[@]}" -Werror -I"$TMP/state_dir_$m/inc" native/runtime/test/state_dir_test.c -o "$TMP/state_dir_test_$m" || return 1
+        "$TMP/state_dir_test_$m" "$TMP/state_dir_$m/run" 2>/dev/null || return 1
+        # its mkdirs as the Windows build compiles it: '\' separators, drives, UNC shares, a file in the way (F3)
+        clang "${cf[@]}" -Werror -Wno-unused-function native/runtime/test/state_dir_win_test.c \
+            -o "$TMP/state_dir_win_test_$m" || return 1
+        "$TMP/state_dir_win_test_$m" || return 1
+        # the same through the game's lookup (savestate.c albw_ss_slot_path on fs.c's albw_rom_usa, made-up ROM
+        # headers), one fresh process per case: first and later lookup, nothing made before a save (PR #168 F5).
+        # (run.sh leaving the folder to the game: tools/tests/run_sh_region_test.sh, STATES= in every case)
+        clang "${cf[@]}" "${SDL_CFLAGS[@]}" -Wno-unused-function -Wno-pointer-bool-conversion -fms-extensions \
+            -ffunction-sections -fdata-sections -Wl,--gc-sections native/runtime/test/ss_slot_path_test.c \
+            native/sdk/fs.c native/runtime/pmem.c -lz -lpthread -o "$TMP/ss_slot_path_test_$m" || return 1
+        rm -rf "$TMP/ss_slot_path_$m"; mkdir "$TMP/ss_slot_path_$m" || return 1
+        "$TMP/ss_slot_path_test_$m" "$TMP/ss_slot_path_$m" 2>/dev/null || return 1
         # save files: backups, repair, no reset over existing saves (GitHub #139, sdk/save_guard.h)
         clang "${cf[@]}" "${SDL_CFLAGS[@]}" -DSG_READ_TRIES=2 -Wno-unused-function -fms-extensions -ffunction-sections -fdata-sections -Wl,--gc-sections \
             native/sdk/test/save_guard_test.c native/sdk/fs.c native/runtime/pmem.c -o "$TMP/save_guard_$m" || return 1
@@ -1340,7 +1389,7 @@ run_suite "platform_standalone (render_early, pacing, perfstats, update_ui, upda
 run_suite "linux_launch (GL symbol export / LD_PRELOAD interposition #82, video driver retry #81, AppImage update)" suite_linux_launch
 run_suite "layout (layout.cfg, window geometry)" suite_layout
 run_suite "qt_c_compile (fe_gl, fe_plat, input_no_rumble)" suite_qt_c_compile
-run_suite "runtime_ss_compile (savestate, ss_convert, ss_romfs_test, ss_convert_test #79, Elf32_Sym cast check)" suite_runtime_ss_compile
+run_suite "runtime_ss_compile (savestate, ss_convert, ss_romfs_test, ss_convert_test #79, state_dir_test, state_dir_win_test, ss_slot_path_test, Elf32_Sym cast check)" suite_runtime_ss_compile
 run_suite "snapshot_hygiene (pmf_call_fix, raw PMF in matched C++, V4_NOT_FUNCTIONS, lv[0] stack args, sdk env statics)" suite_snapshot_hygiene
 run_suite "ghidra_alt (--ghidra-alt export, snapshot fallback #64)" suite_ghidra_alt
 run_suite "decomp_tools (operator new size, gen_data not-functions, matched_abi sret calls)" suite_decomp_tools

@@ -497,6 +497,7 @@ func_0052A05C movzbl %al, %eax
 func_0052A07C movzbl %al, %eax
 func_0052A1B4 movzbl %al, %eax
 func_0052E058 movzbl %al, %eax
+func_0052E2B8 movzbl %al, %eax
 func_0052E58C movzbl %al, %eax
 func_0052E5E4 movzbl %al, %eax
 func_0052E620 movzbl %al, %eax

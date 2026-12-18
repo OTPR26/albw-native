@@ -15,6 +15,7 @@
 
 #include <SDL3/SDL.h>
 #include <errno.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdlib.h>
@@ -78,6 +79,30 @@ static int g_tags = -1;        /* interp_tags_wanted (any thread, __atomic): -1 
 static int g_skin = -1;        /* not ALBW_INTERP_SKIN=0 (any thread, __atomic): -1 not read yet */
 static int g_perf_on = -1;
 static int g_seed_on = 1;
+static int g_proj_on = 1;      /* ALBW_INTERP_PROJ (default on; =0 off): paired cameras' projections interpolated */
+static const char *g_ct_path;  /* ALBW_INTERP_CAMTRACE=<file>: one line per presented picture (interp_camtrace_present) */
+static FILE *g_ct_fp;
+static int g_ct_failed;
+/* ALBW_INTERP_CAMTRACE (interp.h interp_camtrace_present): what each presented picture showed, carried with the picture
+   from where it is decided to where it is presented (review F3), and written after the tick's last swap (review F4).
+   A record: the submission, the alpha, the main camera's result (or why there is no camera) and the view / projection
+   the picture drew its top screen with */
+typedef struct {
+    int valid;
+    uint32_t sid;
+    int has_cam;              /* view / proj hold a camera (else zeros) */
+    float alpha;
+    char res[24];
+    float view[12], proj[16];
+} IpCtRec;
+static IpCtRec g_ct_last;     /* the last replay (interp_replay_frame) */
+static IpCtRec g_ct_pub;      /* ... published with g_present_tex (ip_present_replay) */
+static IpCtRec g_ct_taken;    /* ... taken by this present's composite (interp_present_take) */
+static IpCtRec g_ct_canon;    /* this present's canonical top screen (interp_producer_present); invalid: unavailable */
+static IpCtRec g_ct_held;     /* the in-between picture presented this tick, written after the canonical swap */
+static int g_ct_held_on;
+static uint64_t g_ct_held_call, g_ct_held_ret;
+static long long g_ct_lines, g_ct_max;   /* data lines written; ALBW_INTERP_CAMTRACE_MAX (0: no limit) */
 static size_t g_arena_max, g_stage_max;
 static int g_verify_on;            /* ALBW_INTERP_VERIFY (producer probe + readback compare) */
 static const char *g_hash_path;    /* ALBW_INTERP_HASH (canonical display hashes, also without ALBW_INTERP) */
@@ -141,6 +166,14 @@ static void ip_cfg_load(void) {
     }
     e = getenv("ALBW_INTERP_SEED");
     if (e && !strcmp(e, "0")) g_seed_on = 0;
+    e = getenv("ALBW_INTERP_PROJ");
+    g_proj_on = !(e && !strcmp(e, "0"));
+    if (!g_proj_on && on) fprintf(stderr, "interp: ALBW_INTERP_PROJ=0: in-between pictures keep the current projection\n");
+    e = getenv("ALBW_INTERP_CAMTRACE");
+    g_ct_path = e && *e ? e : NULL;
+    e = getenv("ALBW_INTERP_CAMTRACE_MAX");
+    g_ct_max = e ? atol(e) : 0;   /* (atol: the Windows loader has no __isoc23_strtoll) */
+    if (g_ct_max < 0) g_ct_max = 0;
     e = getenv("ALBW_INTERP_ARENA_MB");
     long mb = e ? atol(e) : 0;
     if (mb < 4 || mb > 1024) mb = 64;
@@ -154,6 +187,13 @@ void interp_debug_cfg_reload(void) {   /* as at process start: the next ip_cfg_l
     __atomic_store_n(&g_tags, -1, __ATOMIC_RELEASE);
     __atomic_store_n(&g_skin, -1, __ATOMIC_RELEASE);
     g_seed_on = 1;
+    g_proj_on = 1;
+    if (g_ct_fp) fclose(g_ct_fp);
+    g_ct_fp = NULL;
+    g_ct_failed = 0;
+    g_ct_path = NULL;
+    g_ct_lines = g_ct_max = 0;
+    g_ct_last.valid = g_ct_pub.valid = g_ct_taken.valid = g_ct_canon.valid = g_ct_held_on = 0;
 #ifndef ALBW_ANDROID
     g_present_alpha = 0.0f;
 #endif
@@ -2093,6 +2133,8 @@ static __attribute__((noinline)) void ip_cam_pair(Frame *c, const Frame *p) {
 /* one replay's camera scopes: per instance its view at alpha (and eye delta), per light value its override */
 static float (*g_cv)[12];      /* per current instance: the view this replay draws it with (interpolated, else current) */
 static float (*g_cde)[3];      /* ... E(alpha) - E(current) (LERPED), else 0 */
+static float (*g_cp)[16];      /* ... the projection it draws with (interp_proj when g_cpl, else the current one) */
+static uint8_t *g_cpl;         /* ... 1: g_cp is interpolated and differs from the current projection (patched) */
 static uint8_t *g_cr;          /* ... InterpCamResult for this replay (a mid-alpha overflow cuts it here) */
 static uint32_t g_capcv;
 typedef struct { uint8_t fields, res; uint8_t pad[2]; float pos[3], spot[3]; } IpLo;
@@ -2121,6 +2163,8 @@ static __attribute__((noinline)) void ip_cam_eval(const Frame *c, const Frame *p
         g_capcv = c->ncinst;
         g_cv = xrealloc(g_cv, g_capcv * sizeof *g_cv);
         g_cde = xrealloc(g_cde, g_capcv * sizeof *g_cde);
+        g_cp = xrealloc(g_cp, g_capcv * sizeof *g_cp);
+        g_cpl = xrealloc(g_cpl, g_capcv);
         g_cr = xrealloc(g_cr, g_capcv);
     }
     for (uint32_t i = 0; i < c->ncinst; i++) {
@@ -2141,6 +2185,18 @@ static __attribute__((noinline)) void ip_cam_eval(const Frame *c, const Frame *p
         }
         if (res != INTERP_CAM_LERPED) memcpy(g_cv[i], v1, sizeof g_cv[i]);
         g_cr[i] = res;
+        /* the projection (E3): a paired, uncut instance (its view LERPED, or SAME under a projection that changed without
+           cutting) draws with interp_proj's at the same alpha. The pair's cut already judged both projections
+           (ip_cam_pair); a result out of range keeps the current one for this replay */
+        const float *p1 = ip_inst_proj(c, (int32_t)i);
+        memcpy(g_cp[i], p1, sizeof g_cp[i]);
+        g_cpl[i] = 0;
+        if (g_proj_on && (res == INTERP_CAM_LERPED || res == INTERP_CAM_SAME) && c->cpair[i] >= 0) {
+            const float *p0 = ip_inst_proj(p, c->cpair[i]);
+            if (memcmp(p0, p1, sizeof g_cp[i]) && !INTERP_IS_CUT(interp_proj(p0, p1, alpha, g_cp[i])))
+                g_cpl[i] = memcmp(g_cp[i], p1, sizeof g_cp[i]) != 0;
+            if (!g_cpl[i]) memcpy(g_cp[i], p1, sizeof g_cp[i]);
+        }
     }
     g_cam_cut = c->cmain >= 0 && ip_cam_is_cut(g_cr[c->cmain]);
     if (g_caplo < c->nlval) {
@@ -2340,6 +2396,7 @@ static __attribute__((noinline)) void ip_skin_pair(Frame *c, const Frame *p) {
 typedef struct {
     uint32_t model[INTERP_MODEL_COUNT], model_multi;
     uint32_t cam[INTERP_CAM_RESULTS], cam_main[INTERP_CAM_RESULTS], cam_proj_diff, cam_draws, cam_draws_patched;
+    uint32_t cam_proj_lerped, cam_draws_proj_patched;
     uint32_t nrm[INTERP_NRM_COUNT], nrm_patched, nrm_unmatched_main;
     uint32_t eft[INTERP_EFT_COUNT], eft_patched, eft_eye_patched, eft_eye_dev[4];
     uint32_t light[INTERP_LIGHT_COUNT], light_swap, lit_draws, fl_patched, fl_not_main, texgen_cam, vertl;
@@ -2533,6 +2590,10 @@ static __attribute__((noinline)) const InterpPatch *ip_patch_for(const Frame *f,
             t[2] = I;
             rc->cam_draws_patched++;
         }
+        if (g_cpl[I] && ip_span_add(&pt, rc, g_cp[I], IP_REG_CAM, 4)) {   /* its interpolated projection (c86..c89) */
+            t[8] = I;
+            rc->cam_draws_proj_patched++;
+        }
         /* NormMtx: the matched camera's interpolated rotation (whole rows when they were its view bit for bit). A draw
            whose own camera is cut or unpaired is drawn as the current frame (its view, its lights): so is its NormMtx,
            also another camera's */
@@ -2603,6 +2664,12 @@ static __attribute__((noinline)) const InterpPatch *ip_patch_for(const Frame *f,
                 ip_span_add(&pt, rc, g_cv[I], IP_REG_VIEW, 3)) {
                 t[5] = I;
                 rc->eft_patched++;
+            }
+            /* its c86..c89 are camera I's projection bit for bit: camera I's interpolated one (an H3D draw's t[8] is the
+               same patch: equal keys, equal spans) */
+            if (g_cpl[I] && ip_span_add(&pt, rc, g_cp[I], IP_REG_CAM, 4)) {
+                t[8] = I;
+                rc->cam_draws_proj_patched++;
             }
             if (K >= 0) {
                 float dev = 0.0f;
@@ -2755,6 +2822,94 @@ static InterpAdmit ip_admit(const Frame *c, float alpha) {
     return INTERP_ADMIT_PAIRED;
 }
 
+static void ip_ct_rec(IpCtRec *r, uint32_t sid, float alpha, const char *res, const float *v, const float *pj) {
+    r->valid = 1;
+    r->sid = sid;
+    r->alpha = alpha;
+    snprintf(r->res, sizeof r->res, "%s", res);
+    r->has_cam = v && pj;
+    if (v) memcpy(r->view, v, sizeof r->view); else memset(r->view, 0, sizeof r->view);
+    if (pj) memcpy(r->proj, pj, sizeof r->proj); else memset(r->proj, 0, sizeof r->proj);
+}
+static void ip_ct_note_replay(const Frame *f, const Frame *pf, float alpha) {
+    int32_t m = f->scoped ? f->cmain : -1;
+    if (pf && m >= 0) {
+        char rb[24];
+        snprintf(rb, sizeof rb, "%s%s", CAM_NAME[g_cr[m]], g_cam_cut ? "/frame" : "");
+        ip_ct_rec(&g_ct_last, f->submission_id, alpha, rb, g_cam_cut ? ip_inst_view(f, m) : g_cv[m],
+                  g_cam_cut ? ip_inst_proj(f, m) : g_cp[m]);
+    } else {
+        ip_ct_rec(&g_ct_last, f->submission_id, alpha, pf ? "none" : "snap", m >= 0 ? ip_inst_view(f, m) : NULL,
+                  m >= 0 ? ip_inst_proj(f, m) : NULL);
+    }
+}
+static void ip_ct_stop(const char *why) {
+    fprintf(stderr, "interp: ALBW_INTERP_CAMTRACE=%s: %s (no more lines)\n", g_ct_path, why);
+    fclose(g_ct_fp);
+    g_ct_fp = NULL;
+    g_ct_failed = 1;
+}
+/* one line; 0 when the file failed or reached ALBW_INTERP_CAMTRACE_MAX (closed) */
+static int ip_ct_line(uint64_t t_call, uint64_t t_ret, const char *kind, const IpCtRec *r) {
+    static const IpCtRec none = {0, 0, 0, 0.0f, "unavailable", {0}, {0}};   /* the picture's record is not known */
+    if (!r->valid) r = &none;
+    const float *v = r->view, *pj = r->proj;
+    float e[3] = {0, 0, 0};
+    if (r->has_cam) interp_view_eye(v, e);
+    int n = fprintf(g_ct_fp, "%.6f %s %u %.3f %s %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.3f\n",
+                    (double)t_ret * 1e-9, kind, (unsigned)r->sid, (double)r->alpha, r->res, (double)e[0], (double)e[1],
+                    (double)e[2], (double)-v[8], (double)-v[9], (double)-v[10],
+                    sqrt((double)pj[0] * pj[0] + (double)pj[1] * pj[1]), sqrt((double)pj[4] * pj[4] + (double)pj[5] * pj[5]),
+                    (double)pj[2], (double)pj[6], t_call && t_ret >= t_call ? (double)(t_ret - t_call) * 1e-6 : -1.0);
+    if (n < 0 || ferror(g_ct_fp)) {
+        ip_ct_stop(strerror(errno));
+        return 0;
+    }
+    if (g_ct_max > 0 && ++g_ct_lines >= g_ct_max) {
+        if (fprintf(g_ct_fp, "# stopped after %lld lines (ALBW_INTERP_CAMTRACE_MAX)\n", g_ct_lines) < 0 || fflush(g_ct_fp))
+            ip_ct_stop(strerror(errno));
+        else
+            ip_ct_stop("ALBW_INTERP_CAMTRACE_MAX reached");
+        return 0;
+    }
+    return 1;
+}
+void interp_debug_camtrace_take_last(void) { g_ct_taken = g_ct_last; }
+void interp_camtrace_present(int pic, uint64_t t_call_ns, uint64_t t_ret_ns) {
+    ip_cfg_load();
+    if (!g_ct_path || g_ct_failed) return;
+    if (pic == INTERP_CT_SUB) {   /* between the swaps: no file I/O, held for the canonical swap's call */
+        g_ct_held = g_ct_taken;   /* (invalid: an in-between picture with no record, "unavailable") */
+        g_ct_held_on = 1;
+        g_ct_held_call = t_call_ns;
+        g_ct_held_ret = t_ret_ns;
+        return;
+    }
+    if (!g_ct_fp) {
+        g_ct_fp = fopen(g_ct_path, "w");
+        if (!g_ct_fp) {
+            fprintf(stderr, "interp: ALBW_INTERP_CAMTRACE=%s: cannot open it (no camera trace)\n", g_ct_path);
+            g_ct_failed = 1;
+            return;
+        }
+        setvbuf(g_ct_fp, NULL, _IOFBF, 1 << 16);   /* written in blocks; the exits flush (fflush(NULL) before _exit) */
+        fprintf(g_ct_fp, "# t_s pic sid alpha cam eye_x eye_y eye_z fwd_x fwd_y fwd_z focal0 focal1 shift0 shift1 swap_ms"
+                         " (ALBW_INTERP_PROJ %s)\n", g_proj_on ? "on" : "0");
+        fprintf(stderr, "interp: camera trace (ALBW_INTERP_CAMTRACE) to %s\n", g_ct_path);
+    }
+    int ok = 1;
+    if (g_ct_held_on) {   /* this tick's in-between picture, presented before the canonical one */
+        ok = ip_ct_line(g_ct_held_call, g_ct_held_ret, "sub", &g_ct_held);
+        g_ct_held_on = 0;
+    }
+    /* the canonical swap: the canonical picture, or (ALBW_INTERP_ALPHA's debug present) the replay composited in its
+       place */
+    if (ok) ip_ct_line(t_call_ns, t_ret_ns, pic == INTERP_CT_REPLAY ? "replay" : "canon",
+                       pic == INTERP_CT_REPLAY ? &g_ct_taken : &g_ct_canon);
+    g_ct_taken.valid = 0;
+    g_ct_canon.valid = 0;
+}
+
 __attribute__((noinline)) InterpStatus interp_replay_frame(float alpha, int out_w, int out_h, InterpFallback *why) {
     ip_cfg_load();
     uint64_t t0 = ip_now_ns();
@@ -2804,6 +2959,7 @@ __attribute__((noinline)) InterpStatus interp_replay_frame(float alpha, int out_
             if ((int32_t)i == f->cmain) rc.cam_main[g_cr[i]]++;
             if (f->cpair[i] >= 0 && memcmp(ip_inst_proj(pf, f->cpair[i]), ip_inst_proj(f, (int32_t)i), 16 * sizeof(float)))
                 rc.cam_proj_diff++;
+            if (!g_cam_cut) rc.cam_proj_lerped += g_cpl[i];
         }
         if (!g_cam_cut) {   /* a main-camera cut patches nothing (E13): no light result to count */
             for (uint32_t v = 0; v < f->nlval; v++) rc.light[g_lo[v].res]++;
@@ -2928,6 +3084,7 @@ __attribute__((noinline)) InterpStatus interp_replay_frame(float alpha, int out_
     f->replayed_ext_draws = r ? 0 : ext_draws;
     if (r) return ip_replay_fail(r, why);
     g_out_tex = out_w > 0 && out_h > 0 ? render_replay_screen_tex(0) : 0;
+    if (g_ct_path) ip_ct_note_replay(f, pf, alpha);   /* (published only by the present's own replay, its last) */
     g_perf.replayed++;
     g_perf.draws_replayed += draws;
     g_perf.admit[admit]++;
@@ -2942,6 +3099,8 @@ __attribute__((noinline)) InterpStatus interp_replay_frame(float alpha, int out_
         }
         g_perf.cam_frame_cut += g_cam_cut != 0;
         g_perf.cam_proj_diff += rc.cam_proj_diff;
+        g_perf.cam_proj_lerped += rc.cam_proj_lerped;
+        g_perf.cam_draws_proj_patched += rc.cam_draws_proj_patched;
         g_perf.cam_draws += rc.cam_draws;
         g_perf.cam_draws_patched += rc.cam_draws_patched;
         for (int k = 0; k < INTERP_NRM_COUNT; k++) g_perf.nrm[k] += rc.nrm[k];
@@ -3132,9 +3291,12 @@ void interp_perf_report(FILE *fp) {
     for (int i = 0; i < INTERP_CAM_RESULTS; i++) fprintf(fp, " %s %llu", CAM_NAME[i], (unsigned long long)p->cam[i]);
     fprintf(fp, " | main");
     for (int i = 0; i < INTERP_CAM_RESULTS; i++) fprintf(fp, " %s %llu", CAM_NAME[i], (unsigned long long)p->cam_main[i]);
-    fprintf(fp, " | frame cuts %llu | projection changed %llu | H3D draws %llu view patched %llu texgen %llu vertex-lit %llu\n",
+    fprintf(fp, " | frame cuts %llu | projection changed %llu | H3D draws %llu view patched %llu texgen %llu vertex-lit %llu"
+            " | projection interpolated %llu (%s), draws %llu\n",
             (unsigned long long)p->cam_frame_cut, (unsigned long long)p->cam_proj_diff, (unsigned long long)p->cam_draws,
-            (unsigned long long)p->cam_draws_patched, (unsigned long long)p->texgen_cam, (unsigned long long)p->vertl);
+            (unsigned long long)p->cam_draws_patched, (unsigned long long)p->texgen_cam, (unsigned long long)p->vertl,
+            (unsigned long long)p->cam_proj_lerped, g_proj_on ? "on" : "ALBW_INTERP_PROJ=0",
+            (unsigned long long)p->cam_draws_proj_patched);
     fprintf(fp, "interp-perf: normmtx:");
     for (int i = 0; i < INTERP_NRM_COUNT; i++) fprintf(fp, " %s %llu", NRM_NAME[i], (unsigned long long)p->nrm[i]);
     fprintf(fp, " | patched %llu | unmatched on the main camera %llu | max deviation %.3g\n", (unsigned long long)p->nrm_patched,
@@ -3415,6 +3577,9 @@ void interp_debug_set_perf_alpha(float alpha) {
 unsigned interp_present_take(void) {
     unsigned t = g_present_tex;
     g_present_tex = 0;
+    g_ct_taken = g_ct_pub;   /* ALBW_INTERP_CAMTRACE: the record goes with the picture */
+    g_ct_taken.valid = t && g_ct_pub.valid;
+    g_ct_pub.valid = 0;
     return t;
 }
 static void ip_pend_drop(void) {
@@ -3631,6 +3796,7 @@ static __attribute__((noinline)) void ip_present_replay(float alpha, int counted
         fprintf(stderr, "interp-present: submission %u: snapped at alpha %.3f (%s)\n", (unsigned)id, (double)alpha,
                 interp_admit_name(ad));
     g_present_tex = tex;
+    g_ct_pub = g_ct_last;   /* ALBW_INTERP_CAMTRACE: this replay's camera, published with its output */
 }
 
 /* ALBW_INTERP_PERF_ALPHA, the non-presenting probe: the waiting frame replayed at `alpha` (admitted or snapped) into
@@ -3737,7 +3903,7 @@ __attribute__((noinline)) void interp_producer_end(uint32_t id, const InterpProd
        ALBW_INTERP_HASH files of both number their lines alike. A display kick that was not captured keeps its id: a
        canonical frame in between */
     if (a == INTERP_PROD_ABORT && g_prod.last_id == id) g_prod.last_id = id - 1u;
-    if (a == INTERP_PROD_SEAL && (probe || g_hash_path)) {
+    if (a == INTERP_PROD_SEAL && (probe || g_hash_path || g_ct_path)) {   /* (ALBW_INTERP_CAMTRACE: the shown top) */
         ip_pend_drop();
         g_pend.on = 1;
         g_pend.probe = probe;
@@ -3774,9 +3940,32 @@ void interp_producer_screen(int screen, const void *shown_mem) {
     }
 }
 
+/* interp_producer_present: the canonical top screen of this present, as interp_producer_screen saw it scanned out */
+static void ip_ct_note_canon(void) {
+    if (!g_ct_path) return;
+    if (g_pend.shown[0] != g_pend.top_mem) {
+        ip_ct_rec(&g_ct_canon, g_pend.id, 1.0f, "other-top", NULL, NULL);   /* another frame's top buffer is shown */
+        return;
+    }
+    if (!g_pend.top_scanned) {
+        ip_ct_rec(&g_ct_canon, g_pend.id, 1.0f, "cleared", NULL, NULL);   /* the top screen is cleared */
+        return;
+    }
+    Frame *f = g_curr >= 0 ? &g_fr[g_curr] : NULL;
+    if (!f || f->state != FR_SEALED || !f->eligible || f->submission_id != g_pend.id) {
+        ip_ct_rec(&g_ct_canon, g_pend.id, 1.0f, "nocapture", NULL, NULL);
+        return;
+    }
+    if (!f->scoped) ip_scope_build(f);
+    int32_t m = f->cmain;
+    ip_ct_rec(&g_ct_canon, f->submission_id, 1.0f, m >= 0 ? "current" : "none", m >= 0 ? ip_inst_view(f, m) : NULL,
+              m >= 0 ? ip_inst_proj(f, m) : NULL);
+}
 __attribute__((noinline)) void interp_producer_present(void) {
     g_present_tex = 0;
+    g_ct_pub.valid = 0;
     if (!g_pend.on) return;
+    ip_ct_note_canon();
     if (g_pend.probe) ip_probe_replay();
     if (g_pend.hash) ip_hash_line();
     ip_pend_drop();

@@ -42,6 +42,7 @@
 #include "runtime.h"
 #include "savestate.h"
 #include "ss_convert.h"
+#include "state_dir.h"   /* ss_state_dir_for, mkdirs */
 
 /* the parts (sdk/os.c, sdk/gfx.c, sdk/fs.c, sdk/memory.c, sdk/light.c, render/) */
 int albw_os_ss_park_all(int timeout_ms, char *why, size_t whylen);
@@ -252,17 +253,37 @@ typedef struct {
     uint64_t raw, packed;
 } FileHdr;
 
-static void state_dir(char *out, size_t n) {
-    const char *e = getenv("ALBW_STATE_DIR");
-    if (e && *e) { snprintf(out, n, "%s", e); return; }
-    const char *x = getenv("XDG_DATA_HOME"), *h = getenv("HOME");
-    if (x && *x) snprintf(out, n, "%s/albw-port/states", x);
-    else snprintf(out, n, "%s/.local/share/albw-port/states", h ? h : ".");
+/* the folder of this run's states (state_dir.h: ALBW_STATE_DIR, else states / states-usa by the ROM's region),
+ * named once at the first slot lookup (qol_clean_tmp at the start, then the menu, F6 / F7, ALBW_SS_AT): portable
+ * mode has set XDG_DATA_HOME by then and the ROM is open. savestate.o's statics are not part of a state
+ * (tools/gen_ssmap.py leaves savestate.o out), so a load keeps this run's folder. Named outside do_save's frame
+ * (noinline). NULL (errno ENAMETOOLONG) when the name does not fit: no state is saved or loaded in this run. */
+int albw_rom_usa(void);   /* sdk/fs.c (weak default 0 in platform/platform.c) */
+static char g_state_dir[3800];
+static int g_state_dir_named;   /* 1 named, -1 the name did not fit (kept for the run too) */
+static __attribute__((noinline)) const char *ss_state_dir(void) {
+    if (!g_state_dir_named)
+        g_state_dir_named = ss_state_dir_for(g_state_dir, sizeof g_state_dir, albw_rom_usa()) == 0 ? 1 : -1;
+    if (g_state_dir_named > 0) return g_state_dir;
+    errno = ENAMETOOLONG;
+    return NULL;
 }
-static void slot_path(int slot, char *out, size_t n) {
+/* 0, or -1 with errno (ENAMETOOLONG). noinline: do_save's frame stays as it was */
+static __attribute__((noinline)) int state_dir(char *out, size_t n) {
+    const char *d = ss_state_dir();
+    int k = d ? snprintf(out, n, "%s", d) : -1;
+    if (k >= 0 && (size_t)k < n) return 0;
+    if (n) out[0] = 0;
+    errno = ENAMETOOLONG;
+    return -1;
+}
+static int slot_path(int slot, char *out, size_t n) {
     char d[3800];
-    state_dir(d, sizeof d);
-    snprintf(out, n, "%s/slot%d.state", d, slot + 1);
+    int k = state_dir(d, sizeof d) ? -1 : snprintf(out, n, "%s/slot%d.state", d, slot + 1);
+    if (k >= 0 && (size_t)k < n) return 0;
+    if (n) out[0] = 0;
+    errno = ENAMETOOLONG;
+    return -1;
 }
 /* the bytes are on disk before the rename puts the file in place (a crash then leaves the old state
  * or the new one, never a torn file). noinline: do_save's stack frame stays as it is. 1 = ok */
@@ -297,6 +318,30 @@ static __attribute__((noinline)) FILE *ss_open_tmp(const char *path, char *tmp, 
     errno = EEXIST;
     return NULL;
 }
+static void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/* why a save could not open its file (do_save's first step: name, folder, temp file), said before any temp file
+ * is opened (PR #168 F1, F3). stage 0: the name does not fit, 1: the folder cannot be made, 2: the temp file.
+ * noinline: do_save's stack frame stays as it is */
+static __attribute__((noinline)) void ss_save_failed(int slot, int stage, const char *what) {
+    const char *err = strerror(errno);
+    if (stage == 0)
+        note("Save state %d failed: the save-state folder's name is too long (ALBW_STATE_DIR / XDG_DATA_HOME)", slot + 1);
+    else
+        note("Save state %d failed: cannot %s %s (%s)", slot + 1, stage == 1 ? "make the folder" : "write", what, err);
+}
+/* slot_path out of line, for do_save (its frame stays as it was; the other callers keep theirs) */
+static __attribute__((noinline)) int ss_save_slot_path(int slot, char *out, size_t n) { return slot_path(slot, out, n); }
+/* do_save's first step: names the slot's file, makes its folder and opens the temp file next to it; NULL (having
+ * said why) when one of them fails. always_inline: part of do_save, whose frame stays as it was */
+static inline __attribute__((always_inline)) FILE *ss_save_open(int slot, char *dir, size_t dn, char *path, size_t pn,
+                                                                char *tmp, size_t tn) {
+    FILE *f = NULL;
+    tmp[0] = 0;
+    if (state_dir(dir, dn) || ss_save_slot_path(slot, path, pn)) ss_save_failed(slot, 0, "");
+    else if (mkdirs(dir)) ss_save_failed(slot, 1, dir);
+    else if (!(f = ss_open_tmp(path, tmp, tn))) ss_save_failed(slot, 2, path);
+    return f;
+}
 /* rename tmp -> path and persist the parent directory entry on POSIX (Windows lx_rename uses
  * MOVEFILE_WRITE_THROUGH); unlinks tmp if rename fails. noinline so do_save's stack frame stays
  * unchanged. 1 = ok */
@@ -328,13 +373,6 @@ static __attribute__((noinline)) int ss_commit_tmp(const char *tmp, const char *
     errno = err;
     return 0;
 #endif
-}
-static int mkdirs(const char *p) {
-    char t[4096];
-    snprintf(t, sizeof t, "%s", p);
-    for (char *q = t + 1; *q; q++)
-        if (*q == '/') { *q = 0; mkdir(t, 0755); *q = '/'; }
-    return mkdir(t, 0755) == 0 || errno == EEXIST ? 0 : -1;
 }
 
 /* ------------------------------------------------------------------ state */
@@ -971,12 +1009,10 @@ static __attribute__((noinline)) void do_save(int slot) {
                  &g_plat_frames ? g_plat_frames : 0, b.n, packed};
     memcpy(h.magic, "ALBWSTA1", 8);
     char path[4200], tmp[4300], dir[3800];
-    state_dir(dir, sizeof dir);
-    mkdirs(dir);
-    slot_path(slot, path, sizeof path);
-    FILE *f = ss_open_tmp(path, tmp, sizeof tmp);
-    int ok = f && fwrite(&h, sizeof h, 1, f) == 1 && fwrite(z, 1, packed, f) == packed && ss_file_sync(f);
-    if (f && fclose(f)) ok = 0;
+    FILE *f = ss_save_open(slot, dir, sizeof dir, path, sizeof path, tmp, sizeof tmp);
+    if (!f) { free(z); free(b.p); return; }   /* (ss_save_open said why) */
+    int ok = fwrite(&h, sizeof h, 1, f) == 1 && fwrite(z, 1, packed, f) == packed && ss_file_sync(f);
+    if (fclose(f)) ok = 0;
     if (ok) ok = ss_commit_tmp(tmp, path);
     else unlink(tmp);
     if (ok) {   /* (ok is not live after this branch: do_save's frame stays as it was) */
@@ -1032,7 +1068,7 @@ static void main_restore_tramp(void *p) {
 
 static int read_state(int slot, SsBuf *b, char *why, size_t whylen, int *other_build) {
     char path[4200];
-    slot_path(slot, path, sizeof path);
+    if (slot_path(slot, path, sizeof path)) { snprintf(why, whylen, "the save-state folder's name is too long"); return -1; }
     FILE *f = fopen(path, "rb");
     if (!f) { snprintf(why, whylen, "empty"); return -1; }
     FileHdr h;
@@ -1236,13 +1272,14 @@ void albw_ss_request(int op, int slot) {
              op == SS_SAVE ? "save" : "load", slot + 1, overflowed, SS_MAX_RANGES);
         return;
     }
+    ss_state_dir();   /* named here, before the request runs inside do_save / do_load */
     g_req_slot = slot;
     g_req = op;
 }
 
 int albw_ss_slot_info(int slot, char *buf, size_t n) {
     char path[4200];
-    slot_path(slot, path, sizeof path);
+    if (slot_path(slot, path, sizeof path)) { snprintf(buf, n, "folder name too long"); return 0; }
     FILE *f = fopen(path, "rb");
     FileHdr h;
     if (!f || fread(&h, sizeof h, 1, f) != 1 || memcmp(h.magic, "ALBWSTA1", 8)) {
@@ -1262,10 +1299,7 @@ int albw_ss_slot_info(int slot, char *buf, size_t n) {
 
 int albw_ss_slot_path(int slot, char *buf, size_t n) {
     if (slot < 0 || slot >= SS_SLOTS || !buf || !n) return -1;
-    char d[3800];
-    state_dir(d, sizeof d);
-    int k = snprintf(buf, n, "%s/slot%d.state", d, slot + 1);
-    return k > 0 && (size_t)k < n ? 0 : -1;
+    return slot_path(slot, buf, n);   /* -1: the name does not fit (no cut name) */
 }
 
 const char *albw_ss_note(void) { return g_note; }

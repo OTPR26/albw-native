@@ -133,7 +133,7 @@ cp windows/HOW_TO_PLAY.txt "$OUT/HOW TO PLAY.txt"
 bash packaging/copy_licenses.sh "$OUT/licenses"
 cp packaging/recomplauncher.json "$OUT/recomplauncher.json"   # RecompLauncher: at the top of the zip (issue 20)
 mkdir -p "$OUT/roms"
-printf "Put your decrypted .3ds file (European release) in this folder, then double-click ALBW.exe.\r\n" > "$OUT/roms/PUT YOUR 3DS FILE HERE.txt"
+printf "Put your decrypted .3ds file (European or American release) in this folder, then double-click ALBW.exe.\r\n" > "$OUT/roms/PUT YOUR 3DS FILE HERE.txt"
 rm -f build/ALBW-windows.zip
 (cd "$OUT" && 7z a -tzip -mx=9 "$ROOT/build/ALBW-windows.zip" . >/dev/null 2>&1 || zip -qr "$ROOT/build/ALBW-windows.zip" .)
 echo "== done: $OUT/ and build/ALBW-windows.zip"

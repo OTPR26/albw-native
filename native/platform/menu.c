@@ -1013,9 +1013,12 @@ static MENU_NOINLINE void menu_describe_row(int i, char *lbl, size_t ln, char *v
     case MI_LANG: {
         int lang = menu_language();
         const char *name = language_names[(unsigned)lang < 7 ? lang : 0];
+        char shown[48];   /* German, Italian, Arabic in layout.cfg with the American ROM: the game uses English */
+        int english = (unsigned)lang < 7 && !layout_language_available(lang, albw_rom_usa());
+        snprintf(shown, sizeof shown, "%s%s", name, english ? " (USA ROM: English)" : "");
         spec->armed = g_confirm_mi == MI_LANG;
-        snprintf(lbl, ln, "%s", spec->armed ? name : "Game language");
-        snprintf(val, vn, "%s", name);
+        snprintf(lbl, ln, "%s", spec->armed ? shown : "Game language");
+        snprintf(val, vn, "%s", shown);
         spec->kind = UI_ROW_RESTART_CYCLE;
         spec->has_stepper = 1;
         break;
@@ -1651,7 +1654,7 @@ static MENU_NOINLINE void menu_activate(int i, int dir) {
     case MI_SS_START: g_layout_cfg.ss_start ^= 1; plat_layout_changed(); break;
     case MI_SS_ITEMS: g_layout_cfg.ss_items ^= 1; plat_layout_changed(); break;
     case MI_LANG:
-        menu_preview_language((menu_language() + (dir < 0 ? 6 : 1)) % 7);
+        menu_preview_language(layout_language_next(menu_language(), dir, albw_rom_usa()));   /* USA ROM: no DE / IT / AR */
         break;
     case MI_TOUCH:
         g_layout_cfg.touch_controls = (g_layout_cfg.touch_controls + (dir < 0 ? 2 : 1)) % 3;

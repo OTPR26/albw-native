@@ -63,7 +63,9 @@ const char *albw_exe_path(void) {
  *   a folder named "albw-data" next to the program (next to the AppImage file for the AppImage).
  * Every path in the port comes from XDG_DATA_HOME / XDG_CONFIG_HOME / XDG_STATE_HOME, so setting
  * those three (before anything reads them) moves everything. Runs in main, not game_main: game_main
- * is on the saved stack of every save state and must not change. */
+ * is on the saved stack of every save state and must not change. Cut out by tools/run_host_tests.sh for
+ * native/runtime/test/state_dir_test.c (the block between the markers). */
+/* ALBW_PORTABLE_DIRS_BEGIN */
 static void albw_portable_dirs(void) {
     char base[4096] = "";
     const char *env = getenv("ALBW_DATA_DIR");
@@ -105,6 +107,7 @@ static void albw_portable_dirs(void) {
     }
     fprintf(stderr, "portable: saves, settings and logs in %s\n", base);
 }
+/* ALBW_PORTABLE_DIRS_END */
 
 int main(int argc, char **argv) {
     albw_argv = argv;

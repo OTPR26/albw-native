@@ -50,9 +50,9 @@ Last updated 2026-12-15 (release **v0.6.2**). Details of every fix:
 
 Needs the decrypted European ROM:
 `0487 - Legend of Zelda, The - A Link Between Worlds (Europe) (En,Fr,De,Es,It) Decrypted.3ds`
-(748,580,864 bytes, SHA-1 `4d2da91fa0edef9eef07e471527461396cc3faf2`). USA / Japan: not supported
-(the code is tied to EU addresses; supporting USA would take weeks: a data-address map, the
-differing functions and every address in `native/`).
+(748,580,864 bytes, SHA-1 `4d2da91fa0edef9eef07e471527461396cc3faf2`). The USA
+release (`CTR-P-BZLE`) also works to play: its assets match, so the EU-built game only has to load the
+`US` / `US_<language>` folders (`native/sdk/rom_region.c`). Building needs the EU ROM. Japan: not supported.
 
 ## Platform summary
 

@@ -70,7 +70,8 @@
 #define INTERP_CUT_TURN        0x0040u /* camera forward axes: dot < INTERP_CAM_MIN_FWD_DOT */
 #define INTERP_CUT_PENDING     0x0080u /* caller latch: pending cut (func_00120FBC blend frames == 0) */
 #define INTERP_CUT_NONCONSEC   0x0100u /* caller latch: prev / curr are not consecutive submissions */
-#define INTERP_CUT_PROJ        0x0200u /* ProjMtx ortho <-> persp flip or focal jump > INTERP_MAX_FOCAL_RATIO */
+#define INTERP_CUT_PROJ        0x0200u /* ProjMtx ortho <-> persp flip, w rows differ, focal jump > INTERP_MAX_FOCAL_RATIO
+                                          or a clip axis turned (dot < INTERP_PROJ_MIN_AXIS_DOT) */
 #define INTERP_CUT_ANTIPODAL   0x0400u /* direction vectors near opposite: dot < INTERP_ANTIPODAL_DOT */
 #define INTERP_CUT_SINGULAR    0x0800u /* a parent bone with |det A| < INTERP_MIN_PARENT_DET */
 #define INTERP_CUT_HIERARCHY   0x1000u /* parent index cycle (no topological order) */
@@ -90,6 +91,8 @@ typedef uint32_t InterpResult;
 #define INTERP_CAM_MAX_EYE_DIST   3.5f    /* |E1 - E0| */
 #define INTERP_CAM_MIN_FWD_DOT    0.82f   /* forward(prev) . forward(curr) */
 #define INTERP_MAX_FOCAL_RATIO    1.25f   /* > 25 % focal change */
+#define INTERP_PROJ_MIN_AXIS_DOT  0.9f    /* a ProjMtx clip axis's xy direction, prev . curr (about 25 degrees) */
+#define INTERP_PROJ_W_TOL         1e-4f   /* ProjMtx w rows: the same within this share of their largest entry */
 #define INTERP_RIGID_MAX_DIST     4.0f    /* |T1 - T0| of a WrldMtx / root bone / the virtual root (model
                                             matrix); a child bone's local offset change, measured in world
                                             units through W1[parent] (an SSC child: through the parent's
@@ -146,6 +149,17 @@ InterpResult interp_rigid(const float prev[12], const float curr[12], float alph
 InterpResult interp_view_cut(const float prev[12], const float curr[12], const float *proj0, const float *proj1,
                              InterpResult latch);
 InterpResult interp_view(const float prev[12], const float curr[12], float alpha, float out[12]);
+/* interp_proj: the 4x4 row-major ProjMtx (c86..c89) at alpha: its clip xy rows (0 and 1) entry by entry, its depth
+ * and w rows (2 and 3) the current ones. The game eases a projection's tan_half_fovy and vertical lens shift offset_y
+ * over many ticks (the wall-merge camera, view_projection.c): the xy entries are linear in 1 / tan_half_fovy and
+ * offset_y, and with the same w row (the pair is cut otherwise) the matrix puts every view-space point at the lerp of
+ * its two screen positions, so the picture moves halfway. The depth row stays the current one: the replay keeps the
+ * current frame's fog LUT (built from it) and polygon offset, both read by window depth. Cuts as interp_view_cut's
+ * projection test (an orthographic / perspective flip, w rows that differ, a focal jump > INTERP_MAX_FOCAL_RATIO or
+ * a clip axis turned past INTERP_PROJ_MIN_AXIS_DOT: a reflection or a rotated screen) and non-finite input or result
+ * (out == curr); bit-identical: INTERP_SAME (out == curr); alpha >= 1: curr exactly; alpha <= 0 (NaN as 0): prev's xy
+ * rows, curr's depth and w rows. */
+InterpResult interp_proj(const float prev[16], const float curr[16], float alpha, float out[16]);
 void interp_view_eye(const float v[12], float e[3]);
 void interp_view_motion(const float prev[12], const float curr[12], float *eye_dist, float *fwd_deg);
 

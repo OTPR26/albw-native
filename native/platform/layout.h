@@ -205,6 +205,10 @@ const char *layout_preset_name(int preset);   /* human-readable, e.g. "Side by s
 const char *layout_preset_key(int preset);    /* config-file key, e.g. "side_by_side" */
 const char *layout_cvd_key(int cvd);          /* layout.cfg color_vision: "off" / "protan" / "deutan" / "tritan" */
 int layout_preset_from_key(const char *key);  /* -1 if unknown */
+/* LayoutConfig.language (0 System .. 6 Arabic) with text in the ROM: the American one (usa 1) has no German,
+ * Italian or Arabic. The Esc menu's next choice from `lang` in direction dir (+1 / -1), skipping the rest. */
+int layout_language_available(int lang, int usa);
+int layout_language_next(int lang, int dir, int usa);
 void layout_native_size(int screen, int *w, int *h);
 
 /* Topmost visible screen under window pixel (x, y), or -1. */

@@ -38,14 +38,14 @@ done
 if [[ ! -f "${ALBW_ROM:-}" ]]; then
     pick=""
     if [[ ! -t 0 ]] && command -v zenity >/dev/null; then
-        pick=$(zenity --file-selection --title="Choose your decrypted A Link Between Worlds .3ds (EU)" 2>/dev/null)
+        pick=$(zenity --file-selection --title="Choose your decrypted A Link Between Worlds .3ds (EU or USA)" 2>/dev/null)
     elif [[ ! -t 0 ]] && command -v kdialog >/dev/null; then
         pick=$(kdialog --getopenfilename "$HOME" "*.3ds *.cci" --title "Choose your decrypted .3ds" 2>/dev/null)
     fi
     [[ -n $pick ]] && ALBW_ROM=$pick
 fi
 if [[ ! -f "${ALBW_ROM:-}" ]]; then
-    msg "No game file. Run with --rom /path/to/your/decrypted.3ds (EU release), or set ALBW_ROM."
+    msg "No game file. Run with --rom /path/to/your/decrypted.3ds (EU or USA release), or set ALBW_ROM."
     exit 1
 fi
 mkdir -p "$CFG" && printf '%s\n' "$(readlink -f "$ALBW_ROM")" > "$CFG/rom_path"

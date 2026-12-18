@@ -76,4 +76,4 @@ how, and the BOOT_LOG / PR / issue ref). Current release & issue summary:
 - [ ] Option to hide hearts & energy HUD for OLED displays (issue #65)
 - [ ] Auto-hide mouse cursor when a controller is used (issue #84)
 - [ ] Compressed ROM support (issue #32), cheats menu (issue #28), standalone launcher window (issue #6; portable mode & RecompLauncher supported)
-- [ ] USA ROM: not supported (decompiled code is tied to the European ROM)
+- [x] USA ROM: plays (the European game code reads the USA ROM's US folders; English, French and Spanish text). Building from source still needs the European ROM

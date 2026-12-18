@@ -766,8 +766,13 @@ cross-build save states are best-effort, AGENTS.md section 2.)
      distinct `c86..c92` values of the kept `RPROG_H3D_DEFAULT` draws per colour target, in order of first appearance; a
      paired replay pairs them by ordinal when a target has as many in both frames (another count, or a target new in the
      frame, keeps the current view: E1, E2) and cuts a pair by `interp_view_cut` with both projections (a projection-only cut
-     under a still view included). A paired, uncut view is drawn as `interp_view(prev, curr, alpha)` in `c90..c92`; the
-     projection stays the current one (E3). A cut of the main instance (ordinal 0 of the target with the most H3D draws) leaves
+     under a still view included). A paired, uncut view is drawn as `interp_view(prev, curr, alpha)` in `c90..c92`; its
+     projection, when it changed without a cut (the wall-merge camera eases `tan_half_fovy` and the lens shift `offset_y`),
+     as `interp_proj(prev, curr, alpha)` in `c86..c89` (the clip xy rows interpolated; the depth and w rows stay the
+     current ones, which the replay's fog LUT and polygon offset belong to; a pair with other w rows or a reflected or
+     rotated clip axis is cut), a still view's too, and so do the effects draws matched to the instance (E3, 2026-12-17;
+     `ALBW_INTERP_PROJ=0` keeps the current projection, as before; `ALBW_INTERP_CAMTRACE=<file>` logs each presented
+     picture's main camera, the record travelling with the picture; `ALBW_INTERP_CAMTRACE_MAX=<n>` bounds it). A cut of the main instance (ordinal 0 of the target with the most H3D draws) leaves
      the whole replay canonical (E13); another instance's cut only its own draws (a still view's projection is judged on its
      own). NormMtx takes the interpolated rotation of the camera whose view rotation it is within 1e-4 (its own, else another
      instance's; ambiguous, more than 8 candidates or unmatched: current; E4). Effects draws whose `c86..c92` equal an

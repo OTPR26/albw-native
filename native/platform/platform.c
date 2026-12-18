@@ -19,6 +19,7 @@ __attribute__((weak)) unsigned interp_present_take(void) { return 0; }   /* no r
 __attribute__((weak)) int interp_subframes_enable(int on) { (void)on; return 0; }
 __attribute__((weak)) void interp_subframe_alpha(float a) { (void)a; }
 __attribute__((weak)) void interp_perf_note_present(uint64_t d, uint32_t q, uint32_t m, uint64_t g) { (void)d; (void)q; (void)m; (void)g; }
+__attribute__((weak)) void interp_camtrace_present(int s, uint64_t c, uint64_t r) { (void)s; (void)c; (void)r; }
 /* sdk/gfx.c (ALBW_RENDER_EARLY): no game, no frame interpolation producer */
 __attribute__((weak)) int albw_gfx_render_early_enabled(void) { return 0; }
 __attribute__((weak)) int render_ready(void) { return 0; }
@@ -26,6 +27,8 @@ __attribute__((weak)) int render_get_scale(void) { return 1; }
 __attribute__((weak)) void render_set_scale(int scale) { (void)scale; }
 __attribute__((weak)) void render_set_widescreen(int rows) { (void)rows; }
 __attribute__((weak)) void prof_frame(void) {}
+/* sdk/fs.c: 1 = the American ROM (menu.c's language choice); no game, the European one */
+__attribute__((weak)) int albw_rom_usa(void) { return 0; }
 #include <SDL3/SDL.h>
 #include <stdio.h>
 #include <time.h>
@@ -3700,6 +3703,7 @@ static __attribute__((noinline)) void plat_sub_present(SDL_Window *w) {
     g_sub_a_call = plat_ticks_ns();
     SDL_GL_SwapWindow(w);
     g_sub_a_ret = plat_ticks_ns();
+    interp_camtrace_present(INTERP_CT_SUB, g_sub_a_call, g_sub_a_ret);   /* ALBW_INTERP_CAMTRACE (held, no I/O; no-op without it) */
     pace_hist_add(&g_swapa_hist, g_sub_a_ret - g_sub_a_call);
     pace_hist_add(&g_swapa_win, g_sub_a_ret - g_sub_a_call);
     plat_swap_note(g_sub_a_ret, 0, 0, 0);
@@ -4013,6 +4017,8 @@ void plat_end_frame(void) {
             } else last = plat_window_of(s);
         }
     }
+    /* ALBW_INTERP_CAMTRACE: the canonical swap shows the replay in the top screen's place (the debug present) */
+    int ct_pic = !g_sub_tick && g_present_top ? INTERP_CT_REPLAY : INTERP_CT_CANON;
     g_present_top = 0;   /* this present's composites are done: never shown again (stale) */
     g_comp_sub = 0;
     /* swap + pacing block the calling thread; when that is a game thread (os.c app-core
@@ -4026,6 +4032,8 @@ void plat_end_frame(void) {
         SDL_GL_SwapWindow(last);
         swap_ret = plat_ticks_ns();
         perf_present_end(swap_ret);
+        /* ALBW_INTERP_CAMTRACE (no-op without it): the swap's call is stamped on in-between ticks only (g_sub_b_call) */
+        interp_camtrace_present(ct_pic, g_sub_tick ? g_sub_b_call : 0, swap_ret);
     }
     if (g_want_render_scale && render_ready()) {   /* the start scale, once the renderer is up */
         if (g_want_render_scale != render_get_scale()) plat_apply_render_scale(g_want_render_scale);

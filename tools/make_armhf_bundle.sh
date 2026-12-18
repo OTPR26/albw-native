@@ -50,7 +50,7 @@ while [ $# -gt 0 ]; do
 done
 : "${ALBW_ROM:=$(cat "$CFG/rom_path" 2>/dev/null)}"
 if [ ! -f "${ALBW_ROM:-}" ]; then
-    echo "No game file. Run with --rom /path/to/your/decrypted.3ds (EU release), or set ALBW_ROM." >&2
+    echo "No game file. Run with --rom /path/to/your/decrypted.3ds (EU or USA release), or set ALBW_ROM." >&2
     exit 1
 fi
 mkdir -p "$CFG" && printf '%s\n' "$(readlink -f "$ALBW_ROM")" > "$CFG/rom_path"
