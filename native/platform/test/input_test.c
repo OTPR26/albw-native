@@ -796,6 +796,39 @@ static void test_pad_reset(void) {
     input_shutdown();
 }
 
+/* F8 review F1 (PR #152): an armed menu prompt names the buttons of the controller it was armed with; the menu
+ * disarms it when the active controller changes away from that one (menu_event). A trigger or stick crossing on
+ * another controller makes that one active, as a button does; axis noise below the press threshold does not, so
+ * an idle second controller never disarms a prompt. */
+static void axis_event(SDL_JoystickID id, Uint8 axis, Sint16 v) {
+    SDL_Event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+    ev.gaxis.which = id, ev.gaxis.axis = axis, ev.gaxis.value = v;
+    input_handle_event(&ev);
+}
+static void test_axis_active_switch(void) {
+    static InputConfig cfg;
+    input_defaults(&cfg);
+    CHECK(input_set_config(&cfg) == 0);
+    pad_event(SDL_EVENT_GAMEPAD_ADDED, MOCK_PAD_ID);
+    pad_event(SDL_EVENT_GAMEPAD_ADDED, MOCK_PAD2_ID);
+    pad_event(SDL_EVENT_GAMEPAD_BUTTON_DOWN, MOCK_PAD_ID);
+    CHECK(input_active_pad(NULL, 0) == MOCK_PAD_ID);
+    axis_event(MOCK_PAD2_ID, SDL_GAMEPAD_AXIS_LEFTX, 1200);           /* drift */
+    axis_event(MOCK_PAD2_ID, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 900);    /* a resting trigger */
+    CHECK(input_active_pad(NULL, 0) == MOCK_PAD_ID);
+    axis_event(MOCK_PAD2_ID, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 32767);  /* pulled */
+    CHECK(input_active_pad(NULL, 0) == MOCK_PAD2_ID);
+    axis_event(MOCK_PAD2_ID, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 0);
+    pad_event(SDL_EVENT_GAMEPAD_BUTTON_DOWN, MOCK_PAD_ID);
+    axis_event(MOCK_PAD2_ID, SDL_GAMEPAD_AXIS_LEFTY, -32768);         /* a stick push */
+    CHECK(input_active_pad(NULL, 0) == MOCK_PAD2_ID);
+    pad_event(SDL_EVENT_GAMEPAD_REMOVED, MOCK_PAD_ID);
+    pad_event(SDL_EVENT_GAMEPAD_REMOVED, MOCK_PAD2_ID);
+    input_shutdown();
+}
+
 int main(void) {
     test_boot_held_l3();   /* first: needs the process-start edge state */
     test_defaults_and_migration();
@@ -805,6 +838,7 @@ int main(void) {
     test_menu_legend_labels();
     test_edit_profile();
     test_pad_reset();
+    test_axis_active_switch();
     printf("input: %d checks, %d failed (%d-bit)\n", g_checks, g_fail, (int)(sizeof(void *) * 8));
     return g_fail != 0;
 }

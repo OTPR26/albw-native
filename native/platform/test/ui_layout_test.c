@@ -370,12 +370,44 @@ static void test_layout_ui_config_roundtrip(const char *dir) {
     CHECK(d.menu_centered == 1 && d.fps_mode == LAYOUT_FPS_TITLE && d.ui_scale == LAYOUT_UI_SCALE_MAX);
 }
 
+/* F8 review F2 (PR #152): the armed "Reset controls to default" prompt names its scope (menu.c menu_describe_row,
+ * MI_BIND_RESET). In a 400x240 window the row has about 154 px for the label at 100% UI scale and no detail card,
+ * so "Reset bindings for all controllers?" is cut to "Reset bindings for ..."; menu_draw then shows the whole
+ * label in the footer line, which must hold every one of them at every UI scale. */
+static void test_reset_prompt_scope_fits(void) {
+    static const char *const armed[] = { "Reset keyboard bindings?", "Reset this controller's bindings?",
+                                         "Reset bindings for all controllers?" };
+    static const int sizes[][2] = { { 400, 240 }, { 480, 272 }, { 400, 480 }, { 640, 360 } };
+    static const int scales[] = { 100, 125, LAYOUT_UI_SCALE_MAX };
+    UiRowSpec sp[3] = { { UI_ROW_CYCLE, 1, 0, 0, 0, 1, 0.0f }, { UI_ROW_CONFIRM, 1, 0, 1, 0, 0, 0.0f },
+                        { UI_ROW_ACTION, 1, 0, 0, 0, 0, 0.0f } };
+    static UiWorkspaceLayout wl;
+    int clipped_rows = 0;
+    for (size_t s = 0; s < sizeof sizes / sizeof sizes[0]; s++)
+        for (size_t k = 0; k < sizeof scales / sizeof scales[0]; k++)
+            for (int touch = 0; touch < 2; touch++) {
+                UiMetrics m;
+                ui_compute_metrics(&m, sizes[s][0], sizes[s][1], 1.0f, 1.0f, scales[k], touch, 0, 0, 0, 0, 0);
+                ui_workspace_compute(&wl, &m, sp, 3, 0.0f, 3);
+                float dp = m.scale;
+                float sub_px = fmaxf(12.0f * dp, 12.0f);               /* menu_draw's footer text size */
+                float foot_w = wl.footer.w - 8.0f * dp;                 /* menu_draw's footer legend rect */
+                float row_w = wl.rows[1].label.w - 4.0f * dp;           /* ui_text_clipped_left(lrect, 2 dp, ...) */
+                for (size_t i = 0; i < sizeof armed / sizeof armed[0]; i++) {
+                    CHECK(ui_text_width(armed[i], sub_px) <= foot_w);
+                    clipped_rows += ui_text_width(armed[i], m.body_px) > row_w;
+                }
+            }
+    CHECK(clipped_rows > 0);   /* the case the footer line is for still exists (400x240 at 100%) */
+}
+
 int main(void) {
     char dir[] = "/tmp/albw_ui_layout_test.XXXXXX";
     if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
     test_font_and_typography();
     test_responsive_breakpoints_and_hit();
     test_layout_ui_config_roundtrip(dir);
+    test_reset_prompt_scope_fits();
     char cmd[600];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);
     if (system(cmd)) fprintf(stderr, "warning: could not remove %s\n", dir);
