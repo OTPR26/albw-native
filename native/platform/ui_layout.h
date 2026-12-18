@@ -185,6 +185,9 @@ float ui_font_tab_adv_em(void);
 float ui_text_width(const char *s, float px);
 float ui_text_width_n(const char *s, int max_bytes, float px);
 void ui_text_wrap(const char *s, float px, float max_w, UiWrapLines *out);
+/* One line in max_w: the first of the n strings that fits at px, else the last (the shortest) at the size that
+ * fits it, but not below min_px (there it is still cut). Returns its index; *fit_px: the size to draw it at. */
+int ui_fit_line(const char *const *s, int n, float px, float min_px, float max_w, float *fit_px);
 
 /* Responsive metrics & workspace geometry */
 void ui_compute_metrics(UiMetrics *m, int fb_w, int fb_h,

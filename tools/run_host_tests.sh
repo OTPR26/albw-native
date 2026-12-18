@@ -863,12 +863,17 @@ EOF
             { echo "menu.c: MI_BIND_RESET must arm / apply input_pad_reset_* and disarm on its controller's removal" >&2; return 1; }
         # PR #152 F8 review (Astra): a stick / trigger of another controller that makes it the active one disarms
         # (the legend and Target device would describe it: F1); the search's Name Entry, where a removal does not
-        # reach menu_event, disarms first (F3); an armed reset whose row clips its label shows it in the footer (F2)
-        grep -q 'e->type == SDL_EVENT_GAMEPAD_AXIS_MOTION && g_confirm_mi >= 0 && input_active_pad(NULL, 0) != g_confirm_pad' \
-                native/platform/menu.c &&
+        # reach menu_event, disarms first (F3); an armed reset whose row clips its label shows it in the footer (F2).
+        # Round 2: only an axis event that changed the active controller counts (input_active_pad_left, R2-F2), and the
+        # footer fits the line to its width, the scope first (ui_fit_line, R2-F1): input_test and ui_layout_test cover the two helpers
+        grep -q 'uint32_t active_before = input_active_pad(NULL, 0);' native/platform/menu.c &&
+            grep -q 'input_active_pad_left(g_confirm_pad, active_before, input_active_pad(NULL, 0))' native/platform/menu.c &&
             awk '/^static MENU_NOINLINE void menu_search_pad\(void\) \{/,/plat_text_entry\(/' native/platform/menu.c |
                 grep -q 'menu_disarm_confirm();' &&
-            grep -q 'g_confirm_mi == MI_BIND_RESET && reset_clipped' native/platform/menu.c ||
+            grep -q 'g_confirm_mi == MI_BIND_RESET && reset_clipped' native/platform/menu.c &&
+            grep -q 'ui_fit_line(fit, 2, sub_px, 12.0f, lr.w, &fpx)' native/platform/menu.c &&
+            grep -q '"Reset (keyboard)?"' native/platform/menu.c && grep -q '"Reset (this controller)?"' native/platform/menu.c &&
+            grep -q '"Reset (all controllers)?"' native/platform/menu.c ||
             { echo "menu.c: an armed prompt must disarm on another controller's axis and before the search's Name Entry," \
                    "and a clipped reset prompt must show its scope in the footer" >&2; return 1; }
         if [[ "${SDL_CFLAGS[0]:-}" != -I"$TMP/sdl_stub" ]]; then

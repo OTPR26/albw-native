@@ -198,6 +198,9 @@ void input_menu_labels(uint32_t id, InputMenuLabels *out);
 uint32_t input_active_pad(char *name, size_t size);
 /* the active controller's GUID (its [gamepad <GUID>] key) into guid; 0, or -1 (guid "") with none */
 int input_active_pad_guid(char *guid, size_t size);
+/* PR #152 F8 review: whether an event that changed the active controller from `before` to `after` (input_active_pad
+ * before and after it) moves an armed menu prompt off `armed`, the controller active when it was armed (0: none) */
+int input_active_pad_left(uint32_t armed, uint32_t before, uint32_t after);
 /* the profile a menu edit of `field` (an InAction's binding, or IN_EDIT_LAYOUT) changes for the controller
  * with this GUID: its override when that sets the field (*is_override = 1), else the [gamepad] defaults
  * (inherited fields; NULL / "" GUID: the defaults). A pointer into c. */

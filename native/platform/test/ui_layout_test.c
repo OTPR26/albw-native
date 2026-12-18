@@ -373,32 +373,65 @@ static void test_layout_ui_config_roundtrip(const char *dir) {
 /* F8 review F2 (PR #152): the armed "Reset controls to default" prompt names its scope (menu.c menu_describe_row,
  * MI_BIND_RESET). In a 400x240 window the row has about 154 px for the label at 100% UI scale and no detail card,
  * so "Reset bindings for all controllers?" is cut to "Reset bindings for ..."; menu_draw then shows the whole
- * label in the footer line, which must hold every one of them at every UI scale. */
+ * label in the footer line, which must hold every one of them at every UI scale. Round 2 (R2-F1): at a higher
+ * scale the footer cannot hold it either, so menu_draw fits the line (ui_fit_line): the whole label, else the
+ * scope-first short one ("Reset (all controllers)?"), at a smaller size if need be. The scope must show in full. */
 static void test_reset_prompt_scope_fits(void) {
     static const char *const armed[] = { "Reset keyboard bindings?", "Reset this controller's bindings?",
                                          "Reset bindings for all controllers?" };
+    static const char *const brief[] = { "Reset (keyboard)?", "Reset (this controller)?", "Reset (all controllers)?" };
+    static const char *const scope[] = { "keyboard", "this controller", "all controllers" };
     static const int sizes[][2] = { { 400, 240 }, { 480, 272 }, { 400, 480 }, { 640, 360 } };
     static const int scales[] = { 100, 125, LAYOUT_UI_SCALE_MAX };
+    /* round 2 (R2-F1): pixel density and display scale above 1 (a 400x480 framebuffer at 2x density and 150% UI
+     * scale is scale 3: a 316 px footer for 36 px text) */
+    static const float dens[][2] = { { 1.0f, 1.0f }, { 1.5f, 1.0f }, { 2.0f, 1.0f }, { 1.0f, 2.0f }, { 2.0f, 2.0f },
+                                     { 3.0f, 1.0f }, { 4.0f, 1.0f } };
     UiRowSpec sp[3] = { { UI_ROW_CYCLE, 1, 0, 0, 0, 1, 0.0f }, { UI_ROW_CONFIRM, 1, 0, 1, 0, 0, 0.0f },
                         { UI_ROW_ACTION, 1, 0, 0, 0, 0, 0.0f } };
     static UiWorkspaceLayout wl;
-    int clipped_rows = 0;
+    int clipped_rows = 0, brief_lines = 0, smaller_lines = 0;
     for (size_t s = 0; s < sizeof sizes / sizeof sizes[0]; s++)
         for (size_t k = 0; k < sizeof scales / sizeof scales[0]; k++)
+            for (size_t d = 0; d < sizeof dens / sizeof dens[0]; d++)
             for (int touch = 0; touch < 2; touch++) {
                 UiMetrics m;
-                ui_compute_metrics(&m, sizes[s][0], sizes[s][1], 1.0f, 1.0f, scales[k], touch, 0, 0, 0, 0, 0);
+                ui_compute_metrics(&m, sizes[s][0], sizes[s][1], dens[d][0], dens[d][1], scales[k], touch, 0, 0, 0, 0, 0);
                 ui_workspace_compute(&wl, &m, sp, 3, 0.0f, 3);
                 float dp = m.scale;
                 float sub_px = fmaxf(12.0f * dp, 12.0f);               /* menu_draw's footer text size */
                 float foot_w = wl.footer.w - 8.0f * dp;                 /* menu_draw's footer legend rect */
                 float row_w = wl.rows[1].label.w - 4.0f * dp;           /* ui_text_clipped_left(lrect, 2 dp, ...) */
                 for (size_t i = 0; i < sizeof armed / sizeof armed[0]; i++) {
-                    CHECK(ui_text_width(armed[i], sub_px) <= foot_w);
+                    const char *const fit[2] = { armed[i], brief[i] };   /* menu_draw's MI_BIND_RESET footer */
+                    float fpx = 0.0f;
+                    int c = ui_fit_line(fit, 2, sub_px, 12.0f, foot_w, &fpx);
+                    CHECK(c == 0 || c == 1);
+                    CHECK(ui_text_width(fit[c], fpx) <= foot_w);     /* drawn whole, not cut */
+                    CHECK(strstr(fit[c], scope[i]) != NULL);
+                    CHECK(fpx >= 12.0f && fpx <= sub_px);
+                    CHECK(c == 1 || fpx == sub_px);                     /* the whole label is never shrunk */
+                    if (dens[d][0] == 1.0f && dens[d][1] == 1.0f)
+                        CHECK(c == 0 && fpx == sub_px);                 /* round 1: the whole label, full size */
+                    brief_lines += c == 1;
+                    smaller_lines += fpx < sub_px;
                     clipped_rows += ui_text_width(armed[i], m.body_px) > row_w;
                 }
             }
     CHECK(clipped_rows > 0);   /* the case the footer line is for still exists (400x240 at 100%) */
+    CHECK(brief_lines > 0 && smaller_lines > 0);   /* and the ones the short line and the smaller size are for */
+    /* the reviewer's case: 400x480 at 2x density, 150% UI scale: a 316 px footer, 36 px text */
+    UiMetrics m;
+    ui_compute_metrics(&m, 400, 480, 2.0f, 1.0f, LAYOUT_UI_SCALE_MAX, 0, 0, 0, 0, 0, 0);
+    ui_workspace_compute(&wl, &m, sp, 3, 0.0f, 3);
+    const char *const all[2] = { armed[2], brief[2] };
+    float fpx = 0.0f, foot_w = wl.footer.w - 8.0f * m.scale;
+    CHECK(m.scale == 3.0f && ui_text_width(armed[2], 36.0f) > foot_w);
+    CHECK(ui_fit_line(all, 2, 36.0f, 12.0f, foot_w, &fpx) == 1 && fpx < 36.0f && fpx >= 24.0f);
+    CHECK(ui_text_width(brief[2], fpx) <= foot_w);
+    /* a line that fits keeps its size; one that cannot fit even at min_px stops there */
+    CHECK(ui_fit_line(all, 2, 12.0f, 10.0f, 1000.0f, &fpx) == 0 && fpx == 12.0f);
+    CHECK(ui_fit_line(all, 2, 36.0f, 12.0f, 20.0f, &fpx) == 1 && fpx == 12.0f);
 }
 
 int main(void) {

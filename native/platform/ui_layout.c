@@ -203,6 +203,17 @@ float ui_text_width(const char *s, float px) {
     return ui_text_width_n(s, -1, px);
 }
 
+UI_NOINLINE int ui_fit_line(const char *const *s, int n, float px, float min_px, float max_w, float *fit_px) {
+    *fit_px = px;
+    if (n <= 0) return 0;
+    for (int i = 0; i < n - 1; i++)
+        if (ui_text_width(s[i], px) <= max_w) return i;
+    float w = ui_text_width(s[n - 1], px);
+    if (w > max_w && w > 0.0f)   /* width scales with the size: just under it, for float rounding */
+        *fit_px = ui_maxf(px * (max_w / w) * 0.995f, ui_minf(min_px, px));
+    return n - 1;
+}
+
 UI_NOINLINE void ui_text_wrap(const char *s, float px, float max_w, UiWrapLines *out) {
     memset(out, 0, sizeof(*out));
     if (!s || !*s || px <= 0.0f) return;

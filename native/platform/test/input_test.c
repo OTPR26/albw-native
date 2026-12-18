@@ -829,6 +829,45 @@ static void test_axis_active_switch(void) {
     input_shutdown();
 }
 
+/* F8 round-2 review R2-F2 (PR #152): menu_event disarms an armed prompt when an axis event moves the active
+ * controller off the one it was armed with (input_active_pad_left, given the active id before and after the
+ * event). Armed with no controller (0), then the first controller connects and becomes active (in_pad_open):
+ * its drift switches nothing, so it must not disarm; a crossing on a second controller does. */
+static uint32_t axis_left(uint32_t armed, SDL_JoystickID id, Uint8 axis, Sint16 v) {
+    uint32_t before = input_active_pad(NULL, 0);
+    axis_event(id, axis, v);
+    return (uint32_t)input_active_pad_left(armed, before, input_active_pad(NULL, 0));
+}
+static void test_armed_pad_hotplug(void) {
+    static InputConfig cfg;
+    input_defaults(&cfg);
+    CHECK(input_set_config(&cfg) == 0);
+    uint32_t armed = input_active_pad(NULL, 0);                        /* armed with no controller */
+    CHECK(armed == 0);
+    pad_event(SDL_EVENT_GAMEPAD_ADDED, MOCK_PAD_ID);
+    CHECK(input_active_pad(NULL, 0) == MOCK_PAD_ID);                   /* the first one becomes active */
+    CHECK(!axis_left(armed, MOCK_PAD_ID, SDL_GAMEPAD_AXIS_LEFTX, 1200));        /* its drift */
+    CHECK(!axis_left(armed, MOCK_PAD_ID, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 900)); /* a resting trigger */
+    CHECK(!axis_left(armed, MOCK_PAD_ID, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 32767)); /* it is already active */
+    axis_event(MOCK_PAD_ID, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 0);
+    pad_event(SDL_EVENT_GAMEPAD_ADDED, MOCK_PAD2_ID);
+    CHECK(input_active_pad(NULL, 0) == MOCK_PAD_ID);                   /* a second one does not */
+    CHECK(!axis_left(armed, MOCK_PAD2_ID, SDL_GAMEPAD_AXIS_LEFTX, 1200));
+    CHECK(axis_left(armed, MOCK_PAD2_ID, SDL_GAMEPAD_AXIS_LEFTY, -32768));      /* switched to pad 2 */
+    axis_event(MOCK_PAD2_ID, SDL_GAMEPAD_AXIS_LEFTY, 0);
+    /* armed with pad 1 active: pad 2 taking over disarms, pad 1 taking it back does not count as leaving */
+    pad_event(SDL_EVENT_GAMEPAD_BUTTON_DOWN, MOCK_PAD_ID);
+    armed = input_active_pad(NULL, 0);
+    CHECK(armed == MOCK_PAD_ID);
+    CHECK(!axis_left(armed, MOCK_PAD2_ID, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 900));
+    CHECK(axis_left(armed, MOCK_PAD2_ID, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 32767));
+    axis_event(MOCK_PAD2_ID, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 0);
+    CHECK(!axis_left(armed, MOCK_PAD_ID, SDL_GAMEPAD_AXIS_LEFTY, -32768));
+    pad_event(SDL_EVENT_GAMEPAD_REMOVED, MOCK_PAD_ID);
+    pad_event(SDL_EVENT_GAMEPAD_REMOVED, MOCK_PAD2_ID);
+    input_shutdown();
+}
+
 int main(void) {
     test_boot_held_l3();   /* first: needs the process-start edge state */
     test_defaults_and_migration();
@@ -839,6 +878,7 @@ int main(void) {
     test_edit_profile();
     test_pad_reset();
     test_axis_active_switch();
+    test_armed_pad_hotplug();
     printf("input: %d checks, %d failed (%d-bit)\n", g_checks, g_fail, (int)(sizeof(void *) * 8));
     return g_fail != 0;
 }

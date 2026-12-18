@@ -2240,12 +2240,16 @@ static MENU_NOINLINE void menu_event(const SDL_Event *e) {
         return;
     }
     /* Keep the active controller and axis threshold state current during navigation. */
+    uint32_t active_before = input_active_pad(NULL, 0);
     if (e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e->type == SDL_EVENT_GAMEPAD_AXIS_MOTION)
         input_handle_event(e);
     /* A stick or trigger crossing on another controller makes that one active: the prompt's legend and the Target
      * device row would then describe it while the prompt still belongs to the controller it was armed with, so it
-     * disarms, as for another controller's button above (drift below the press threshold changes nothing) */
-    if (e->type == SDL_EVENT_GAMEPAD_AXIS_MOTION && g_confirm_mi >= 0 && input_active_pad(NULL, 0) != g_confirm_pad)
+     * disarms, as for another controller's button above. Only this event's switch counts: drift below the press
+     * threshold changes nothing, and a prompt armed with no controller stays armed when the first one connects and
+     * becomes active (F8 round 2) */
+    if (e->type == SDL_EVENT_GAMEPAD_AXIS_MOTION && g_confirm_mi >= 0 &&
+        input_active_pad_left(g_confirm_pad, active_before, input_active_pad(NULL, 0)))
         menu_disarm_confirm();
     int items[UI_MAX_VISIBLE_ROWS];
     int n = menu_collect_items(g_menu_cur, items, UI_MAX_VISIBLE_ROWS);
@@ -2845,7 +2849,14 @@ static MENU_NOINLINE void menu_draw(int ww, int wh) {
                 g_input_hint_kind == 1 ? menu_pad_legend(padleg, sizeof padleg, LEG_LANG) :
                                          "Unsaved progress will be lost!   Enter Restart   Esc Cancel");
         } else if (g_confirm_mi == MI_BIND_RESET && reset_clipped) {
-            ui_text_clipped_left(lr, 0.0f, sub_px, UI_COL_GOLD, reset_clipped);
+            /* the whole label, else (a high pixel density or UI scale: F8 round 2) its scope first, smaller if need
+             * be: the scope must not be cut ("Reset bindings f...") */
+            const char *const fit[2] = { reset_clipped, !g_bind_reset_pad ? "Reset (keyboard)?"
+                                                      : g_bind_reset.own ? "Reset (this controller)?"
+                                                      : "Reset (all controllers)?" };
+            float fpx = sub_px;
+            int k = ui_fit_line(fit, 2, sub_px, 12.0f, lr.w, &fpx);
+            ui_text_clipped_left(lr, 0.0f, fpx, UI_COL_GOLD, fit[k]);
         } else if (g_menu_wl.detail_card.w <= 0.0f && g_menu_note_live[0]) {
             ui_text_clipped_left(lr, 0.0f, sub_px, UI_COL_GOLD, g_menu_note_live);
         } else {

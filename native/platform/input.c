@@ -714,6 +714,10 @@ int input_active_pad_guid(char *guid, size_t size) {
     return p ? 0 : -1;
 }
 
+int input_active_pad_left(uint32_t armed, uint32_t before, uint32_t after) {
+    return after != before && after != armed;   /* a hot-plug made the first controller active: not a switch */
+}
+
 int input_pad_count(void) {
     pthread_mutex_lock(&in_mu);
     int n = in_npads;
