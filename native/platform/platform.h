@@ -46,6 +46,8 @@ int plat_init(const char *title, const PlatConfig *cfg);
 void plat_shutdown(void);
 /* No player forbids borrowing a freeze, but a demo may still own a touch page. */
 enum { MENU_FIELD, MENU_BLOCKED, MENU_NO_PLAYER, MENU_TITLE };
+/* the page of the paused bottom menu (sdk/menu_control.c albw_menu_page) */
+enum { ALBW_PAGE_NONE, ALBW_PAGE_MAP, ALBW_PAGE_ITEMS, ALBW_PAGE_GEAR };
 int albw_menu_context(int no_player);
 int plat_poll(void);                        /* process events; 0 = quit requested */
 const PlatInput *plat_input(void);

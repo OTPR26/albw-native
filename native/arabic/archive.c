@@ -2,6 +2,7 @@
  * to decompressed data. Keep the original container type for the game loader. */
 #include "archive.h"
 #include "../assets/yaz0.h"
+#include "../sdk/region_sarc.h"   /* yaz0_encode */
 #include <stdlib.h>
 #include <string.h>
 #include <zlib.h>
@@ -48,7 +49,7 @@ static uint32_t checksum(const uint8_t *p, size_t n) {
 
 /* Yaz0 permits distances 1..4096 and lengths 3..273. Keep a short
  * hash chain in a sliding window so even large boot archives stay cheap. */
-static uint8_t *encode(const uint8_t *p, uint32_t n, size_t *size) {
+uint8_t *yaz0_encode(const uint8_t *p, uint32_t n, size_t *size) {
     uint32_t *head = calloc(65536 + 4096, sizeof *head);
     uint8_t *out = malloc(16 + n + (n + 7) / 8);
     if (!head || !out) { free(head); free(out); return NULL; }
@@ -134,7 +135,7 @@ uint8_t *arabic_archive(const char *path, const uint8_t *src, size_t *size) {
         used += len;
     }
     if (used != r->output) goto done;
-    if (packed) result = encode(dst, used, size);
+    if (packed) result = yaz0_encode(dst, used, size);
     else { result = dst; dst = NULL; *size = used; }
 done:
     free(raw);

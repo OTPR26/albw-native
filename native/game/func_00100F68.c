@@ -111,6 +111,7 @@ void func_00100F68(void)
    * before HeapMgr takes it. The stock commitment is 0x3860000. */
   cfg_language();
   if (albw_arabic) iVar2 += 0x80000;
+  if (albw_files_lang == FILES_LANG_CHINESE) iVar2 += 0xA0000;   /* its font is 398728 bytes larger */
   func_00102304((iVar2 - (int)uVar12) - 0x60000U & 0xfffff000);
   func_00103210(local_30);
   local_30[0] = func_001022F4();

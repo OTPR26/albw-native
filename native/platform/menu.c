@@ -764,7 +764,7 @@ static MENU_NOINLINE int menu_item_modified(int i, char *def_buf, size_t def_n) 
 /* Keep the preview out of every unrelated layout save. Only MI_LANG being
  * armed makes pending_language live. Moving away or cancelling discards it. */
 static const char *const language_names[] = {
-    "System", "English", "French", "German", "Italian", "Spanish", "Arabic"
+    "System", "English", "French", "German", "Italian", "Spanish", "Arabic", "Portuguese", "Chinese"
 };
 static int pending_language;
 
@@ -865,7 +865,10 @@ static MENU_NOINLINE const char *menu_help(int i) {
     case MI_SS_LOAD: return "Restore the saved snapshot from the active slot (shortcut F7).";
     case MI_SET_SEL: return "Select a speedrun or practice save-set folder from save-sets/.";
     case MI_SET_LOAD: return "Back up current save files, apply the selected save set, and restart.";
-    case MI_LANG: return "Use < and > to choose a language. Restart to apply. Unsaved progress will be lost.";
+    case MI_LANG:
+        if (menu_language() == 7) return "Needs the translation files in the portuguese folder (see README). Restart to apply.";
+        if (menu_language() == 8) return "Needs the translation files in the chinese folder (see README). Restart to apply.";
+        return "Use < and > to choose a language. Restart to apply. Unsaved progress will be lost.";
     case MI_CONTROLS: return "Reload input.cfg from disk after manual edits.";
     case MI_RESET: return "Restart the game cleanly from boot. Unsaved game progress is lost.";
     case MI_QUIT: return "Close the application safely.";
@@ -1021,9 +1024,9 @@ static MENU_NOINLINE void menu_describe_row(int i, char *lbl, size_t ln, char *v
         break;
     case MI_LANG: {
         int lang = menu_language();
-        const char *name = language_names[(unsigned)lang < 7 ? lang : 0];
+        const char *name = language_names[(unsigned)lang < 9 ? lang : 0];
         char shown[48];   /* German, Italian, Arabic in layout.cfg with the American ROM: the game uses English */
-        int english = (unsigned)lang < 7 && !layout_language_available(lang, albw_rom_usa());
+        int english = (unsigned)lang < 9 && !layout_language_available(lang, albw_rom_usa());
         snprintf(shown, sizeof shown, "%s%s", name, english ? " (USA ROM: English)" : "");
         spec->armed = g_confirm_mi == MI_LANG;
         snprintf(lbl, ln, "%s", spec->armed ? shown : "Game language");

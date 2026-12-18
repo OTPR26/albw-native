@@ -28,7 +28,7 @@
  *   menu_style bar            Esc menu: bar (across the top) or centered (a panel in the middle)
  *   snap 1                    custom editor: snap to window edges/centre, the other screen, integer sizes
  *   custom_front bottom       screen drawn last (on top) where custom rectangles overlap
- *   language system           system | en | fr | de | it | es | ar (read at start-up)
+ *   language system           system | en | fr | de | it | es | ar | pt | zh (read at start-up)
  *   widescreen 0              1 = 16:9 top screen: the game draws a wider view (F10)
  *   touch_controls on         Android on-screen controls: on | off | auto (hidden while a controller is
  *                             connected). ALBW_VPAD=0 hides them whatever this says. Esc > Screens
@@ -143,7 +143,7 @@ typedef struct {
     LayoutWindowGeom window[2];  /* separate windows, per screen; single_screen: [top] (layout_window_geom_tracked) */
     int single_screen;       /* 1 = one screen at a time (overrides preset / swap / custom) */
     int widescreen;          /* 1 = 16:9 top screen (wider view, not stretched) */
-    int language;            /* game language: 0 = the computer's, 1 English, 2 French, 3 German, 4 Italian, 5 Spanish, 6 Arabic (read at start-up) */
+    int language;            /* game language: 0 = the computer's, 1 English, 2 French, 3 German, 4 Italian, 5 Spanish, 6 Arabic, 7 Portuguese, 8 Chinese (read at start-up) */
     int show_bottom;         /* single_screen: the bottom screen is up (runtime only, not saved) */
     int brightness, contrast; /* picture, percent: LAYOUT_PIC_MIN .. LAYOUT_PIC_MAX, 100 = unchanged */
     int zoom;                /* top screen view, percent: LAYOUT_ZOOM_MIN (the game's own) .. LAYOUT_ZOOM_MAX */
@@ -205,8 +205,8 @@ const char *layout_preset_name(int preset);   /* human-readable, e.g. "Side by s
 const char *layout_preset_key(int preset);    /* config-file key, e.g. "side_by_side" */
 const char *layout_cvd_key(int cvd);          /* layout.cfg color_vision: "off" / "protan" / "deutan" / "tritan" */
 int layout_preset_from_key(const char *key);  /* -1 if unknown */
-/* LayoutConfig.language (0 System .. 6 Arabic) with text in the ROM: the American one (usa 1) has no German,
- * Italian or Arabic. The Esc menu's next choice from `lang` in direction dir (+1 / -1), skipping the rest. */
+/* LayoutConfig.language (0 System .. 8 Chinese) that works with the ROM: the American one (usa 1) has no German,
+ * Italian or Arabic; Portuguese and Chinese are the player's files, for either. The Esc menu's next choice from `lang` in direction dir (+1 / -1), skipping the rest. */
 int layout_language_available(int lang, int usa);
 int layout_language_next(int lang, int dir, int usa);
 void layout_native_size(int screen, int *w, int *h);

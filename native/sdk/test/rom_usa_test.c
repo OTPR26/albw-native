@@ -14,7 +14,8 @@
 #include "../../runtime/runtime.h"
 #include "../rom_region.c"
 
-int albw_arabic;
+int albw_arabic, albw_files_lang;
+uint8_t *region_archive(const uint8_t *f, size_t n, const uint8_t *r, size_t m, size_t *o) { (void)f; (void)n; (void)r; (void)m; (void)o; return NULL; }
 static int arabic_chosen;                 /* layout.cfg `language ar`: what services.c's cfg_language sets */
 int cfg_language(void) { albw_arabic |= arabic_chosen; return 1; }
 size_t arabic_archive_count(void) { return 0; }
@@ -88,13 +89,23 @@ static void usa(void) {
     folders(2, "US", "US_English", 1);   /* German, Italian: not in this ROM */
     folders(5, "US", "US_English", 1);
     states("FRAU", (const char *const[]){"FRA1", "FRAA", NULL}, "European");
+    states("FRAU", (const char *const[]){"FRPT", NULL}, "Portuguese on");
+    albw_files_lang = 1;                 /* mounted */
+    states("FRPT", (const char *const[]){"FRAU", NULL}, "Portuguese off");
+    states("FRPT", (const char *const[]){"FRCU", NULL}, "Chinese on");
+    states("FRPT", (const char *const[]){"FRA1", "FRAA", "FRPE", "FRCE", NULL}, "European");
 }
 static void eur(void) {
     assert(albw_rom_usa() == 0);
     folders(2, "EU", "EU_German", 2);
     folders(1, "EU", "EU_English", 1);
-    states("FRA1", (const char *const[]){"FRAU", NULL}, "American");
+    states("FRA1", (const char *const[]){"FRAU", "FRPT", "FRCU", NULL}, "American");
+    states("FRA1", (const char *const[]){"FRCE", NULL}, "Chinese on");
+    albw_files_lang = 2;
+    states("FRCE", (const char *const[]){"FRA1", NULL}, "Chinese off");
 }
+/* Portuguese chosen without its files: back to English */
+static void no_files(void) { albw_files_lang = 1; albw_rom_usa(); assert(!albw_files_lang); }
 static void rejected(void) { albw_rom_usa(); }
 /* Arabic chosen with the American ROM: its archives are the European ones, so English, said plainly, and no
  * attempt to build the Arabic overlay from US_ files (which ends in "missing translation inputs") */
@@ -158,6 +169,8 @@ int main(int argc, char **argv) {
     run(argv[1], "CTR-P-BZLE", usa, 0);
     run(argv[1], "CTR-P-BZLE", usa_arabic, 0);
     run(argv[1], "CTR-P-BZLP", eur, 0);
+    run(argv[1], "CTR-P-BZLE", no_files, 0);
+    run(argv[1], "CTR-P-BZLP", no_files, 0);
     run(argv[1], "CTR-P-BZLJ", rejected, 3);
     run(argv[1], "CTR-P-AAAE", rejected, 3);
     run(argv[1], "CTR-P-BZLK", rejected, 3);      /* only the European and American releases: Korean, */

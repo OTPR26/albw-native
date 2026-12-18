@@ -8,12 +8,15 @@
 
 #define BYTE(p,o) (*(uint8_t *)(uintptr_t)((p) + (o)))
 #define WORD(p,o) (*(uint32_t *)(uintptr_t)((p) + (o)))
+#define FLOAT(p,o) (*(float *)(uintptr_t)((p) + (o)))
 #define TRACE(...) do { if (getenv("ALBW_SEL_TRACE")) fprintf(stderr, "control: " __VA_ARGS__); } while (0)
 
 extern uint32_t data_007142C8[], data_00712468[], data_0070B728[], data_00712450[];
 extern void func_0014AE1C(uint32_t, int);
 extern int func_00520B48(uint32_t);
 extern void func_0051A960(uint32_t, uint32_t);
+extern uint32_t func_005229AC(uint32_t, uint32_t *);   /* a layout's pane by name */
+extern uint32_t *DAT_004501dc;                         /* the cursor's frame pane */
 extern void func_00519098(uint32_t);
 extern void func_00518F7C(uint32_t);
 extern void func_00463E98(uint32_t, int, int, int);
@@ -34,9 +37,9 @@ static struct {
     AlbwMove last;
     int calibrated;
     _Alignas(4) int16_t clamp[18];
-    /* Start opens Items (albw_menu_start) */
-    int items;                /* waiting for the game to open the page */
-    uint32_t items_read;      /* albw_input_reads when Start asked for it */
+    /* Start, L and R: the page to open next (ask_page) */
+    int want;                 /* page + 1, 0 = none */
+    uint32_t want_read;       /* albw_input_reads when it was asked for */
     uint32_t keys, eaten;     /* Start / Select as last held; presses the game must not see */
 } menu;
 
@@ -92,6 +95,39 @@ static void release_map(uint32_t ui)
 
 static const int tabs[] = {0x120, 0x130, 0x140, 0x144};
 
+/* The tab of the page asked for, once the map is the current page. Else 0. */
+static uint32_t wanted_tab(uint32_t root)
+{
+    if (menu.root != root || menu.child || BYTE(root, 0x78) != MAP) return 0;
+    if (menu.want == ITEMS + 1) return WORD(root, 0x140);
+    if (menu.want == GEAR + 1) return WORD(root, 0x130);
+    return 0;
+}
+
+enum {
+    MAP_SETTLE = 15,   /* reads before the map is paused again: its tabs and markers appear first */
+    PAGE_WAIT = 45     /* reads to wait for a page */
+};
+
+static void ask_page(uint32_t root, int page)
+{
+    menu.root = root;
+    menu.want = page + 1;
+    menu.want_read = albw_input_reads;
+    TRACE("ask for page %d\n", page);
+}
+
+/* L and R turn the pages: Items, Map, Gear and round again. */
+static int next_page(int page, uint32_t pressed)
+{
+    static const int order[] = {ITEMS, MAP, GEAR};
+    int step = (pressed & KEY_R) ? 1 : (pressed & KEY_L) ? 2 : 0;
+    if (!step) return -1;
+    for (int i = 0; i < 3; ++i)
+        if (order[i] == page) return order[(i + step) % 3];
+    return -1;
+}
+
 /* Gear's 005190C8 rejects even our freeze. Drop it before the original
  * tab decision, including decisions made with a mouse. The original entry
  * functions 0043D78C / 0043CFFC then own their own freeze and flag. */
@@ -107,9 +143,9 @@ uint32_t func_002BEEA8(uint32_t root, uint32_t b, uint32_t c, uint32_t d)
             }
         }
     }
-    /* Start asked for Items: the same decision as a tap on the tab, so the
-     * game's own checks, freeze and opening animation apply. */
-    uint32_t tab = menu.items && menu.root == root && BYTE(root, 0x78) == MAP ? WORD(root, 0x140) : 0;
+    /* A page asked for: act as if its tab was tapped, so the game's own checks,
+     * pause and opening animation apply. */
+    uint32_t tab = wanted_tab(root);
     if (!tab || BYTE(tab, 0x5f)) return func_002BEEA8__decomp(root, b, c, d);
     BYTE(tab, 0x5f) = 1;
     uint32_t result = func_002BEEA8__decomp(root, b, c, d);
@@ -177,6 +213,48 @@ static int move_focus(const AlbwHit *h, int n, int at, uint32_t page, uint32_t t
     return at;
 }
 
+/* Put the game's cursor around a button of any size.
+ * The game (00450180) uses the pane's own width, height and origin. That is wrong for a scaled pane, one
+ * placed by its corner, or one partly off the screen. So use the rectangle seen on the screen (AlbwHit). */
+enum {
+    CURSOR_INSET = 11,   /* the corners are drawn this far inside the frame pane */
+    CURSOR_MIN = 32,     /* four corners side by side */
+    CURSOR_EDGE = 2      /* kept clear at the screen's edge: the cursor pulses */
+};
+
+/* Fit one direction: the middle and size of a button on a screen this long. */
+static void fit_cursor(int middle, int size, int screen, float *frame_middle, float *frame_size)
+{
+    int longest = screen - 2 * CURSOR_EDGE;
+    if (size < CURSOR_MIN) size = CURSOR_MIN;
+    if (size > longest) size = longest;
+    float half = size * 0.5f, m = middle;
+    if (m < CURSOR_EDGE + half) m = CURSOR_EDGE + half;
+    if (m > screen - CURSOR_EDGE - half) m = screen - CURSOR_EDGE - half;
+    *frame_middle = m;
+    *frame_size = size + 2 * CURSOR_INSET;
+}
+
+static void show_cursor(uint32_t ui, const AlbwHit *h)
+{
+    uint32_t cursor = WORD(ui, 0xd8);
+    if (!cursor) return;
+    func_0051A960(ui, h->pane);
+
+    uint32_t layout = WORD(cursor, 0x1c);
+    uint32_t frame = func_005229AC(layout, DAT_004501dc);
+    if (!frame) return;
+    uint32_t base = WORD(WORD(layout, 0), 0x10);
+    float x, y;
+    fit_cursor(h->x, h->w, 320, &x, &FLOAT(frame, 0x3c));
+    fit_cursor(h->y, h->h, 240, &y, &FLOAT(frame, 0x40));
+    FLOAT(base, 0x1c) = x - 160;
+    FLOAT(base, 0x20) = 120 - y;
+
+    if (!menu.shown) func_00519098(ui);
+    menu.shown = 1;
+}
+
 static int focus(PlatInput *p, uint32_t ui, uint32_t edge, uint32_t page)
 {
     AlbwHit h[HIT_CAP];
@@ -228,19 +306,16 @@ static int focus(PlatInput *p, uint32_t ui, uint32_t edge, uint32_t page)
 
     if (menu.pane != h[at].pane && getenv("ALBW_SEL_TRACE")) {
         for (int i = 0; i < n; ++i)
-            fprintf(stderr, "control: target %x centre %d,%d size %dx%d\n",
-                    h[i].pane, h[i].x, h[i].y, h[i].w, h[i].h);
+            fprintf(stderr, "control: target %x centre %d,%d size %dx%d (pane %.0fx%.0f scale %.2f base %d)\n",
+                    h[i].pane, h[i].x, h[i].y, h[i].w, h[i].h, FLOAT(h[i].pane, 0x3c), FLOAT(h[i].pane, 0x40),
+                    FLOAT(h[i].pane, 0x48), BYTE(h[i].pane, 0x47));
     }
     if (menu.pane != h[at].pane || edge)
         TRACE("page %x targets %d pane %x at %d,%d triggers %x keys %x\n",
               page, n, h[at].pane, h[at].x, h[at].y, dirs, edge);
     int same = menu.pane == h[at].pane;
     menu.pane = h[at].pane;
-    if (WORD(ui, 0xd8)) {
-        func_0051A960(ui, menu.pane);
-        if (!menu.shown) func_00519098(ui);
-        menu.shown = 1;
-    }
+    show_cursor(ui, &h[at]);
     if (!(edge & KEY_A) || !same) return 1;
     if (!albw_aim(h, at, &menu.x, &menu.y)) {
         TRACE("occluded pane %x\n", menu.pane);
@@ -291,46 +366,158 @@ static int native_owner(uint32_t ui, uint32_t root, uint32_t page, int state)
 
 /* A live tutorial/viewer can finish on the same root page. Recognize
  * the return to field controls so focus cannot spill over into gameplay. */
-static int scripted_ui(uint32_t ui, int state, int step, int context)
+static int event_owns(uint32_t ui)
 {
     uint32_t modal = WORD(ui, 0xa0);
-    return context == MENU_NO_PLAYER || state != MAP || step != 0 ||
-           (data_0070B728[0] && WORD(data_0070B728[0], 0x44)) ||
+    return (data_0070B728[0] && WORD(data_0070B728[0], 0x44)) ||
            (modal && (BYTE(modal,13) || BYTE(modal,14))) ||
            !data_00712450[0] || func_00520B48(data_00712450[0]);
 }
 
-/* Single-screen mode with "Open Items with: Start" (layout.cfg ss_start), before
- * albw_menu_input: Start opens the Items page and closes the open menu, Select is
- * the game's Start (its Pause menu; the field does not use Select). Where the page
- * cannot open (cutscenes, dialogue, the Pause) Start stays the game's. */
+static int scripted_ui(uint32_t ui, int state, int step, int context)
+{
+    return context == MENU_NO_PLAYER || state != MAP || step != 0 || event_owns(ui);
+}
+
+/* A cutscene, dialogue or other event is running, or there is no player yet: not a moment for
+ * HUD of the port's own (platform.c items_composite). The opening's dream runs no event, but the
+ * field's bottom screen is not open during it. Unlike scripted_ui, the player's own Items / Gear
+ * page is not one. */
+int albw_menu_event(int context)
+{
+    uint32_t ui = data_007142C8[0];
+    return context != MENU_FIELD || !ui || !open_layout(WORD(ui, 0x80)) || event_owns(ui);
+}
+
+/* The field is running and the game would let the player open Items now. Returns the page, or 0. */
+static uint32_t items_page_ready(const PlatInput *p, int context)
+{
+    uint32_t ui = data_007142C8[0], freeze = data_00712468[0];
+    uint32_t root = ui ? WORD(ui, 0x80) : 0;
+    if (context != MENU_FIELD || p->touch) return 0;
+    if (!freeze || BYTE(freeze, 0x22)) return 0;                  /* already paused */
+    if (!open_layout(root) || albw_touch_page() != root) return 0;
+    if (!WORD(ui, 0xd8)) return 0;                                /* no cursor */
+    if (scripted_ui(ui, BYTE(root, 0x78), BYTE(root, 0x9c), context)) return 0;
+    return root;
+}
+
+/* Single-screen mode, "Open Items with: Start". Runs before albw_menu_input.
+ *   Start   opens Items, and closes whatever menu is open.
+ *   Select  opens the game's pause menu (it gets the game's Start).
+ * Where Items cannot open, as in a cutscene, Start goes to the game. */
 void albw_menu_start(PlatInput *p, int context, int on)
 {
-    uint32_t raw = p->held & (KEY_START | KEY_SELECT), edge = raw & ~menu.keys;
-    menu.keys = raw;
-    menu.eaten &= raw;
+    uint32_t held = p->held & (KEY_START | KEY_SELECT);
+    uint32_t pressed = held & ~menu.keys;
+    menu.keys = held;
+    menu.eaten &= held;   /* eaten until let go */
+
     if (on && context != MENU_TITLE && !albw_strip_active()) {
         if (menu.prompt_ui) {
-            menu.eaten |= raw & KEY_SELECT; /* Start closes it and goes on to the demo. */
+            menu.eaten |= held & KEY_SELECT;   /* Start closes it and also reaches the cutscene */
         } else if (menu.root) {
-            if (edge & KEY_START) p->screen = 1;
-            menu.eaten |= raw;
-        } else if ((edge & KEY_START) && context == MENU_FIELD && !p->touch) {
-            uint32_t ui = data_007142C8[0], freeze = data_00712468[0];
-            uint32_t root = ui ? WORD(ui, 0x80) : 0;
-            if (freeze && !BYTE(freeze, 0x22) && open_layout(root) && albw_touch_page() == root &&
-                WORD(ui, 0xd8) && !scripted_ui(ui, BYTE(root, 0x78), BYTE(root, 0x9c), context)) {
-                menu.root = root;
-                menu.items = 1;
-                menu.items_read = albw_input_reads;
+            if (pressed & KEY_START) p->screen = 1;   /* closes the menu */
+            menu.eaten |= held;
+        } else if (pressed & KEY_START) {
+            uint32_t root = items_page_ready(p, context);
+            if (root) {
+                ask_page(root, ITEMS);
                 menu.eaten |= KEY_START;
-                TRACE("Start: open Items\n");
             }
         }
-        if ((p->held & ~menu.eaten) & KEY_SELECT)
-            p->held = (p->held & ~KEY_SELECT) | KEY_START;
+        int select = p->held & ~menu.eaten & KEY_SELECT;
+        if (select) p->held = (p->held & ~KEY_SELECT) | KEY_START;
     }
     p->held &= ~menu.eaten;
+}
+
+/* The paused menu's page, for the port's own drawing. None in the live overlay of a tutorial or while the
+ * game shows a message: the top screen must be seen then. */
+int albw_menu_page(void)
+{
+    uint32_t ui = data_007142C8[0];
+    uint32_t root = ui ? WORD(ui, 0x80) : 0;
+    if (!menu.root || menu.root != root || menu.prompt_ui || event_owns(ui)) return ALBW_PAGE_NONE;
+    int state = BYTE(root, 0x78);
+    return state == ITEMS ? ALBW_PAGE_ITEMS : state == GEAR ? ALBW_PAGE_GEAR : ALBW_PAGE_MAP;
+}
+
+/* Single-screen mode: Y shows the selected item's description; Y, A or B puts it away. */
+static struct {
+    int open;
+    uint32_t keys, eaten;   /* as last held; presses the game must not see */
+    uint32_t send;          /* a key pressed for the player, until the game has read it */
+    uint32_t send_read;     /* albw_input_reads when it was pressed */
+} info;
+
+/* The game has a description up (0051ABE4 shows the window at +0x70, 0051AD10 hides it). */
+static int description_up(void)
+{
+    uint32_t ui = data_007142C8[0];
+    uint32_t window = ui ? WORD(ui, 0x70) : 0;
+    return window && (BYTE(window, 13) || BYTE(window, 14));
+}
+
+int albw_menu_info_open(void)
+{
+    return info.open && description_up();
+}
+
+/* Has the player picked a piece of equipment yet? Gear opens with none selected. */
+static int gear_selected(void)
+{
+    uint32_t page = WORD(data_007142C8[0], 0x54);
+    uint32_t body = page ? WORD(page, 0x78) : 0;
+    return body && WORD(body, 0x130) < 26;
+}
+
+/* In Gear, A makes the game show the description (native_page), and a direction selects the first piece. */
+static void show_gear_info(uint32_t pressed)
+{
+    info.open = 1;
+    info.eaten |= pressed;
+    info.send = gear_selected() ? KEY_A : KEY_DRIGHT;
+    info.send_read = albw_input_reads;
+}
+
+void albw_menu_info_key(PlatInput *p)
+{
+    uint32_t held = p->held & (KEY_A | KEY_B | KEY_Y);
+    uint32_t pressed = held & ~info.keys;
+    int page = albw_menu_page();
+    info.keys = held;
+    info.eaten &= held;
+    if (page != ALBW_PAGE_ITEMS && page != ALBW_PAGE_GEAR) {
+        info.open = info.send = 0;
+    } else if (pressed && albw_menu_info_open()) {
+        info.open = 0;
+        info.eaten |= pressed;
+    } else if (page == ALBW_PAGE_GEAR && (pressed & (KEY_A | KEY_Y))) {
+        show_gear_info(pressed);
+    } else if (pressed & KEY_Y) {
+        info.open = description_up();   /* an empty slot has none */
+        info.eaten |= KEY_Y;
+    } else if (pressed) {
+        info.open = 0;
+    }
+    p->held &= ~info.eaten;
+    if (info.send_read != albw_input_reads) info.send = 0;
+    p->held |= info.send;
+}
+
+static void swallow_keys(PlatInput *p)
+{
+    p->held &= ~(DIRS | KEY_A | KEY_B | KEY_X | KEY_Y | KEY_L | KEY_R);
+    p->cpad_x = p->cpad_y = 0;
+}
+
+/* The field map is back and can be paused again. */
+static int map_ready(uint32_t ui, uint32_t root, uint32_t page, int step, int context)
+{
+    uint32_t freeze = data_00712468[0];
+    return freeze && !BYTE(freeze, 0x22) && open_layout(root) && page == root &&
+           !scripted_ui(ui, MAP, step, context);
 }
 
 int albw_menu_input(PlatInput *p, int context)
@@ -381,18 +568,30 @@ int albw_menu_input(PlatInput *p, int context)
               ui, root, state, step, page, freeze ? BYTE(freeze,34) : -1, context);
     if (context == MENU_BLOCKED || !ui || (active && menu.root != root) ||
         (menu.prompt_ui && menu.prompt_ui != ui)) goto close;
-    if (menu.items && state == ITEMS) menu.items = 0;
-    if (menu.items) {
-        if (state != MAP || p->screen || (edge & KEY_B)) goto close;
-        if (albw_input_reads - menu.items_read <= 30) {
-            p->held &= ~(DIRS | KEY_A | KEY_B | KEY_X | KEY_Y | KEY_L | KEY_R);
-            p->cpad_x = p->cpad_y = 0;
-            return 1;
+    if (menu.want) {
+        int want = menu.want - 1;
+        int cancel = p->screen || (edge & KEY_B);
+        if (menu.child && state == MAP) {   /* the last page has closed */
+            menu.child = menu.closing = 0;
+            menu.want_read = albw_input_reads;
         }
-        /* The game did not open it (no Items page yet): the map, as with SCREEN. */
-        TRACE("Start: Items did not open\n");
-        menu.items = menu.root = active = 0;
-        p->screen = 1;
+        if (menu.child) {
+            if (cancel) menu.want = 0;      /* it goes on closing, to the game */
+        } else if (want != MAP && state == want) {
+            menu.want = 0;                  /* open */
+        } else if (cancel || state != MAP || event_owns(ui)) {   /* a scene started: the controls are its own */
+            goto close;
+        } else if (want == MAP && albw_input_reads - menu.want_read >= MAP_SETTLE &&
+                   map_ready(ui, root, page, step, context)) {
+            menu.want = 0;
+        } else if (albw_input_reads - menu.want_read <= PAGE_WAIT) {
+            swallow_keys(p);
+            return 1;
+        } else {                            /* the game did not open it: show the map */
+            TRACE("page %d did not open\n", want);
+            menu.want = menu.root = active = 0;
+            p->screen = 1;
+        }
     }
     /* B or SCREEN while A holds a synthetic touch on a button: releasing it there
      * would activate the button (002BFF00 sets 0x10, 002BF98C then acts). Cancel
@@ -414,8 +613,7 @@ int albw_menu_input(PlatInput *p, int context)
     if (menu.drag) {
         if (!(raw & KEY_A)) menu.drag = 2;
         if ((menu.drag == 1 || albw_input_reads == menu.drag_read) && !p->touch) {
-            p->held &= ~(DIRS | KEY_A | KEY_B | KEY_X | KEY_Y | KEY_L | KEY_R);
-            p->cpad_x = p->cpad_y = 0;
+            swallow_keys(p);
             p->screen = 0;
             p->touch = 1;
             p->touch_x = menu.drag_x;
@@ -453,7 +651,13 @@ int albw_menu_input(PlatInput *p, int context)
             release_map(ui);
         }
         if (page && page == menu.warp && state == WARP && BYTE(page, 0x1b2)) goto close;
-        if (p->screen && menu.root) {
+        int turn = menu.root && !menu.closing && page ? next_page(state, edge) : -1;
+        if (turn >= 0) {
+            ask_page(root, turn);   /* opens once this one has closed */
+            menu.suppress |= raw & (KEY_L | KEY_R);
+            p->held &= ~menu.suppress;
+        }
+        if ((p->screen || turn >= 0) && menu.root) {
             menu.closing = 1;
             menu.closing_read = albw_input_reads;
         }
@@ -496,6 +700,14 @@ int albw_menu_input(PlatInput *p, int context)
         TRACE("freeze map %x channel %d -> 3\n", root, menu.channel);
     }
     if (menu.freeze != freeze || BYTE(freeze, 0x22) != 1 || !(WORD(root, 0x18) & 0x40)) goto close;
+    int turn = menu.press ? -1 : next_page(MAP, edge);
+    if (turn >= 0) {
+        release_map(ui);   /* the game pauses for the next page itself */
+        ask_page(root, turn);
+        menu.suppress |= raw & (KEY_L | KEY_R);
+        swallow_keys(p);
+        return 1;
+    }
     if (focus(p, ui, edge, page)) return 1;
     goto close;
 
@@ -514,7 +726,7 @@ prompt:
     return 1;
 close:
     menu.drag = 0; /* a cancelled press ends with the menu, however it closes */
-    menu.items = 0;
+    menu.want = 0;
     if (active) {
         if (menu.prompt_ui) menu.suppress |= raw & (KEY_A | KEY_B);
         else if (!menu.child) menu.suppress |= raw & (KEY_A | KEY_B | KEY_X | KEY_Y | KEY_L | KEY_R);

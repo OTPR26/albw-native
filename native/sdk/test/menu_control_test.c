@@ -18,6 +18,21 @@ static _Alignas(4) uint8_t box[8][32], pane[8][128], gear[128], body[336], items
 const uint32_t DAT_00476898 = 900;
 static int visible, freezes, blocked, inspect;
 static uint32_t cursor;
+/* the game's cursor: object -> layout -> view -> base pane, and the frame pane found by name */
+static _Alignas(4) uint8_t cursor_obj[32], cursor_layout[4], cursor_view[20], cursor_base[72], cursor_frame[72];
+uint32_t *DAT_004501dc;
+uint32_t func_005229AC(uint32_t layout, uint32_t *name)
+{
+    assert(layout == PTR(cursor_layout) && name == DAT_004501dc);
+    return PTR(cursor_frame);
+}
+static uint32_t make_cursor(void)
+{
+    W(cursor_obj,0x1c) = PTR(cursor_layout);
+    W(cursor_layout,0) = PTR(cursor_view);
+    W(cursor_view,0x10) = PTR(cursor_base);
+    return PTR(cursor_obj);
+}
 static int sounds;
 const uint32_t DAT_004578f0 = 123;
 const char s_SE_S_SELECT_004578f8[] = "SE_S_SELECT";
@@ -43,6 +58,9 @@ uint32_t data_007142C8[1], data_00712468[1], data_0070B850[1], data_00712450[1],
 const uint32_t DAT_0029d7d0 = 1234, DAT_001e3220 = 5678;
 int albw_menu_input(PlatInput *, int);
 void albw_menu_start(PlatInput *, int, int);
+int albw_menu_page(void);
+void albw_menu_info_key(PlatInput *);
+int albw_menu_info_open(void);
 extern uint32_t albw_input_reads;
 uint32_t func_002BEEA8(uint32_t, uint32_t, uint32_t, uint32_t);
 uint32_t func_00438C78(uint32_t);
@@ -210,7 +228,7 @@ static void start_items(void)
     assert(start(0,1,MENU_FIELD,0) == 0);
     /* No Items page yet (the game ignores the tab): the map, as with SCREEN. */
     assert(start(KEY_START,1,MENU_FIELD,1) == 0 && !freezes);
-    albw_input_reads += 31;
+    albw_input_reads += 46;
     assert(start(0,1,MENU_FIELD,1) == 0 && freezes == 1);
     assert(start(KEY_START,1,MENU_FIELD,0) == 0 && !freezes && !visible);
     assert(start(0,1,MENU_FIELD,0) == 0);
@@ -225,6 +243,144 @@ static void start_items(void)
     func_002BEEA8(PTR(root),1,2,3);
     assert(!items_tapped);
     W(root,0x140) = W(root,0x158) = 0;
+}
+
+/* One poll after the game has read the pad once. */
+static uint32_t next_read(uint32_t keys, int open)
+{
+    ++albw_input_reads;
+    return start(keys,1,MENU_FIELD,open);
+}
+
+/* L and R turn the pages: Items, Map, Gear. */
+static void page_turning(void)
+{
+    static _Alignas(4) uint8_t items_tab[112], gear_tab[112];
+    W(root,0x140) = PTR(items_tab);
+    W(root,0x130) = PTR(gear_tab);
+    W(root,0x158) = PTR(items);
+    items_tapped = 0;
+    next_read(KEY_START,1);
+    func_002BEEA8(PTR(root),1,2,3);
+    assert(items_tapped == 1);
+    root[120] = 4; root[156] = 6;                   /* Items is open */
+    next_read(0,1);
+
+    assert(next_read(KEY_R,1) == KEY_B);            /* R: the game closes it */
+    assert(next_read(KEY_R,1) == 0);
+    root[120] = root[156] = 0;
+    next_read(0,1);
+    assert(!freezes);                               /* the map settles first */
+    albw_input_reads += 15;
+    next_read(0,1);
+    assert(freezes == 1 && visible);                /* then it is paused, with the cursor */
+    next_read(0,1);
+
+    assert(next_read(KEY_L,1) == 0);                /* L: back to Items */
+    assert(!freezes && !visible);
+    func_002BEEA8(PTR(root),1,2,3);
+    assert(items_tapped == 2 && !gear_tab[0x5f]);
+    root[120] = 4; root[156] = 6;
+    next_read(0,1);
+    assert(next_read(KEY_START,1) == KEY_B);        /* Start still closes everything */
+    root[120] = root[156] = 0;
+    assert(next_read(0,0) == 0 && !freezes && !visible);
+
+    /* Off in the field: L and R belong to the game. */
+    assert(next_read(KEY_R,0) == KEY_R && next_read(0,0) == 0);
+    W(root,0x140) = W(root,0x130) = W(root,0x158) = 0;
+}
+
+/* One poll with the description key handled first, as plat_poll does. Returns what the game is left with. */
+static uint32_t info_keys(uint32_t keys)
+{
+    PlatInput p = { .held = keys };
+    albw_menu_info_key(&p);
+    return p.held;
+}
+
+/* Y shows the description of the selected item; Y, A or B only puts it away. */
+static void description_popup(void)
+{
+    static _Alignas(4) uint8_t items_tab[112], window[32];
+    uint32_t old_window = W(ui,0x70);
+    W(root,0x140) = PTR(items_tab);
+    W(root,0x158) = PTR(items);
+    W(ui,0x70) = PTR(window);
+
+    assert(albw_menu_page() == ALBW_PAGE_NONE);
+    assert(info_keys(KEY_Y) == KEY_Y && info_keys(0) == 0);   /* in the field Y is the item */
+
+    next_read(KEY_START,1);
+    func_002BEEA8(PTR(root),1,2,3);
+    root[120] = 4; root[156] = 6;
+    next_read(0,1);
+    assert(albw_menu_page() == ALBW_PAGE_ITEMS);
+    assert(info_keys(KEY_A) == KEY_A && info_keys(0) == 0);   /* A still sets the item */
+
+    assert(info_keys(KEY_Y) == 0 && info_keys(0) == 0);
+    window[13] = window[14] = 3;
+    assert(!albw_menu_info_open());                           /* an empty slot has none, now or later */
+    window[13] = window[14] = 0;
+    assert(info_keys(KEY_B) == KEY_B && info_keys(0) == 0);   /* no popup: B is the menu's */
+
+    window[13] = window[14] = 3;
+    assert(info_keys(KEY_Y) == 0 && info_keys(KEY_Y) == 0);
+    assert(albw_menu_info_open());
+    info_keys(0);
+    assert(info_keys(KEY_B) == 0 && info_keys(KEY_B) == 0);   /* B closes the popup, not the menu */
+    assert(!albw_menu_info_open());
+    info_keys(0);
+    assert(info_keys(KEY_B) == KEY_B);
+    info_keys(0);
+
+    /* Gear: the first press selects a piece, later ones ask the game for the description. */
+    static _Alignas(4) uint8_t gear_page[128], gear_body[336];
+    uint32_t old_page = W(ui,0x54);
+    W(ui,0x54) = PTR(gear_page);
+    W(gear_page,0x78) = PTR(gear_body);
+    W(gear_body,0x130) = 26;
+    root[120] = 3;
+    assert(info_keys(KEY_Y) == KEY_DRIGHT && info_keys(KEY_Y) == KEY_DRIGHT);   /* until the game reads it */
+    ++albw_input_reads;
+    assert(info_keys(KEY_Y) == 0);
+    assert(albw_menu_info_open());
+    info_keys(0);
+    assert(info_keys(KEY_Y) == 0 && !albw_menu_info_open());
+    info_keys(0);
+    W(gear_body,0x130) = 2;
+    assert(info_keys(KEY_Y) == KEY_A);
+    ++albw_input_reads;
+    assert(info_keys(KEY_Y) == 0);
+    info_keys(0);
+    root[120] = 4;
+
+    /* A message needs the top screen: no still picture over it. */
+    static _Alignas(4) uint8_t modal[32];
+    uint32_t old_modal = W(ui,0xa0);
+    W(ui,0xa0) = PTR(modal);
+    modal[13] = modal[14] = 3;
+    assert(albw_menu_page() == ALBW_PAGE_NONE);
+    modal[13] = modal[14] = 0;
+    W(ui,0x54) = old_page;
+
+    assert(next_read(KEY_START,1) == KEY_B);
+    root[120] = root[156] = 0;
+    next_read(0,0);
+    assert(albw_menu_page() == ALBW_PAGE_NONE);
+    info_keys(0);
+    assert(!albw_menu_info_open());
+
+    /* A scene starting before Items has opened gets its controls back, and no overlay. */
+    next_read(0,0);
+    next_read(KEY_START,1);
+    modal[13] = modal[14] = 3;
+    assert(next_read(0,0) == 0 && next_read(KEY_A,0) == KEY_A);
+    modal[13] = modal[14] = 0;
+    next_read(0,0);
+    W(ui,0xa0) = old_modal;
+    W(root,0x140) = W(root,0x158) = 0;
+    W(ui,0x70) = old_window;
 }
 
 static void prompts(void)
@@ -344,7 +500,7 @@ static void prompts(void)
     poll(0,1,0,1);
     poll(KEY_B,0,0,0);
     assert(!input.held);
-    W(ui,216) = 1;
+    W(ui,216) = make_cursor();
     poll(0,1,0,1);
     assert(visible && cursor == PTR(pane[3]));
     context = MENU_BLOCKED;
@@ -454,6 +610,76 @@ static void closing_reads(void)
     for (int per = 1; per <= 16; ++per)
         for (int phase = 0; phase < per; ++phase) closing_run(per, phase);
     closing_run(122, 0); /* no read until after the 121st poll from SCREEN */
+}
+
+int albw_menu_event(int);
+
+/* x, y, w, h: where the cursor's corners are seen. The frame pane is 11 larger on each side. */
+static void check_cursor(float x, float y, float w, float h)
+{
+    poll(0,1,0,1);
+    assert(F(cursor_base,0x1c) == x - 160 && F(cursor_base,0x20) == 120 - y);
+    assert(F(cursor_frame,0x3c) == w + 22 && F(cursor_frame,0x40) == h + 22);
+    poll(0,1,0,0);
+}
+static void cursor_sizes(void)
+{
+    uint8_t *p = pane[0], saved[sizeof pane[0]];
+    memcpy(saved, p, sizeof saved);
+    for (int i = 1; i < 8; ++i) box[i][22] = 0;   /* only this button */
+    F(p,60) = 100; F(p,64) = 40; F(p,72) = F(p,92) = 1;
+    F(p,84) = 0; F(p,100) = 0; p[0x47] = 0;
+    check_cursor(160,120,100,40);
+    F(p,72) = F(p,92) = 0.5f;                     /* drawn at half size */
+    F(p,64) = 80;
+    check_cursor(160,120,50,40);
+    F(p,72) = F(p,92) = 1;
+    F(p,64) = 40;
+    p[0x47] = 1 | 1 << 2;                         /* placed by its top left corner */
+    check_cursor(210,140,100,40);
+    p[0x47] = 0;
+    F(p,84) = -160;                               /* left half off the screen */
+    check_cursor(27,120,50,40);
+    F(p,84) = 0;
+    F(p,60) = F(p,64) = 8;                        /* tiny */
+    check_cursor(160,120,32,32);
+    F(p,60) = 320; F(p,64) = 240;                 /* the whole screen */
+    check_cursor(160,120,316,236);
+    F(p,60) = 130; F(p,64) = 66;                  /* the Items tab: cut off by the bottom edge */
+    F(p,84) = 94; F(p,100) = -108;
+    check_cursor(253,216,130,44);
+    F(p,64) = 34; F(p,100) = -108;                /* the Gear tab: low, only 28 pixels seen */
+    check_cursor(253,222,130,32);
+    memcpy(p, saved, sizeof saved);
+    for (int i = 1; i < 8; ++i) box[i][22] = 64;
+}
+
+/* The port's corner icons show only while the player is in control. */
+static void hud_only_in_play(void)
+{
+    static _Alignas(4) uint8_t events[0x48], modal[16];
+    uint32_t old_events = data_0070B728[0], old_modal = W(ui,0xa0);
+    data_0070B728[0] = PTR(events);
+    W(ui,0xa0) = PTR(modal);
+    assert(!albw_menu_event(MENU_FIELD));
+    assert(albw_menu_event(MENU_TITLE) && albw_menu_event(MENU_NO_PLAYER));
+
+    W(events,0x44) = 1;                  /* cutscene */
+    assert(albw_menu_event(MENU_FIELD));
+    W(events,0x44) = 0;
+    modal[13] = 3;                       /* a message window */
+    assert(albw_menu_event(MENU_FIELD));
+    modal[13] = 0;
+    blocked = 1;                         /* the game locks the controls */
+    assert(albw_menu_event(MENU_FIELD));
+    blocked = 0;
+    root[13] = 0;                        /* the opening's dream: no field screen yet */
+    assert(albw_menu_event(MENU_FIELD));
+    root[13] = 3;
+    assert(!albw_menu_event(MENU_FIELD));
+
+    data_0070B728[0] = old_events;
+    W(ui,0xa0) = old_modal;
 }
 
 static void file_select(void)
@@ -570,7 +796,7 @@ int main(void)
     data_0070B850[0] = PTR(manager);
     data_00712450[0] = 1;
     W(ui,128) = PTR(root);
-    W(ui,216) = 1;
+    W(ui,216) = make_cursor();
     W(root,24) = 0x180;
     W(root,104) = 4;
     OPEN(root);
@@ -608,11 +834,14 @@ int main(void)
         }
     }
     field_map();
+    hud_only_in_play();
     file_select();
     int x,y;
     hits[1] = hits[0];
     assert(!albw_aim(hits,1,&x,&y));
     poll(KEY_START|KEY_SELECT,0,0,0);
+    poll(0,0,0,0);
+    cursor_sizes();
     poll(0,1,0,1);
     assert(visible == 1 && freezes == 1 && cursor == PTR(pane[0]) && !input.touch);
     int initial = sounds;
@@ -681,6 +910,8 @@ int main(void)
     cancel_repress();
     prompts();
     start_items();
+    page_turning();
+    description_popup();
     poll(0,1,0,1);
     W(manager,24) = 2;
     poll(0,0,0,0);

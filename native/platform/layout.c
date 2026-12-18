@@ -544,12 +544,12 @@ static int layout_onoff(const char *arg, int cur) {
 }
 
 int layout_language_available(int lang, int usa) {
-    if ((unsigned)lang >= 7) return 0;
+    if ((unsigned)lang >= 9) return 0;
     return !usa || (lang != 3 && lang != 4 && lang != 6);   /* sdk/rom_region.c gives those English */
 }
 int layout_language_next(int lang, int dir, int usa) {
-    if ((unsigned)lang >= 7) lang = 0;
-    do lang = (lang + (dir < 0 ? 6 : 1)) % 7;
+    if ((unsigned)lang >= 9) lang = 0;
+    do lang = (lang + (dir < 0 ? 8 : 1)) % 9;
     while (!layout_language_available(lang, usa));
     return lang;
 }
@@ -657,8 +657,10 @@ int layout_load(LayoutConfig *c, const char *path) {
         else if (!strcmp(key, "brightness")) c->brightness = iv < LAYOUT_PIC_MIN ? LAYOUT_PIC_MIN : iv > LAYOUT_PIC_MAX ? LAYOUT_PIC_MAX : iv;
         else if (!strcmp(key, "contrast")) c->contrast = iv < LAYOUT_PIC_MIN ? LAYOUT_PIC_MIN : iv > LAYOUT_PIC_MAX ? LAYOUT_PIC_MAX : iv;
         else if (!strcmp(key, "language")) {
-            static const char *const k[] = {"system", "en", "fr", "de", "it", "es", "ar"};
-            for (int i = 0; i < 7; i++) if (!strncasecmp(arg, k[i], 2) && (i || !strncasecmp(arg, "system", 6))) c->language = i;
+            static const char *const k[] = {"system", "en", "fr", "de", "it", "es", "ar", "pt", "zh"};
+            for (int i = 0; i < 9; i++) if (!strncasecmp(arg, k[i], 2) && (i || !strncasecmp(arg, "system", 6))) c->language = i;
+            if (!strncasecmp(arg, "portuguese", 10)) c->language = 7;
+            if (!strncasecmp(arg, "chinese", 7)) c->language = 8;
             if (arg[0] >= '1' && arg[0] <= '5' && !arg[1]) c->language = iv;
         }
         else if (!strcmp(key, "custom")) {
@@ -730,7 +732,7 @@ int layout_save(const LayoutConfig *c, const char *path) {
                "render_scale %d\nmenu_style %s\ncustom_front %s\nsingle_screen %d\nss_items %d\nss_start %d\nwidescreen %d\nzoom %d\nbrightness %d\ncontrast %d\nlanguage %s\ntouch_controls %s\nsecond_screen %s\nvsync %s\nfullscreen %d\nshader_loading %s\nupdate_check %d\nrumble %s\nrumble_sustain %d\nrumble_low_hp %d\nui_scale %d\nshow_fps %s\n",
             c->separate ? "separate" : "joined", layout_preset_key(c->preset), c->swap, c->integer_scale, c->linear_filter, r, c->keep_aspect, c->snap,
             c->render_scale < 1 ? 1 : c->render_scale, c->menu_centered ? "centered" : "bar", c->custom_front ? "bottom" : "top", c->single_screen, c->ss_items, c->ss_start, c->widescreen, c->zoom, c->brightness, c->contrast,
-            (const char *const[]){"system", "en", "fr", "de", "it", "es", "ar"}[(unsigned)c->language < 7 ? c->language : 0],
+            (const char *const[]){"system", "en", "fr", "de", "it", "es", "ar", "pt", "zh"}[(unsigned)c->language < 9 ? c->language : 0],
             (const char *const[]){"off", "on", "auto"}[(unsigned)c->touch_controls < 3 ? c->touch_controls : 1],
             (const char *const[]){"off", "on", "auto"}[(unsigned)c->second_screen < 3 ? c->second_screen : 2],
             (const char *const[]){"off", "on", "auto"}[(unsigned)c->vsync < 3 ? c->vsync : LAYOUT_VSYNC_AUTO],

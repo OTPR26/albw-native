@@ -82,6 +82,7 @@ void func_0025B874(void) {}
 void func_00352210(void) {}
 void func_0010BEB4(void) {}
 void func_0066BFFC(void) { assert(0); }
+uint32_t *DAT_004501dc;   /* the map cursor, not used here */
 int func_005229AC(void *p,int *name)
 {
     assert(p==layout && name[0]==DAT_00460514 && (name[1]==1 || name[1]==2));

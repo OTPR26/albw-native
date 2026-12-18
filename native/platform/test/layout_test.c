@@ -263,19 +263,23 @@ static void test_file_select(void) {
 /* the Esc menu's language choice (menu.c MI_LANG): the American ROM has no German, Italian or Arabic text, so the
  * cycle skips them there; a choice already in layout.cfg (German from the European ROM) still steps on */
 static void test_language_cycle(void) {
-    for (int l = 0; l < 7; l++) CHECK(layout_language_available(l, 0));
-    for (int l = 0; l < 7; l++) CHECK(layout_language_available(l, 1) == (l != 3 && l != 4 && l != 6));
-    CHECK(!layout_language_available(7, 0) && !layout_language_available(-1, 1));
+    for (int l = 0; l < 9; l++) CHECK(layout_language_available(l, 0));
+    for (int l = 0; l < 9; l++) CHECK(layout_language_available(l, 1) == (l != 3 && l != 4 && l != 6));
+    CHECK(!layout_language_available(9, 0) && !layout_language_available(-1, 1));
     CHECK(layout_language_next(2, 1, 0) == 3);    /* European ROM: French -> German, as before */
-    CHECK(layout_language_next(6, 1, 0) == 0);    /* Arabic -> System */
-    CHECK(layout_language_next(0, -1, 0) == 6);
+    CHECK(layout_language_next(6, 1, 0) == 7);    /* Arabic -> Portuguese -> Chinese -> System */
+    CHECK(layout_language_next(7, 1, 0) == 8);
+    CHECK(layout_language_next(8, 1, 0) == 0);
+    CHECK(layout_language_next(0, -1, 0) == 8);
     CHECK(layout_language_next(2, 1, 1) == 5);    /* American ROM: French -> Spanish */
-    CHECK(layout_language_next(5, 1, 1) == 0);    /* Spanish -> System (no Arabic) */
-    CHECK(layout_language_next(0, -1, 1) == 5);
+    CHECK(layout_language_next(5, 1, 1) == 7);    /* Spanish -> Portuguese (no Arabic) */
+    CHECK(layout_language_next(8, 1, 1) == 0);
+    CHECK(layout_language_next(0, -1, 1) == 8);
+    CHECK(layout_language_next(7, -1, 1) == 5);
     CHECK(layout_language_next(5, -1, 1) == 2);
     CHECK(layout_language_next(3, 1, 1) == 5);    /* German in layout.cfg: on to Spanish / back to French */
     CHECK(layout_language_next(3, -1, 1) == 2);
-    CHECK(layout_language_next(6, 1, 1) == 0);
+    CHECK(layout_language_next(6, 1, 1) == 7);
 }
 
 int main(void) {

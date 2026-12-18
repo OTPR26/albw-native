@@ -1700,6 +1700,18 @@ __attribute__((weak)) int albw_menu_context(int no_player) {
     return no_player ? MENU_TITLE : MENU_FIELD;
 }
 
+/* sdk/menu_control.c: a cutscene, dialogue or other event is running, or there is no player. */
+__attribute__((weak)) int albw_menu_event(int context) { return context != MENU_FIELD; }
+__attribute__((weak)) int albw_menu_page(void) { return ALBW_PAGE_NONE; }
+__attribute__((weak)) void albw_menu_info_key(PlatInput *p) { (void)p; }
+__attribute__((weak)) int albw_menu_info_open(void) { return 0; }
+__attribute__((weak)) int albw_strip_has_pouch(void) { return 0; }
+static void pause_view_update(int menu_open);   /* pause_view.c */
+static int g_backdrop_ready;
+static Target *pause_backdrop(void);
+static void pause_view_draw(GLuint fbo, const Layout *l);
+static int g_not_playing;   /* an event or the game's pause menu; set by plat_poll */
+
 static int at_title(void) {
     return albw_menu_context(player_missing()) == MENU_TITLE;
 }
@@ -1798,17 +1810,10 @@ static __attribute__((noinline)) void title_composite(const Layout *l) {
     }
 }
 
-/* Single-screen mode, top screen up, in the game: the equipped items are on the bottom screen, which
- * is not shown. Each slot (the round X and Y slots, the B sword) is drawn as a round icon cut out of
- * the bottom screen's target, with its small button-letter badge, in a row in the bottom-right
- * corner of the top screen, left of the game's A-button prompt ("Pick up", "Throw", ...); the
- * wood around the slots is left out (layout.cfg ss_items, Esc > Screens > Corner X/Y/B HUD items). Hidden while a
- * game text box (talk, sign, item get) covers that corner (sdk/lyt.c albw_ui_corner_frame).
- * Slot positions on the bottom screen (3DS pixels, y down) from the game's own screen. A slot is
- * drawn only while it holds an item (its inside is not one flat colour and not dimmed by a
- * dialog/cutscene overlay, checked every 6 frames):
- * the X / Y slots open later in the game (plain wood before), B is a bare ring until the sword;
- * with nothing equipped (start of the game) no icon is drawn. */
+/* ---- Corner item icons (single-screen mode) ----
+ * The game shows the equipped X / Y / B items on the bottom screen, which is hidden in this mode.
+ * During play they are copied to the top screen as small round icons, left of the A-button prompt.
+ * Setting: ss_items, Esc > Screens > Corner X/Y/B HUD items. */
 static GLuint icon_prog;
 static GLint icon_src_loc = -1, icon_rect_loc = -1, icon_pic_loc = -1;   /* looked up once, with icon_prog */
 static const char *ICON_FS =
@@ -1816,7 +1821,8 @@ static const char *ICON_FS =
     "in vec2 uv; out vec4 o; uniform sampler2D tex; uniform vec4 src;\n" PIC_GLSL
     "void main(){ float a = clamp((1.0 - length(uv * 2.0 - 1.0)) * 10.0, 0.0, 1.0); if (a <= 0.0) discard;\n"
     "  o = vec4(pic_adjust(texture(tex, src.xy + uv * src.zw).rgb), a); }\n";
-typedef struct { float cx, cy, r, lx, ly, lr; } ItemSlot;   /* slot centre / radius, badge centre / radius */
+/* Where a slot is on the bottom screen (3DS pixels, y down): the slot, then its button-letter badge. */
+typedef struct { float cx, cy, r, lx, ly, lr; } ItemSlot;
 static const ItemSlot item_slots[3] = {
     {289, 72, 25, 265, 49, 8},     /* X */
     {289, 137, 25, 265, 113, 8},   /* Y */
@@ -1840,10 +1846,10 @@ static void item_region(const Target *bt, int i, int *x0, int *y0, int *w, int *
     *w = (int)(2 * rr * bt->w / 320), *h = (int)(2 * rr * bt->h / 240);
 }
 
-static int g_items_have[3];
+static int g_items_have[3];        /* slot holds an item */
 static unsigned g_items_rb_frame;
 
-/* The native shortcut already occupies the right side of the field. */
+/* The ZL / ZR item strip is open. */
 __attribute__((weak)) int albw_strip_active(void) { return 0; }
 
 static int g_items_drawn;   /* the tick's first composite drew the icons (g_comp_repeat draws them again) */
@@ -1876,88 +1882,110 @@ static void items_draw(GLuint fbo, const Layout *l) {
     glUseProgram(blit_prog);
 }
 
+/* A text box covered the corner in this frame or the last one. After a save state is loaded the mark can
+ * be ahead of the frame counter; that one is old and ignored. */
+static int items_under_text_box(void) {
+    extern long albw_ui_corner_frame, g_plat_frames;   /* sdk/lyt.c */
+    long since = g_plat_frames - albw_ui_corner_frame;
+    return since == 0 || since == 1;
+}
+
+static int items_hidden(const Layout *l) {
+    if (!plat_single_screen_active() || !g_layout_cfg.ss_items) return 1;
+    if (!l->visible[SCREEN_TOP]) return 1;
+    if (g_layout_cfg.show_bottom || g_ss_front) return 1;   /* the bottom screen itself is up */
+    if (g_menu_overlay || albw_strip_active()) return 1;    /* a menu is open */
+    if (g_not_playing) return 1;
+    return items_under_text_box();
+}
+
+static void items_reset(Readback *rb) {
+    memset(g_items_have, 0, sizeof g_items_have);
+    g_items_rb_frame = 0;
+    rb_cancel(rb);
+}
+
+static int items_prepare_program(void) {
+    if (icon_prog) return 1;
+    icon_prog = gl_program(BLIT_VS, ICON_FS);
+    if (!icon_prog) return 0;
+    icon_src_loc = glGetUniformLocation(icon_prog, "src");
+    icon_rect_loc = glGetUniformLocation(icon_prog, "rect");
+    icon_pic_loc = glGetUniformLocation(icon_prog, "pic");
+    return 1;
+}
+
+/* Ask for the pixels inside the three slots, one block after the other. */
+static void items_request_pixels(Readback *rb, const Target *bt, GLuint fbo) {
+    int x, y, w, h;
+    size_t bytes = 0, off = 0;
+    for (int i = 0; i < 3; i++) {
+        item_region(bt, i, &x, &y, &w, &h);
+        if (w > 0 && h > 0) bytes += (size_t)w * h * 4;
+    }
+    if (!rb_begin(rb, bytes, 0)) return;
+    glBindFramebuffer(0x8CA8 /* GL_READ_FRAMEBUFFER */, bt->fbo);
+    for (int i = 0; i < 3; i++) {
+        item_region(bt, i, &x, &y, &w, &h);
+        if (w <= 0 || h <= 0) continue;
+        rb_px(rb, off, x, y, w, h);
+        off += (size_t)w * h * 4;
+    }
+    rb_end(rb);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+}
+
+/* An item picture has contrast; an empty slot is one flat colour. The game dims the whole bottom screen
+ * during dialogue, so a slot with no bright pixel does not count either. */
+static int item_in_pixels(const uint8_t *px, int w, int h) {
+    double sum = 0, squares = 0;
+    int n = 0, peak = 0;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            float dx = (x + 0.5f) / w * 2 - 1, dy = (y + 0.5f) / h * 2 - 1;
+            if (dx * dx + dy * dy > 1) continue;   /* outside the round slot */
+            const uint8_t *q = px + ((size_t)y * w + x) * 4;
+            for (int c = 0; c < 3; c++)
+                if (q[c] > peak) peak = q[c];
+            double v = (q[0] + q[1] + q[2]) / 3.0;
+            sum += v;
+            squares += v * v;
+            n++;
+        }
+    if (!n) return 0;
+    double mean = sum / n, variance = squares / n - mean * mean;
+    return peak >= 128 && variance > 12.0 * 12.0;
+}
+
+static void items_read_pixels(const uint8_t *px, const Target *bt) {
+    for (int i = 0; i < 3; i++) {
+        int x, y, w, h;
+        item_region(bt, i, &x, &y, &w, &h);
+        g_items_have[i] = 0;
+        if (w <= 0 || h <= 0) continue;
+        g_items_have[i] = item_in_pixels(px, w, h);
+        px += (size_t)w * h * 4;
+    }
+}
+
 static void items_composite(GLuint fbo, const Layout *l) {
-    if (g_comp_repeat) {   /* frame_rate 120, the tick's second composite: what the first one drew, nothing read */
+    if (g_comp_repeat) {   /* 120 Hz: the second picture of a tick repeats the first */
         if (g_items_drawn) items_draw(fbo, l);
         return;
     }
     g_items_drawn = 0;
     Readback *rb = &g_rb[RB_ITEMS];
-    if (g_menu_overlay || albw_strip_active() || !plat_single_screen_active() || !g_layout_cfg.ss_items || g_layout_cfg.show_bottom || g_ss_front ||
-        !l->visible[SCREEN_TOP] || at_title()) {
-        g_items_have[0] = g_items_have[1] = g_items_have[2] = 0; g_items_rb_frame = 0;
-        rb_cancel(rb);
+    const Target *bt = &screens[SCREEN_BOTTOM];
+    if (items_hidden(l) || bt->w <= 0 || bt->h <= 0) {
+        items_reset(rb);
         return;
     }
-    extern long albw_ui_corner_frame, g_plat_frames;   /* sdk/lyt.c: a text box covers the corner (this or the last frame) */
-    long since = g_plat_frames - albw_ui_corner_frame;   /* a save state restores the mark but not the frame count: */
-    if (since >= 0 && since <= 1) {                     /* a mark "ahead" is stale (icons were hidden for minutes) */
-        g_items_have[0] = g_items_have[1] = g_items_have[2] = 0; g_items_rb_frame = 0;
-        rb_cancel(rb);
-        return;
-    }
-    Target *bt = &screens[SCREEN_BOTTOM];
-    if (bt->w <= 0 || bt->h <= 0) { g_items_have[0] = g_items_have[1] = g_items_have[2] = 0; g_items_rb_frame = 0; rb_cancel(rb); return; }
-    if (!icon_prog) {
-        icon_prog = gl_program(BLIT_VS, ICON_FS);
-        if (!icon_prog) return;
-        icon_src_loc = glGetUniformLocation(icon_prog, "src");
-        icon_rect_loc = glGetUniformLocation(icon_prog, "rect");
-        icon_pic_loc = glGetUniformLocation(icon_prog, "pic");
-    }
-    /* which slots hold an active item (every 6 frames): the inside of an empty slot is one flat colour (plain
-       wood where the X / Y slot has not opened yet, the bare ring of B before the sword; brightness spread <= 3
-       of 255), while an item is not (spread 34-74 measured with sword, hookshot, Tornado Rod). During dialog and
-       cutscenes the game dims the entire bottom screen with rgba(0, 0, 0, 200) (max RGB <= 55/255), which leaves
-       high-contrast icons like the Master Sword above the variance threshold, so also require peak RGB >= 128. */
-    /* the readback (Readback): the three slots' blocks one after the other (an empty block takes no bytes) */
-    if (g_items_rb_frame++ % 6 == 0) {
-        size_t bytes = 0;
-        for (int i = 0; i < 3; i++) {
-            int x0, y0, w, h;
-            item_region(bt, i, &x0, &y0, &w, &h);
-            if (w > 0 && h > 0) bytes += (size_t)w * h * 4;
-        }
-        if (rb_begin(rb, bytes, 0)) {
-            glBindFramebuffer(0x8CA8 /* GL_READ_FRAMEBUFFER */, bt->fbo);
-            size_t off = 0;
-            for (int i = 0; i < 3; i++) {
-                int x0, y0, w, h;
-                item_region(bt, i, &x0, &y0, &w, &h);
-                if (w <= 0 || h <= 0) continue;
-                rb_px(rb, off, x0, y0, w, h);
-                off += (size_t)w * h * 4;
-            }
-            rb_end(rb);
-            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-        }
-    }
-    const uint8_t *all = rb_poll(rb, NULL);   /* a sample read 0-3 frames ago (the same target size) */
-    if (all) {
-        size_t off = 0;
-        for (int i = 0; i < 3; i++) {
-            int x0, y0, w, h;
-            item_region(bt, i, &x0, &y0, &w, &h);
-            g_items_have[i] = 0;
-            if (w <= 0 || h <= 0) continue;
-            const uint8_t *px = all + off;
-            off += (size_t)w * h * 4;
-            double sum = 0, sq = 0;
-            int n = 0, peak = 0;
-            for (int y = 0; y < h; y++)
-                for (int x = 0; x < w; x++) {
-                    float dx = (x + 0.5f) / w * 2 - 1, dy = (y + 0.5f) / h * 2 - 1;
-                    if (dx * dx + dy * dy > 1) continue;
-                    const uint8_t *q = px + ((size_t)y * w + x) * 4;
-                    int mx = q[0] > q[1] ? q[0] : q[1];
-                    if (q[2] > mx) mx = q[2];
-                    if (mx > peak) peak = mx;
-                    double v = (q[0] + q[1] + q[2]) / 3.0;
-                    sum += v; sq += v * v; n++;
-                }
-            if (n) { double m = sum / n, var = sq / n - m * m; g_items_have[i] = peak >= 128 && var > 12.0 * 12.0; }
-        }
-    }
+    if (!items_prepare_program()) return;
+
+    if (g_items_rb_frame++ % 6 == 0) items_request_pixels(rb, bt, fbo);
+    const uint8_t *px = rb_poll(rb, NULL);   /* arrives up to 3 frames later */
+    if (px) items_read_pixels(px, bt);
+
     if (!g_items_have[0] && !g_items_have[1] && !g_items_have[2]) return;
     g_items_drawn = 1;
     items_draw(fbo, l);
@@ -2924,6 +2952,7 @@ __attribute__((weak)) void albw_menu_start(PlatInput *p, int context, int on) {
 
 static void plat_ss_reset_ui(void) {
     rb_invalidate_all();
+    g_backdrop_ready = 0;   /* a still picture of the old scene */
     g_title_prompt = 0;
     g_title_pending = 0;
     g_title_rb_frame = 0;
@@ -2996,6 +3025,7 @@ int plat_poll(void) {
     int replaying = plat_qol_replaying();
     int context = albw_menu_context(player_missing());
     int title_ui = context == MENU_TITLE;
+    g_not_playing = paused || albw_menu_event(context);
     if (!replaying && in.screen && ss_active &&
         ss_screen_flips(title_ui, paused, g_layout_cfg.show_bottom, g_ss_front, g_menu_overlay)) {
         plat_single_screen_flip();
@@ -3102,8 +3132,10 @@ int plat_poll(void) {
         /* the Pause: Select keeps acting as Start, so it also closes what it opened */
         albw_menu_start(&in, context, ss_active && g_layout_cfg.ss_start && !g_layout_cfg.show_bottom &&
                                       !g_ss_front && !g_menu_open);
+        if (ss_active) albw_menu_info_key(&in);
         g_menu_overlay = albw_menu_input(&in, context);
         plat_qol_rec_menu(g_menu_overlay || albw_strip_active());   /* ALBW_RECORD: not in the recording */
+        pause_view_update(ss_active && g_menu_overlay);
     }
     /* ALBW_RECORD snapshots the finalized game input (including mouse Skip & single-screen taps),
      * and ALBW_REPLAY injects recorded game input at the same boundary (once per game frame). The item
@@ -3178,6 +3210,13 @@ static void shot_maybe(void) {
 
 /* draw the screens of layout l into the current window's default framebuffer */
 static void plat_composite_to(GLuint fbo, const Layout *l) {
+    glUseProgram(blit_prog);
+    glBindVertexArray(blit_vao);
+    glActiveTexture(GL_TEXTURE0);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
+    Target *backdrop = pause_backdrop();   /* single-screen menus: a still of the game behind them */
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glViewport(0, 0, l->ww, l->wh);
     glDisable(GL_DEPTH_TEST);
@@ -3196,7 +3235,10 @@ static void plat_composite_to(GLuint fbo, const Layout *l) {
         float rect[4];
         layout_rect_ndc(l, i, rect);
         glActiveTexture(GL_TEXTURE0);
-        if (i == SCREEN_TOP && g_present_top) {   /* debug present: the replay's scan-out, same size and rotation */
+        if (i == SCREEN_TOP && backdrop) {
+            glBindTexture(GL_TEXTURE_2D, backdrop->color);
+            target_filter(backdrop, filter);
+        } else if (i == SCREEN_TOP && g_present_top) {   /* debug present: the replay's scan-out, same size and rotation */
             glBindTexture(GL_TEXTURE_2D, g_present_top);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
@@ -3207,6 +3249,7 @@ static void plat_composite_to(GLuint fbo, const Layout *l) {
         glUniform4fv(loc, 1, rect);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     }
+    pause_view_draw(fbo, l);
     title_composite(l); /* single-screen title: "Press A" on the top screen, file list switch */
     menu_update_banner(fbo, l);
     items_composite(fbo, l);   /* single-screen: equipped items in the top screen's corner */
@@ -3883,6 +3926,7 @@ static __attribute__((noinline)) void frame_pace(uint64_t now, uint64_t swap_ret
 #include "ui_layout.c" /* Pure-C layout metrics & MTSDF unpacking */
 #include "ui_draw.c"   /* OpenGL 6-mode SDF/MTSDF widget kit, live preview & OSD */
 #include "menu.c"      /* Pause workspace & Name Entry overlay (pauses inside plat_end_frame) */
+#include "pause_view.c" /* single-screen Items / Gear / map: backdrop, description popup, button help */
 #include "qol_plat.c"  /* quality-of-life features: background, record / replay, report, light */
 #include "perf.c"      /* perf metrics: the summary line, ALBW_FRAME_MS, the total line */
 /* Demo1 has no field player. Use the validated scene manager even with metrics off. Android only (PR #152 D2):

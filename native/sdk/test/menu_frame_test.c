@@ -32,6 +32,9 @@ uint32_t *DAT_0012ea30=data_00712468, DAT_0012ea34=0x1434;
 long g_plat_frames;
 const uint32_t DAT_00476898 = 900;
 static PlatInput input;
+static _Alignas(4) uint8_t cursor_obj[256];   /* stands for the cursor, its layout and its panes */
+uint32_t *DAT_004501dc;
+uint32_t func_005229AC(uint32_t layout, uint32_t *name) { return P(cursor_obj) + 160; }
 extern int albw_menu_input(PlatInput *, int);
 extern void func_0048BDDC(void *), func_0048D4B4(uint32_t), func_004946A4(void *,int,int);
 extern void func_0048D210(void *), func_00489B3C(void *), func_0048F3D8(void *);
@@ -205,7 +208,7 @@ int main(void)
     cvt[5]=P(func_0048F3D8); cvt[6]=P(idle);
     W(device,0)=P(dvt); W(device,0x15bc)=P(reader);
     W(controller,0)=P(vt); F(controller,0x24)=-1; W(controller,0x108)=-1;
-    W(ui,0x80)=page=P(root); W(ui,0xd8)=1;
+    W(ui,0x80)=page=P(root); W(ui,0xd8)=P(cursor_obj); W(cursor_obj,0x1c)=P(cursor_obj); W(cursor_obj,0)=P(cursor_obj); W(cursor_obj,0x10)=P(cursor_obj)+64;
     mgr[0xa4]=1; W(mgr,24)=W(mgr,28)=1; W(mgr,32)=P(&page);
     root[13]=root[14]=3; W(root,24)=0x180; W(root,104)=4;
     W(root,92)=P(hit)+24; W(root,100)=24; W(root,0x140)=P(tab);

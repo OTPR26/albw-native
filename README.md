@@ -262,21 +262,25 @@ One window shows one screen at a time – handy on a laptop, TV or the Steam Dec
   this mode.
 - Use the **D-pad** or **left stick** to move and **A** to confirm. Hold **A** on the
   world switch once unlocked. Use **A** on a floor or scroll arrow in a dungeon.
-  In Items, **A** assigns to **Y**. **X** and **Y**
-  still assign directly. In Gear, **A** shows the selected equipment description again.
+  In Items, **A** assigns to **Y**. **X**
+  still assigns directly, and so does **Y** outside single-screen mode. In Gear, **A** shows the selected equipment description again.
 - During a tutorial or event, use the same **right stick** click or **Tab** to see
   a requested touch button. The event keeps running. Press **A** on the button
   and release it. Close the overlay to resume normal dialogue controls.
 - **Start** opens the Items menu and pauses the game; **Start** or **B** closes it. **Select** opens the
   game's own pause menu. To have Start open the pause menu instead, set
   `Esc > Screens > Open Items with` to `Tab / right stick`.
+- In Items, **A** sets the selected item to Y (and **X** to X, once you have the pouch). **Y** shows the item's
+  description; **Y** or **B** puts it away. In Gear, **A** or **Y** shows it. The buttons are listed below the menu.
+- While Items, the Map or Gear is open, **L** and **R** turn to the next page: Items, Map, Gear. The game is
+  paused on each page and runs for a moment in between.
 - In cutscenes **Start** goes to the game. In the opening, press
   **Start** to reveal Skip, then **Tab** or the **right stick** and **A** to tap it.
   Some demos have just the Skip button and no separate cursor.
 - At the file select the save list (bottom screen) is shown by itself; the game switches back to
   the top screen when you start playing.
-- Your equipped items (X, Y and B) are shown as small round icons in the bottom-right corner of
-  the top screen, next to the A-button prompt. Turn this off with
+- During play, your equipped items (X, Y and B) are shown as small round icons in the bottom-right
+  corner of the top screen, next to the A-button prompt. They are hidden in cutscenes and dialogue. Turn this off with
   `Esc > Screens > Corner X/Y/B HUD items`.
 
 Saves and save states live in `~/.local/share/albw-port/`, settings in `~/.config/albw-port/`
@@ -296,7 +300,7 @@ one has English, French and Spanish; German, Italian and Arabic fall back to Eng
 the game follows your computer's language (English for any other). To choose: `Esc > File >
 Game language`, use left/right, then choose Restart (Enter or A). Unsaved progress will be lost.
 Esc or B cancels. The same setting is the `language`
-line in `layout.cfg` (`system`, `en`, `fr`, `de`, `it`, `es`, `ar`). The environment variable
+line in `layout.cfg` (`system`, `en`, `fr`, `de`, `it`, `es`, `ar`, `pt`, `zh`). The environment variable
 `ALBW_LANGUAGE` overrides it with a language code such as `ar` or a numeric 3DS code from 0 to 11.
 
 Choose **Arabic** explicitly. At startup the port combines the translation,
@@ -304,6 +308,19 @@ font and title artwork with the European ROM in memory. No separate mod or insta
 The 29 translated archives take precedence over loose files at those paths while Arabic is active.
 If the ROM does not match the supported archives, the port logs a warning and falls back to English.
 Use the same Arabic setting when loading a save state. Regular game saves can change languages.
+
+**Portuguese (Brazil)** and **Simplified Chinese** use fan translations that are not included: they are
+their makers' work, so you add the files yourself. Put them in the folder below, then choose the language
+in the menu. Both work with the European and the American ROM.
+
+| Language | Translation | Folder in `~/.local/share/albw-port/` | What to put there |
+|---|---|---|---|
+| Portuguese | [JumpManClub Brasil](https://www.jumpmanclubbrasil.com.br/) and Ryuzaki_MrL, v1.0 | `portuguese` | the `luma` folder from the download |
+| Chinese | 3DS汉化吧 & ACG汉化组 ([#165](https://github.com/spacestate1/albw-native/issues/165)) | `chinese` | the `romfs` folder from the zip |
+
+Without the files the game starts in English and the log says why. While one of these is on, the `romfs`
+override folder is not used, and save states made with it need the same language to load.
+
 Set `ALBW_ARABIC_TRACE=1` to log archive sizes, pane dimensions, wrap decisions and line widths.
 
 **Portable mode:** create a folder named `albw-data` next to the AppImage (or `ALBW.exe`) and

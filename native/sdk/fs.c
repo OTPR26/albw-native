@@ -66,6 +66,7 @@
 #include "../runtime/runtime.h"
 #include "../include/gptr.h"
 #include "../arabic/archive.h"
+#include "region_sarc.h"
 
 /* ---------------------------------------------------------------------------------------------
  * result codes
@@ -415,6 +416,7 @@ typedef struct {
     size_t n_extents;
     size_t cap_extents;
     size_t translated;
+    int convert;            /* the folder holds the other release's files (region_sarc.h) */
     char rel[PATH_MAX];
     char host[PATH_MAX];
     char name[512];
@@ -538,6 +540,54 @@ static int vrom_try_override_file(VromWalkCtx *ctx, uint8_t *e, const char *rel,
     return vrom_add(ctx, e, rel, host, fsz, NULL);
 }
 
+/* rel is in (or is) a release's folder: 1 = EU, US and the English ones, which a translation replaces, 2 = another
+ * language's (US_French), 0 = neither */
+static int vrom_region_folder(const char *rel) {
+    if (strncmp(rel, "EU", 2) && strncmp(rel, "US", 2)) return 0;
+    if (!rel[2] || rel[2] == '/') return 1;
+    if (rel[2] != '_') return 0;
+    return !strncmp(rel + 3, "English", 7) && (!rel[10] || rel[10] == '/') ? 1 : 2;
+}
+
+/* ctx->host = the override file for ctx->rel; with ctx->convert, EU / EU_English files stand for US / US_English ones
+ * and the other way round */
+static int vrom_host_path(VromWalkCtx *ctx) {
+    char rel[PATH_MAX];
+    memcpy(rel, ctx->rel, sizeof rel);
+    if (ctx->convert && vrom_region_folder(rel))
+        memcpy(rel, rel[0] == 'E' ? "US" : "EU", 2);
+    int r = snprintf(ctx->host, sizeof ctx->host, "%s%s%s", ctx->root, ctx->root_sep, rel);
+    return r < 0 || (size_t)r >= sizeof ctx->host;
+}
+
+/* An archive of a region folder from the other release: 0 = added or no such file, -2 = reported. */
+static int convert_file(VromWalkCtx *ctx, uint8_t *e) {
+    struct stat st;
+    if (stat(ctx->host, &st) != 0) return 0;
+    uint64_t start = rd64(e + 8), size = rd64(e + 16), available = rom.romfs_l3_size - ctx->meta_size;
+    uint8_t *file = NULL, *orig = NULL, *out = NULL;
+    size_t n = 0;
+    int fd = open(ctx->host, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0 && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= 32 << 20 && size <= 32u << 20 &&
+        start <= available && size <= available - start &&
+        (file = malloc((size_t)st.st_size)) && (orig = malloc((size_t)size + 1)) &&
+        !read_exact(fd, file, (size_t)st.st_size, 0) &&
+        !read_exact(rom.fd, orig, (size_t)size, rom.romfs_l3_off + ctx->meta_size + start))
+        out = region_archive(file, (size_t)st.st_size, orig, (size_t)size, &n);
+    if (fd >= 0) close(fd);
+    free(file);
+    free(orig);
+    if (!out) {
+        fs_warn("translation: '%s' does not fit this ROM", ctx->host);
+        return -2;
+    }
+    if (vrom_add(ctx, e, ctx->rel, ctx->host, n, out)) {
+        free(out);
+        return -1;
+    }
+    return 0;
+}
+
 /* Arabic owns only the translated paths. Build all of them from the same
  * verified EU image, even if no loose-file directory exists. */
 static int translate_file(VromWalkCtx *ctx, uint8_t *e, size_t n) {
@@ -588,10 +638,12 @@ static int vrom_walk_locked(VromWalkCtx *ctx, uint32_t dir, size_t rel_len, int 
                             return -2;   /* reported here: not a malformed RomFS */
                         }
                     } else if (host_ok) {
-                        int hr = snprintf(ctx->host, sizeof ctx->host, "%s%s%s",
-                                          ctx->root, ctx->root_sep, ctx->rel);
-                        if (hr < 0 || (size_t)hr >= sizeof ctx->host) {
+                        size_t len = strlen(ctx->rel);
+                        if (vrom_host_path(ctx)) {
                             fs_warn("romfs override: skipping '%s' (host path too long)", ctx->rel);
+                        } else if (ctx->convert && vrom_region_folder(ctx->rel) && len > 4 && !strcmp(ctx->rel + len - 4, ".szs")) {
+                            int cr = convert_file(ctx, e);
+                            if (cr) return cr;
                         } else if (vrom_try_override_file(ctx, e, ctx->rel, ctx->host) != 0) {
                             ctx->rel[rel_len] = 0;
                             return -1;
@@ -622,14 +674,12 @@ static int vrom_walk_locked(VromWalkCtx *ctx, uint32_t dir, size_t rel_len, int 
                     ctx->rel[rel_len] = 0;
                 } else {
                     child_rel_len = rel_len + (size_t)rr;
-                    int hr = snprintf(ctx->host, sizeof ctx->host, "%s%s%s",
-                                      ctx->root, ctx->root_sep, ctx->rel);
-                    if (hr < 0 || (size_t)hr >= sizeof ctx->host) {
+                    if (vrom_host_path(ctx)) {
                         fs_warn("romfs override: skipping directory '%s' (host path too long)", ctx->rel);
                     } else {
                         struct stat dst;
-                        if (!host_ok) {
-                            child_host_ok = 0;
+                        if (!host_ok || (ctx->convert && vrom_region_folder(ctx->rel) == 2)) {
+                            child_host_ok = 0;   /* the other release's French etc.: not part of the translation */
                         } else if (lstat(ctx->host, &dst) != 0) {
                             if (errno != ENOENT && errno != ENOTDIR)
                                 fs_warn("romfs override: skipping unreadable directory '%s' (%s)",
@@ -651,12 +701,47 @@ static int vrom_walk_locked(VromWalkCtx *ctx, uint32_t dir, size_t rel_len, int 
     return 0;
 }
 
+/* Translations the player supplies as files (they are not part of the port): they replace the English ones. They go in
+ * $XDG_DATA_HOME/albw-port/<dir>: the folder with US_English / EU_English in it, or the download's "romfs" or "luma"
+ * folder as it is. Either release's files work with either ROM (*convert). NULL = found (root set), else why not. */
+static const struct { const char *name, *dir; } files_langs[FILES_LANG_COUNT] = {
+    [FILES_LANG_PORTUGUESE] = {"Portuguese", "portuguese"},   /* JumpManClub Brasil, made for the USA ROM */
+    [FILES_LANG_CHINESE] = {"Chinese", "chinese"},            /* 3DS Hanhuaba & ACG Hanhuazu, for the EU ROM */
+};
+static const char *files_lang_root(char *root, size_t cap, int *convert) {
+    const char *dir = files_langs[albw_files_lang].dir;
+    char base[PATH_MAX];
+    const char *xdg = getenv("XDG_DATA_HOME"), *home = getenv("HOME");
+    int r = xdg && *xdg ? snprintf(base, sizeof base, "%s/albw-port/%s", xdg, dir)
+                        : snprintf(base, sizeof base, "%s/.local/share/albw-port/%s", home ? home : "", dir);
+    if (r < 0 || (size_t)r >= sizeof base) return "the folder's path is too long";
+    static const char *const sub[] = {"", "/romfs", "/luma/titles/00040000000EC300/romfs", "/luma/titles/00040000000EC400/romfs"};
+    const size_t n = sizeof sub / sizeof *sub;
+    for (size_t i = 0; i < 2 * n; i++) {
+        int usa = i < n ? rom.usa : !rom.usa;   /* this ROM's own files first, wherever they are */
+        char probe[PATH_MAX];
+        struct stat st;
+        r = snprintf(probe, sizeof probe, "%s%s/%s_English/LanguageBoot.szs", base, sub[i % n], usa ? "US" : "EU");
+        if (r < 0 || (size_t)r >= sizeof probe || stat(probe, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        *convert = usa != rom.usa;
+        r = snprintf(root, cap, "%s%s", base, sub[i % n]);
+        return r < 0 || (size_t)r >= cap ? "the folder's path is too long" : NULL;
+    }
+    fprintf(stderr, "%s: no US_English or EU_English folder with the translation in %s\n", files_langs[albw_files_lang].name, base);
+    return "translation files not found";
+}
+
 static const char * vrom_mount_locked(void) {
     char root[PATH_MAX] = "";
     const char *env = getenv("ALBW_ROMFS_DIR");
     int explicit_dir = (env && *env);
-    int r = 0;
-    if (explicit_dir) {
+    int r = 0, convert = 0;
+    if (albw_files_lang) {
+        const char *why = files_lang_root(root, sizeof root, &convert);
+        if (why) return why;
+        explicit_dir = 1;
+        r = (int)strlen(root);
+    } else if (explicit_dir) {
         r = snprintf(root, sizeof root, "%s", env);
     } else {
         const char *xdg = getenv("XDG_DATA_HOME"), *home = getenv("HOME");
@@ -715,6 +800,7 @@ static const char * vrom_mount_locked(void) {
     VromWalkCtx *ctx = calloc(1, sizeof *ctx);
     if (!ctx) return "out of memory";
     ctx->root = root;
+    ctx->convert = convert;
     ctx->root_sep = (root_len > 0 && is_separator(root[root_len - 1])) ? "" : "/";
     ctx->dmeta_off = dmeta_off;
     ctx->dmeta_size = dmeta_size;
@@ -774,6 +860,15 @@ static void vrom_init_locked(void) {
     const char *failure = vrom_mount_locked();
     if (usa_arabic) {
         fprintf(stderr, "Arabic: not mounted (it needs the European ROM), using English\n");
+    } else if (albw_files_lang) {
+        const char *name = files_langs[albw_files_lang].name;
+        if (failure) {
+            fprintf(stderr, "%s: not mounted (%s), using English\n", name, failure);
+            albw_files_lang = FILES_LANG_NONE;
+            vrom_mount_locked();
+        } else {
+            fprintf(stderr, "%s: mounted %u files\n", name, (unsigned)vrom.n_extents);
+        }
     } else if (!albw_arabic) {
         fprintf(stderr, "Arabic: not mounted (not selected)\n");
     } else if (failure) {
@@ -2129,12 +2224,23 @@ struct fs_server_object *func_003C93A0(struct fs_server_object *obj) {
 /* The translated font and messages in memory must agree with the mounted
  * RomFS, even when the state has no open file handles. Keep FRA1 for stock.
  * A USA ROM's states hold its file offsets and US_ folder names: a tag of their own. */
-#define FS_TAG_STOCK 0x31415246u    /* FRA1 */
-#define FS_TAG_ARABIC 0x41415246u   /* FRAA */
-#define FS_TAG_USA 0x55415246u      /* FRAU */
-static uint32_t fs_archive_tag(void) {
-    return rom.usa ? FS_TAG_USA : albw_arabic ? FS_TAG_ARABIC : FS_TAG_STOCK;
+static const struct { uint32_t tag; int usa; const char *lang; } fs_tags[] = {
+    {0x31415246u, 0, NULL},           /* FRA1 */
+    {0x41415246u, 0, "Arabic"},       /* FRAA */
+    {0x45505246u, 0, "Portuguese"},   /* FRPE */
+    {0x45435246u, 0, "Chinese"},      /* FRCE */
+    {0x55415246u, 1, NULL},           /* FRAU */
+    {0x54505246u, 1, "Portuguese"},   /* FRPT */
+    {0x55435246u, 1, "Chinese"},      /* FRCU */
+};
+static int fs_tag_own(void) {
+    const char *lang = albw_files_lang ? files_langs[albw_files_lang].name : albw_arabic ? "Arabic" : NULL;
+    int n = (int)(sizeof fs_tags / sizeof *fs_tags);
+    for (int i = 0; i < n; i++)
+        if (fs_tags[i].usa == rom.usa && (lang ? fs_tags[i].lang && !strcmp(lang, fs_tags[i].lang) : !fs_tags[i].lang)) return i;
+    return rom.usa ? 4 : 0;
 }
+static uint32_t fs_archive_tag(void) { return fs_tags[fs_tag_own()].tag; }
 
 void albw_fs_ss_write(SsBuf *b) {
     pthread_mutex_lock(&fs_lock);
@@ -2147,12 +2253,14 @@ int albw_fs_ss_check(SsBuf *b, char *why, size_t whylen) {
     size_t n1, n2;
     SsBuf probe = *b;
     uint32_t tag = ss_get_u32(&probe);
-    if (!probe.err && tag != fs_archive_tag() && (tag == FS_TAG_USA || (rom.usa && (tag == FS_TAG_ARABIC || tag == FS_TAG_STOCK)))) {
-        snprintf(why, whylen, "this state was saved with the %s ROM", tag == FS_TAG_USA ? "American (USA)" : "European");
-        return -1;
-    }
-    if (!probe.err && tag != fs_archive_tag() && (tag == FS_TAG_ARABIC || tag == FS_TAG_STOCK)) {
-        snprintf(why, whylen, "restart with Arabic %s to load this state", albw_arabic ? "off" : "on");
+    int own = fs_tag_own();
+    for (size_t i = 0; !probe.err && i < sizeof fs_tags / sizeof *fs_tags; i++) {
+        if (fs_tags[i].tag != tag || (int)i == own) continue;
+        if (fs_tags[i].usa != rom.usa)
+            snprintf(why, whylen, "this state was saved with the %s ROM", fs_tags[i].usa ? "American (USA)" : "European");
+        else
+            snprintf(why, whylen, "restart with %s %s to load this state", fs_tags[i].lang ? fs_tags[i].lang : fs_tags[own].lang,
+                     fs_tags[i].lang ? "on" : "off");
         return -1;
     }
     const __typeof__(archives[0]) *arch = ss_get_section(b, fs_archive_tag(), &n1);
