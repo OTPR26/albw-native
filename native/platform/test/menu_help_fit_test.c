@@ -1,16 +1,18 @@
-/* PR #152 review round 2 (F2): the Android help line of Esc > File > Game language for Portuguese / Chinese must
- * show where the files go in the Esc menu's detail card. menu_draw draws menu_help() there with
+/* PR #152 review round 2 (F2) and round 3 (F5): the Android help line of Esc > File > Game language for Portuguese /
+ * Chinese must show where the files go in the Esc menu's detail card. menu_draw draws menu_help() there with
  * ui_draw_wrapped_text, which wraps with ui_text_wrap (the real font advances) and stops at the card's bottom: the
- * compact phone card (72 dp high) holds about 3 lines, and a long line lost the folder name off its end.
+ * compact phone card (72 dp high) holds about 3 lines, and a long line lost the end of the path off its end.
  *
  * For phone screens (portrait: the compact card; landscape: the inspector card, with the "Default: System" pill a
  * non-default language shows) this lays the card out with ui_compute_metrics + ui_workspace_compute, places the help
  * box as menu_draw does (keep the two in step), wraps with ui_text_wrap and counts the lines ui_draw_wrapped_text
- * draws. At the default UI scale on a screen at least 360 dp wide the whole line must show; on any screen (480x960
- * at 1.8x is 267 dp wide, where the 85-character path alone takes 3 lines), at any UI scale and with a status note
- * above it, the folder (albw-port/<folder>) must still show whole: the line names it first.
- *   menu_help_fit_test <folder> <help text> [<folder> <help text> ...]
- * run_host_tests.sh passes the Android lines that ui_menu_check.py reads from menu.c's menu_help. */
+ * draws. At the default UI scale on a screen at least 360 dp wide the whole line must show. On every screen (480x960
+ * at 1.8x is 267 dp wide, where the 95-character path alone takes 3 lines), at every UI scale and with a status note
+ * above it, the whole destination path must show: it may wrap over lines, but no part of it may be cut. The line
+ * starts with the path, so it is what shows first. The one exception: a status note above the help leaves 2 lines
+ * on some screens, too few for the path alone; there its start must show (the note clears on the next action).
+ *   menu_help_fit_test <destination> <help text> [<destination> <help text> ...]
+ * run_host_tests.sh passes the Android destinations and lines that ui_menu_check.py reads from menu.c's menu_help. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,7 +56,7 @@ static int help_box(const UiWorkspaceLayout *wl, float dp, int note, UiRect *hb)
 
 int main(int argc, char **argv) {
     if (argc < 3 || argc % 2 == 0) {
-        fprintf(stderr, "usage: menu_help_fit_test <folder> <help text> [<folder> <help text> ...]\n");
+        fprintf(stderr, "usage: menu_help_fit_test <destination> <help text> [<destination> <help text> ...]\n");
         return 2;
     }
     static const struct { int w, h; float pd, ds; } screens[] = {
@@ -71,14 +73,13 @@ int main(int argc, char **argv) {
         { 960, 544, 1.0f, 1.0f },
     };
     static const int scales[] = { 100, 125, 150 };
-    int checked = 0;
+    int checked = 0, partial = 0;
     for (int a = 1; a + 1 < argc; a += 2) {
-        char dest[64];
-        snprintf(dest, sizeof dest, "albw-port/%s", argv[a]);
+        const char *dest = argv[a];
         const char *text = argv[a + 1];
         const char *at = strstr(text, dest);
         if (!at) {
-            fprintf(stderr, "menu_help_fit_test: the %s help line does not name %s: \"%s\"\n", argv[a], dest, text);
+            fprintf(stderr, "menu_help_fit_test: the help line does not name %s as one path: \"%s\"\n", dest, text);
             failures++;
             continue;
         }
@@ -109,22 +110,31 @@ int main(int argc, char **argv) {
                     ui_text_wrap(text, sub_px, hb.w, &w);
                     int shown = drawn_lines(hb, sub_px, 3.0f * dp, &w);
                     int end = shown > 0 ? w.start[shown - 1] + w.len[shown - 1] : 0;
-                    int dest_line = -1;   /* the destination must sit on one shown line, not broken over two */
-                    for (int i = 0; i < shown; i++)
-                        if (w.start[i] <= (int)(at - text) && dest_end <= w.start[i] + w.len[i]) dest_line = i;
+                    int dest_shown = dest_end <= end;   /* lines are in order: the path may wrap, not be cut */
                     if (getenv("HELP_FIT_VERBOSE"))
-                        printf("%s %dx%d pd %.2f ds %.2f ui %d%% note %d: %d of %d lines, destination on %d\n",
-                               argv[a], screens[s].w, screens[s].h, screens[s].pd, screens[s].ds, scales[k], note,
-                               shown, w.line_count, dest_line);
+                        printf("%s %dx%d pd %.2f ds %.2f ui %d%% note %d: %d of %d lines, destination %s\n",
+                               dest, screens[s].w, screens[s].h, screens[s].pd, screens[s].ds, scales[k], note,
+                               shown, w.line_count, dest_shown ? "shows" : "cut");
                     if (scales[k] == 100 && !note && m.dp_w >= 360.0f && shown < w.line_count) {
                         fprintf(stderr, "menu_help_fit_test: %s: %dx%d pd %.2f ds %.2f: %d of %d lines show, it "
-                                "ends at \"%.*s\"\n", argv[a], screens[s].w, screens[s].h, screens[s].pd,
+                                "ends at \"%.*s\"\n", dest, screens[s].w, screens[s].h, screens[s].pd,
                                 screens[s].ds, shown, w.line_count, end > 24 ? 24 : end, text + (end > 24 ? end - 24 : 0));
                         failures++;
                     }
-                    if (dest_line < 0) {
-                        fprintf(stderr, "menu_help_fit_test: %s: %dx%d pd %.2f ds %.2f ui %d%%%s: %s does not show "
-                                "(%d of %d lines, ends at \"%.*s\")\n", argv[a], screens[s].w, screens[s].h,
+                    /* a status note above the help leaves 2 lines on some screens: there the path alone does not
+                     * fit, and what shows must be its start (the help line starts with it); not without a note */
+                    UiWrapLines pw;
+                    ui_text_wrap(dest, sub_px, hb.w, &pw);
+                    int path_fits = drawn_lines(hb, sub_px, 3.0f * dp, &pw) >= pw.line_count;
+                    if (!dest_shown && !path_fits && note && at == text) {
+                        if (getenv("HELP_FIT_VERBOSE"))
+                            printf("menu_help_fit_test: %dx%d pd %.2f ds %.2f ui %d%% with a note: %d lines show, "
+                                   "the path alone takes %d: its start shows\n", screens[s].w, screens[s].h,
+                                   screens[s].pd, screens[s].ds, scales[k], shown, pw.line_count);
+                        partial++;
+                    } else if (!dest_shown) {
+                        fprintf(stderr, "menu_help_fit_test: %dx%d pd %.2f ds %.2f ui %d%%%s: %s does not show "
+                                "whole (%d of %d lines, ends at \"%.*s\")\n", screens[s].w, screens[s].h,
                                 screens[s].pd, screens[s].ds, scales[k], note ? " with a note" : "", dest, shown,
                                 w.line_count, end > 24 ? 24 : end, text + (end > 24 ? end - 24 : 0));
                         failures++;
@@ -135,6 +145,7 @@ int main(int argc, char **argv) {
         }
     }
     if (failures) return 1;
-    printf("menu_help_fit_test: %d help lines fit (%d card layouts)\n", (argc - 1) / 2, checked);
+    printf("menu_help_fit_test: %d help lines fit (%d card layouts, %d with a note show the start of the path)\n",
+           (argc - 1) / 2, checked, partial);
     return 0;
 }

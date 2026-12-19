@@ -195,9 +195,9 @@ def check_lang_help(src):
             if any(o in t for o in other):
                 bad.append(f"{plat}: the language {lang} ({folder}) help line names another folder: {t!r}")
             elif plat == "android":
-                # the folder first (the phone's detail card is short: menu_help_fit_test), then where it is
-                if f"albw-port/{folder}" not in t or ANDROID_SHARE not in t or "see README" in t:
-                    bad.append(f"android: the {folder} help line does not name albw-port/{folder} in {ANDROID_SHARE}")
+                # the whole path as one piece (menu_help_fit_test: it shows whole in the phone's short detail card)
+                if ANDROID_DIR + folder not in t or "see README" in t:
+                    bad.append(f"android: the {folder} help line does not name {ANDROID_DIR}{folder}")
             elif f"in the {folder} folder (see README)" not in t:
                 bad.append(f"desktop: the {folder} help line changed (want 'in the {folder} folder (see README)')")
     return bad
@@ -304,10 +304,10 @@ def self_test():
 
 def main():
     if sys.argv[1:] == ["--android-lang-help"]:
-        # for menu_help_fit_test (run_host_tests.sh): each folder, then its Android help line, one per line
+        # for menu_help_fit_test (run_host_tests.sh): each destination path, then its Android help line, one per line
         h = dict(lang_help(open("native/platform/menu.c", encoding="utf-8").read(), True) or [])
         for lang, folder in LANG_FOLDERS:
-            print(folder)
+            print(ANDROID_DIR + folder)
             print(h.get(f"menu_language()=={lang}", ""))
         return 0
     if self_test():
