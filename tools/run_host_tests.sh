@@ -1058,6 +1058,15 @@ suite_layout() {
             native/platform/layout.c native/platform/ui_layout.c native/platform/test/ui_layout_test.c \
             -lm -o "$TMP/ui_layout_test$m" || return 1
         "$TMP/ui_layout_test$m" || return 1
+        # PR #152 review round 2 F2: the Android Portuguese / Chinese help line shows its folder in the Esc menu's
+        # detail card on phone screens (the real font advances and wrap: ui_text_wrap)
+        clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror -fno-strict-aliasing -Inative/platform \
+            native/platform/ui_layout.c native/platform/test/menu_help_fit_test.c \
+            -lm -o "$TMP/menu_help_fit_test$m" || return 1
+        local -a fit_args=()
+        mapfile -t fit_args < <(python3 native/platform/test/ui_menu_check.py --android-lang-help)
+        [[ ${#fit_args[@]} -eq 4 ]] || { echo "ui_menu_check.py --android-lang-help: ${#fit_args[@]} lines, want 4" >&2; return 1; }
+        "$TMP/menu_help_fit_test$m" "${fit_args[@]}" || return 1
     done
 }
 

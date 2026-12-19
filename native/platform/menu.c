@@ -866,13 +866,14 @@ static MENU_NOINLINE const char *menu_help(int i) {
     case MI_SET_SEL: return "Select a speedrun or practice save-set folder from save-sets/.";
     case MI_SET_LOAD: return "Back up current save files, apply the selected save set, and restart.";
     case MI_LANG:
-#ifdef ALBW_ANDROID   /* no README or ~/.local on a phone: the app's own folder (android.c makes both) */
+#ifdef ALBW_ANDROID   /* no README or ~/.local on a phone: the app's own folder (android.c makes both). The folder
+                       * first: a portrait phone's detail card shows 2 or 3 lines (menu_help_fit_test) */
         if (menu_language() == 7)
-            return "Copy the translation files to Android/data/io.github.spacestate1.albwnative/files/.local/share/"
-                   "albw-port/portuguese (USB or adb). Restart to apply.";
+            return "Copy the files to albw-port/portuguese in Android/data/io.github.spacestate1.albwnative/files/"
+                   ".local/share. Restart to apply.";
         if (menu_language() == 8)
-            return "Copy the translation files to Android/data/io.github.spacestate1.albwnative/files/.local/share/"
-                   "albw-port/chinese (USB or adb). Restart to apply.";
+            return "Copy the files to albw-port/chinese in Android/data/io.github.spacestate1.albwnative/files/"
+                   ".local/share. Restart to apply.";
 #else
         if (menu_language() == 7) return "Needs the translation files in the portuguese folder (see README). Restart to apply.";
         if (menu_language() == 8) return "Needs the translation files in the chinese folder (see README). Restart to apply.";

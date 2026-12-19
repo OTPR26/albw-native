@@ -142,7 +142,8 @@ def defaults_table(src, table):
     return None if re.search(r"(?m)^\s*#", body) else body   # #if: which defaults are compiled is unknown here
 
 
-ANDROID_DIR = "Android/data/io.github.spacestate1.albwnative/files/.local/share/albw-port/"
+ANDROID_SHARE = "Android/data/io.github.spacestate1.albwnative/files/.local/share"   # android.c g_base/.local/share
+ANDROID_DIR = ANDROID_SHARE + "/albw-port/"
 
 
 def lang_help(src, android):
@@ -194,8 +195,9 @@ def check_lang_help(src):
             if any(o in t for o in other):
                 bad.append(f"{plat}: the language {lang} ({folder}) help line names another folder: {t!r}")
             elif plat == "android":
-                if ANDROID_DIR + folder not in t or "see README" in t:
-                    bad.append(f"android: the {folder} help line does not name {ANDROID_DIR + folder}")
+                # the folder first (the phone's detail card is short: menu_help_fit_test), then where it is
+                if f"albw-port/{folder}" not in t or ANDROID_SHARE not in t or "see README" in t:
+                    bad.append(f"android: the {folder} help line does not name albw-port/{folder} in {ANDROID_SHARE}")
             elif f"in the {folder} folder (see README)" not in t:
                 bad.append(f"desktop: the {folder} help line changed (want 'in the {folder} folder (see README)')")
     return bad
@@ -301,6 +303,13 @@ def self_test():
 
 
 def main():
+    if sys.argv[1:] == ["--android-lang-help"]:
+        # for menu_help_fit_test (run_host_tests.sh): each folder, then its Android help line, one per line
+        h = dict(lang_help(open("native/platform/menu.c", encoding="utf-8").read(), True) or [])
+        for lang, folder in LANG_FOLDERS:
+            print(folder)
+            print(h.get(f"menu_language()=={lang}", ""))
+        return 0
     if self_test():
         return 1
     src = open("native/platform/menu.c", encoding="utf-8").read()
