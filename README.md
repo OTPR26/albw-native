@@ -131,7 +131,10 @@ The default APK requires 32-bit app support. For ARM64-only devices such as the 
 follow the [experimental ARM64 build instructions](tools/arm64/README.md). The ARM64 build
 uses a separate compiler target and produces `build/ALBW-native-arm64-v8a.apk`.
 
-On first start, choose your decrypted European or American `.3ds` (see [You need your own game](#you-need-your-own-game)). It is copied into the app once. On-screen buttons sit below the screens (configurable under
+On first start, choose your decrypted `.3ds` (see [You need your own game](#you-need-your-own-game)). It is
+copied into the app once. An APK built from current source takes the European or the American game. The
+v0.2.32 APK takes only the European one: it rejects the American game and deletes the copy it made.
+On-screen buttons sit below the screens (configurable under
 `Esc > Screens > On-screen controls`: On / Auto / Off, plus `Second display` for dual-display
 handhelds such as the AYN Thor); MENU opens the same menu as Esc on PC. In single-screen mode in
 landscape, the SCREEN button under R does what Tab does on PC (see Single-screen mode below), so the
@@ -322,8 +325,9 @@ in the menu. Both work with the European and the American ROM.
 | Chinese | 3DS汉化吧 & ACG汉化组 ([#165](https://github.com/spacestate1/albw-native/issues/165)) | `chinese` | the `romfs` folder from the zip |
 
 On Android the folders are in the app's data folder:
-`Android/data/io.github.spacestate1.albwnative/files/.local/share/albw-port/portuguese` (or `chinese`). The
-app makes both when it starts. Copy the files there from a PC over USB, or with adb, for example:
+`Android/data/io.github.spacestate1.albwnative/files/.local/share/albw-port/portuguese` (or `chinese`). An APK
+built from current source makes both when it starts. The v0.2.32 APK has neither language. Copy the files
+there from a PC over USB, or with adb, for example:
 
 ```sh
 adb push luma /sdcard/Android/data/io.github.spacestate1.albwnative/files/.local/share/albw-port/portuguese/
