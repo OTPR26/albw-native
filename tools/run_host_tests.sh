@@ -855,6 +855,16 @@ EOF
         clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-unused-function -DALBW_WINDOWS -I"$TMP" \
             native/platform/test/mkdirs_test.c -o "$TMP/mkdirs_test_win$m" || return 1
         "$TMP/mkdirs_test_win$m" || return 1
+        # Android: the folders a player fills over USB / adb (save sets, texture pack, Portuguese and Chinese
+        # translations) exist from the first start, group-writable (android.c ALBW_ANDROID_SHARED_DIRS block)
+        sed -n '/ALBW_ANDROID_SHARED_DIRS_BEGIN/,/ALBW_ANDROID_SHARED_DIRS_END/p' native/platform/android.c \
+            > "$TMP/android_dirs_block.inc" || return 1
+        grep -q 'static const char \*const shared\[\]' "$TMP/android_dirs_block.inc" ||
+            { echo "android.c: no ALBW_ANDROID_SHARED_DIRS block" >&2; return 1; }
+        clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror -I"$TMP" \
+            native/platform/test/android_dirs_test.c -o "$TMP/android_dirs_test$m" || return 1
+        rm -rf "$TMP/android_dirs_$m"; mkdir "$TMP/android_dirs_$m" || return 1
+        "$TMP/android_dirs_test$m" "$TMP/android_dirs_$m" || return 1
         resolve_sdl_cflags "$m"
         clang -m"$m" -std=gnu11 -O1 -Wall -Wextra -Werror "${SDL_CFLAGS[@]}" \
             native/platform/test/rumble_test.c -lm -o "$TMP/rumble_test$m" || return 1

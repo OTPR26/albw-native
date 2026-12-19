@@ -197,17 +197,20 @@ void albw_android_setup(void) {
         snprintf(d, sizeof d, "%s/%s/albw-port", g_base, sub[i][1]);   /* the files written there assume it exists */
         mkdir(d, 0755);
     }
-    {   /* folders a person adds files to over USB / adb (save sets, a texture pack): group-writable like the
-         * data folder Android makes (adb's shell is in its group, the app owns them). Made 0755, they took
-         * nothing from outside: no way to add a speed-run save set on a phone */
+    /* ALBW_ANDROID_SHARED_DIRS_BEGIN (native/platform/test/android_dirs_test.c) */
+    {   /* folders a person adds files to over USB / adb (save sets, a texture pack, the Portuguese and Chinese
+         * translations): group-writable like the data folder Android makes (adb's shell is in its group, the app
+         * owns them). Made 0755, they took nothing from outside: no way to add a speed-run save set on a phone */
         static const char *const shared[] = {".local/share/albw-port", ".local/share/albw-port/save-sets",
-                                             ".local/share/albw-port/texture-pack"};
-        for (int i = 0; i < 3; i++) {
+                                             ".local/share/albw-port/texture-pack", ".local/share/albw-port/portuguese",
+                                             ".local/share/albw-port/chinese"};
+        for (size_t i = 0; i < sizeof shared / sizeof *shared; i++) {
             snprintf(d, sizeof d, "%s/%s", g_base, shared[i]);
             mkdir(d, 02775);
             if (chmod(d, 02775)) fprintf(stderr, "android: cannot open %s to other programs (%s)\n", d, strerror(errno));
         }
     }
+    /* ALBW_ANDROID_SHARED_DIRS_END */
     if (chdir(g_base)) { /* relative paths then resolve against / (read-only): logged below */ }
     fprintf(stderr, "android: data folder %s\n", g_base);
     choose_rom();
