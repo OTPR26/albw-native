@@ -16,6 +16,8 @@ is one of ours (under build/) and not a host-side or separately-saved module:
   own code    sdk/os.o, sdk/gfx.o, sdk/fs.o, sdk/memory.o (savestate.c saves them through their
               functions), sdk/snd.o and audio/mixer.o (their voices: albw_ss_add_range),
               sdk/light.o (a cache keyed by game addresses, rebuilt as needed)
+  host input  sdk/menu_gesture.o (the keys and contact held on the single-screen popup: the player's hands,
+              so a load keeps a held one the popup's until let go)
   text hooks  native/arabic.o, native/arabic_archive.o (hooks.cpp's thread_local layout cache; with -femulated-tls, on
               Windows and Android, its index slots sit in .data and are handed out lazily per process,
               so a restored slot in a fresh process could share another variable's storage), and
@@ -32,7 +34,7 @@ EXCLUDE = [
     r"/native/platform/", r"/native/render/", r"/native/audio/output\.o$", r"/native/audio/fx\.o$",
     r"/native/audio/mixer\.o$",
     r"/native/runtime/(prof|crash|fatal|entry|lowmem|savestate|ss_ctx|ss_convert|pmem|emutls)\.o$",
-    r"/native/sdk/(os|gfx|fs|memory|snd|light)\.o$",
+    r"/native/sdk/(os|gfx|fs|memory|snd|light|menu_gesture)\.o$",
     r"/native/assets/",   # ROM readers (romfs table, fd): host side, used by runtime/neighbour_terrain.c
     r"/native/arabic(_archive)?\.o$",   # Arabic text hooks: host-side cache, emulated-TLS slots (see above)
 ]

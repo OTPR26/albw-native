@@ -6,6 +6,7 @@
 
 int albw_arabic, albw_files_lang;
 uint8_t *region_archive(const uint8_t *f, size_t n, const uint8_t *r, size_t m, size_t *o) { (void)f; (void)n; (void)r; (void)m; (void)o; return NULL; }
+const char *region_archive_check(const uint8_t *f, size_t n) { (void)f; (void)n; return NULL; }
 void albw_fs_ss_write(SsBuf *);
 int albw_fs_ss_check(SsBuf *, char *, size_t);
 

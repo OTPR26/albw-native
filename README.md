@@ -271,7 +271,10 @@ One window shows one screen at a time – handy on a laptop, TV or the Steam Dec
   game's own pause menu. To have Start open the pause menu instead, set
   `Esc > Screens > Open Items with` to `Tab / right stick`.
 - In Items, **A** sets the selected item to Y (and **X** to X, once you have the pouch). **Y** shows the item's
-  description; **Y** or **B** puts it away. In Gear, **A** or **Y** shows it. The buttons are listed below the menu.
+  description; **Y**, **B** or a tap / click puts it away (the tap does not reach the page under it). In Gear,
+  **A** or **Y** shows it. It does not come up while a touch or click is already held on the menu: let go first.
+  The buttons are listed below the menu by their 3DS names, as in the game's own prompts; the table under
+  Controls & pause menu shows the default keys, and `Esc > Controls` your own bindings.
 - While Items, the Map or Gear is open, **L** and **R** turn to the next page: Items, Map, Gear. The game is
   paused on each page and runs for a moment in between.
 - In cutscenes **Start** goes to the game. In the opening, press
@@ -320,6 +323,8 @@ in the menu. Both work with the European and the American ROM.
 
 Without the files the game starts in English and the log says why. While one of these is on, the `romfs`
 override folder is not used, and save states made with it need the same language to load.
+Replacing these files while the game is running isn't supported: quit first. Save states made after a replacement in
+the same session may be refused or not match.
 
 Set `ALBW_ARABIC_TRACE=1` to log archive sizes, pane dimensions, wrap decisions and line widths.
 

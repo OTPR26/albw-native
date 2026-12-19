@@ -318,6 +318,7 @@ static struct {
     VromExtent *extents;
     size_t n_extents;
     size_t cap_extents;
+    uint64_t files;         /* VromWalkCtx.files of the mount */
 } vrom;
 
 /* Signed 32-bit off_t / Windows loader _stat64->int32_t + pread(long off) ABI ceiling, leaving
@@ -416,11 +417,16 @@ typedef struct {
     size_t n_extents;
     size_t cap_extents;
     size_t translated;
+    uint64_t files;         /* fingerprint of the translation files mounted (vrom_files_mix), for save states */
     int convert;            /* the folder holds the other release's files (region_sarc.h) */
+    unsigned need_seen;     /* bit k: the translation's required file files_langs[].need[k] was mounted */
     char rel[PATH_MAX];
     char host[PATH_MAX];
     char name[512];
 } VromWalkCtx;
+
+/* why a translation's file was refused (vrom_walk_locked returned -2), for the "not mounted" line */
+static char vrom_refused[PATH_MAX + 64];
 
 static void vrom_free_extents(VromExtent *extents, size_t n_extents) {
     if (!extents) return;
@@ -470,6 +476,35 @@ static int vrom_add(VromWalkCtx *ctx, uint8_t *e, const char *rel, const char *h
     ctx->total_size = v_off + fsz;
     fs_log("romfs override: %s (%llu bytes)", rel, (unsigned long long)fsz);
     return 0;
+}
+
+/* A translation file's contents, for vrom_files_mix: 8 bytes (little-endian) at a time, each step a bijection of the
+ * hash (multiply by an odd constant, fold the high half down), so any one changed word changes the result. Start from
+ * VROM_CONTENT_SEED; a file read in parts gives the same value when every part but the last is a multiple of 8 bytes. */
+#define VROM_CONTENT_SEED 0xcbf29ce484222325ULL
+static uint64_t vrom_content_hash(uint64_t h, const uint8_t *p, size_t n) {
+    for (; n >= 8; p += 8, n -= 8) {
+        h = (h ^ rd64(p)) * 0x9e3779b97f4a7c15ULL;
+        h ^= h >> 32;
+    }
+    for (; n; p++, n--) {
+        h = (h ^ *p) * 0x9e3779b97f4a7c15ULL;
+        h ^= h >> 32;
+    }
+    return h;
+}
+
+/* Add a mounted translation file (ctx->host) to ctx->files: its path in the folder, size and contents
+ * (vrom_content_hash), FNV-1a, in walk (RomFS) order. A save state made with a files-language records it, so that it is
+ * not loaded over another copy of the translation: the font and text in memory are the copy it was made with
+ * (albw_fs_ss_check). Not the file times: ALBW.exe's come from msvcrt _stat64, which shifts them by an hour at every
+ * summer time switch, and a copy that did not keep them is still the same translation. */
+static void vrom_files_mix(VromWalkCtx *ctx, uint64_t size, uint64_t content) {
+    uint64_t h = ctx->files, v[2] = {size, content};
+    const char *rel = ctx->host + strlen(ctx->root) + strlen(ctx->root_sep);
+    do h = (h ^ (uint8_t)*rel) * 0x100000001b3ULL; while (*rel++);
+    for (int i = 0; i < 16; i++) h = (h ^ (uint8_t)(v[i / 8] >> (8 * (i % 8)))) * 0x100000001b3ULL;
+    ctx->files = h;
 }
 
 /* Validate and register one candidate host override file. Returns 0 on success or non-fatal skip
@@ -535,9 +570,33 @@ static int vrom_try_override_file(VromWalkCtx *ctx, uint8_t *e, const char *rel,
             return 0;
         }
     }
+    /* A files-language's other files (the Chinese pack's Archive/Lyt_Menu.arc) are not read at mount otherwise: read
+     * them once here for their contents in the save-state fingerprint. The generic override folder is not read. */
+    uint64_t content = VROM_CONTENT_SEED;
+    if (albw_files_lang) {
+        enum { CHUNK = 64 << 10 };   /* a multiple of 8 (vrom_content_hash) */
+        uint8_t *buf = malloc(CHUNK);
+        if (!buf) {
+            close(efd);
+            return -1;
+        }
+        for (uint64_t off = 0; off < fsz; off += CHUNK) {
+            size_t n = fsz - off < CHUNK ? (size_t)(fsz - off) : CHUNK;
+            if (read_exact(efd, buf, n, off)) {
+                fs_warn("romfs override: skipping unreadable file '%s'", host);
+                free(buf);
+                close(efd);
+                return 0;
+            }
+            content = vrom_content_hash(content, buf, n);
+        }
+        free(buf);
+    }
     close(efd);
 
-    return vrom_add(ctx, e, rel, host, fsz, NULL);
+    if (vrom_add(ctx, e, rel, host, fsz, NULL)) return -1;
+    vrom_files_mix(ctx, fsz, content);
+    return 0;
 }
 
 /* rel is in (or is) a release's folder: 1 = EU, US and the English ones, which a translation replaces, 2 = another
@@ -560,6 +619,8 @@ static int vrom_host_path(VromWalkCtx *ctx) {
     return r < 0 || (size_t)r >= sizeof ctx->host;
 }
 
+static void vrom_need_mark(VromWalkCtx *ctx);
+
 /* An archive of a region folder from the other release: 0 = added or no such file, -2 = reported. */
 static int convert_file(VromWalkCtx *ctx, uint8_t *e) {
     struct stat st;
@@ -574,17 +635,59 @@ static int convert_file(VromWalkCtx *ctx, uint8_t *e) {
         !read_exact(fd, file, (size_t)st.st_size, 0) &&
         !read_exact(rom.fd, orig, (size_t)size, rom.romfs_l3_off + ctx->meta_size + start))
         out = region_archive(file, (size_t)st.st_size, orig, (size_t)size, &n);
+    uint64_t content = out ? vrom_content_hash(VROM_CONTENT_SEED, file, (size_t)st.st_size) : 0;
     if (fd >= 0) close(fd);
     free(file);
     free(orig);
     if (!out) {
         fs_warn("translation: '%s' does not fit this ROM", ctx->host);
+        snprintf(vrom_refused, sizeof vrom_refused, "%s does not fit this ROM", ctx->rel);
         return -2;
     }
     if (vrom_add(ctx, e, ctx->rel, ctx->host, n, out)) {
         free(out);
         return -1;
     }
+    vrom_files_mix(ctx, (uint64_t)st.st_size, content);
+    vrom_need_mark(ctx);
+    return 0;
+}
+
+/* An archive of a region folder in a files-language folder made for this release: the game trusts its offsets, so a
+ * damaged one (a bad download) is refused here, and with it the whole translation. It is read from disk again as the
+ * game uses it (vrom_read), without following links, so it is opened here the same way and must be the regular file
+ * lstat saw, as vrom_try_override_file requires: a link would mount and then fail every read. 0 = added or no such
+ * file, -2 = reported, -1 = out of memory. */
+static int check_file(VromWalkCtx *ctx, uint8_t *e) {
+    struct stat lst, st;
+    if (lstat(ctx->host, &lst) != 0) return 0;
+    uint8_t *file = NULL;
+    uint64_t content = 0;
+    const char *why = "a link or not a regular file";
+    int oflags = O_RDONLY | O_CLOEXEC;
+#ifdef O_NOFOLLOW
+    oflags |= O_NOFOLLOW;
+#endif
+    int fd = S_ISREG(lst.st_mode) ? open(ctx->host, oflags) : -1;
+    if (fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_dev == lst.st_dev && st.st_ino == lst.st_ino) {
+        why = st.st_size == 0 ? "the file is empty" : "larger than 32 MB";
+        if (st.st_size > 0 && st.st_size <= 32 << 20) {
+            why = "unreadable";
+            if ((file = malloc((size_t)st.st_size)) && !read_exact(fd, file, (size_t)st.st_size, 0) &&
+                !(why = region_archive_check(file, (size_t)st.st_size)))
+                content = vrom_content_hash(VROM_CONTENT_SEED, file, (size_t)st.st_size);
+        }
+    }
+    if (fd >= 0) close(fd);
+    free(file);   /* read from the file as it is used, like the romfs override folder's: no copy kept in memory */
+    if (why) {
+        fs_warn("translation: '%s' refused (%s)", ctx->host, why);
+        snprintf(vrom_refused, sizeof vrom_refused, "%s: %s", ctx->rel, why);
+        return -2;
+    }
+    if (vrom_add(ctx, e, ctx->rel, ctx->host, (uint64_t)st.st_size, NULL)) return -1;
+    vrom_files_mix(ctx, (uint64_t)st.st_size, content);
+    vrom_need_mark(ctx);
     return 0;
 }
 
@@ -643,6 +746,10 @@ static int vrom_walk_locked(VromWalkCtx *ctx, uint32_t dir, size_t rel_len, int 
                             fs_warn("romfs override: skipping '%s' (host path too long)", ctx->rel);
                         } else if (ctx->convert && vrom_region_folder(ctx->rel) && len > 4 && !strcmp(ctx->rel + len - 4, ".szs")) {
                             int cr = convert_file(ctx, e);
+                            if (cr) return cr;
+                        } else if (albw_files_lang && vrom_region_folder(ctx->rel) == 1 && len > 4 &&
+                                   !strcmp(ctx->rel + len - 4, ".szs")) {
+                            int cr = check_file(ctx, e);
                             if (cr) return cr;
                         } else if (vrom_try_override_file(ctx, e, ctx->rel, ctx->host) != 0) {
                             ctx->rel[rel_len] = 0;
@@ -703,11 +810,29 @@ static int vrom_walk_locked(VromWalkCtx *ctx, uint32_t dir, size_t rel_len, int 
 
 /* Translations the player supplies as files (they are not part of the port): they replace the English ones. They go in
  * $XDG_DATA_HOME/albw-port/<dir>: the folder with US_English / EU_English in it, or the download's "romfs" or "luma"
- * folder as it is. Either release's files work with either ROM (*convert). NULL = found (root set), else why not. */
-static const struct { const char *name, *dir; } files_langs[FILES_LANG_COUNT] = {
-    [FILES_LANG_PORTUGUESE] = {"Portuguese", "portuguese"},   /* JumpManClub Brasil, made for the USA ROM */
-    [FILES_LANG_CHINESE] = {"Chinese", "chinese"},            /* 3DS Hanhuaba & ACG Hanhuazu, for the EU ROM */
+ * folder as it is. Either release's files work with either ROM (*convert). A folder is used only when it holds every
+ * file in need[] (after "EU" or "US"), each a non-empty regular file the walk will read: a partial copy falls back to
+ * English rather than mixing (Chinese text over the stock font, which has no Chinese letters). NULL = found (root set),
+ * else why not. */
+static const struct { const char *name, *dir, *need[2]; } files_langs[FILES_LANG_COUNT] = {
+    /* JumpManClub Brasil, made for the USA ROM; the stock font has every Portuguese letter */
+    [FILES_LANG_PORTUGUESE] = {"Portuguese", "portuguese", {"_English/LanguageBoot.szs"}},
+    /* 3DS Hanhuaba & ACG Hanhuazu, for the EU ROM; RegionBoot.szs holds its font */
+    [FILES_LANG_CHINESE] = {"Chinese", "chinese", {"_English/LanguageBoot.szs", "/RegionBoot.szs"}},
 };
+/* need[k] as this ROM's RomFS path ("EU_English/LanguageBoot.szs", "EU/RegionBoot.szs"), NULL past the list */
+static const char *files_need_rel(size_t k, char *rel, size_t cap) {
+    const char *need = k < sizeof files_langs[0].need / sizeof *files_langs[0].need ? files_langs[albw_files_lang].need[k] : NULL;
+    if (!need) return NULL;
+    snprintf(rel, cap, "%s%s", rom.usa ? "US" : "EU", need);
+    return rel;
+}
+static void vrom_need_mark(VromWalkCtx *ctx) {
+    char rel[64];
+    for (size_t k = 0; files_need_rel(k, rel, sizeof rel); k++)
+        if (!strcmp(ctx->rel, rel)) ctx->need_seen |= 1u << k;
+}
+
 static const char *files_lang_root(char *root, size_t cap, int *convert) {
     const char *dir = files_langs[albw_files_lang].dir;
     char base[PATH_MAX];
@@ -716,17 +841,41 @@ static const char *files_lang_root(char *root, size_t cap, int *convert) {
                         : snprintf(base, sizeof base, "%s/.local/share/albw-port/%s", home ? home : "", dir);
     if (r < 0 || (size_t)r >= sizeof base) return "the folder's path is too long";
     static const char *const sub[] = {"", "/romfs", "/luma/titles/00040000000EC300/romfs", "/luma/titles/00040000000EC400/romfs"};
+    static char why[96];
+    why[0] = 0;
     const size_t n = sizeof sub / sizeof *sub;
     for (size_t i = 0; i < 2 * n; i++) {
         int usa = i < n ? rom.usa : !rom.usa;   /* this ROM's own files first, wherever they are */
+        const char *region = usa ? "US" : "EU";
         char probe[PATH_MAX];
         struct stat st;
-        r = snprintf(probe, sizeof probe, "%s%s/%s_English/LanguageBoot.szs", base, sub[i % n], usa ? "US" : "EU");
-        if (r < 0 || (size_t)r >= sizeof probe || stat(probe, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        r = snprintf(probe, sizeof probe, "%s%s/%s_English", base, sub[i % n], region);
+        if (r < 0 || (size_t)r >= sizeof probe || lstat(probe, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+        const char *missing = NULL;
+        for (size_t k = 0; k < sizeof files_langs[0].need / sizeof *files_langs[0].need && !missing; k++) {
+            const char *need = files_langs[albw_files_lang].need[k];
+            if (!need) break;
+            /* as the walk reads it: its folder not through a link (lstat), and the file not through one either when
+             * it is this release's (check_file); the other release's is read through one (convert_file) */
+            int folder = (int)(strrchr(need, '/') - need);
+            r = snprintf(probe, sizeof probe, "%s%s/%s%.*s", base, sub[i % n], region, folder, need);
+            int ok = r >= 0 && (size_t)r < sizeof probe && !lstat(probe, &st) && S_ISDIR(st.st_mode);
+            r = snprintf(probe, sizeof probe, "%s%s/%s%s", base, sub[i % n], region, need);
+            if (!ok || r < 0 || (size_t)r >= sizeof probe || (usa == rom.usa ? lstat(probe, &st) : stat(probe, &st)) != 0 ||
+                !S_ISREG(st.st_mode) || st.st_size <= 0)
+                missing = need;
+        }
+        if (missing) {
+            fprintf(stderr, "%s: not using %s%s: %s%s is missing, empty or a link\n", files_langs[albw_files_lang].name,
+                    base, sub[i % n], region, missing);
+            if (!why[0]) snprintf(why, sizeof why, "%s%s is missing, empty or a link", region, missing);
+            continue;
+        }
         *convert = usa != rom.usa;
         r = snprintf(root, cap, "%s%s", base, sub[i % n]);
         return r < 0 || (size_t)r >= cap ? "the folder's path is too long" : NULL;
     }
+    if (why[0]) return why;
     fprintf(stderr, "%s: no US_English or EU_English folder with the translation in %s\n", files_langs[albw_files_lang].name, base);
     return "translation files not found";
 }
@@ -808,6 +957,7 @@ static const char * vrom_mount_locked(void) {
     ctx->fmeta_size = fmeta_size;
     ctx->meta_size = data_off;
     ctx->total_size = rom.romfs_l3_size;
+    ctx->files = 0xcbf29ce484222325ULL;
 
     size_t dvis_bytes = (((size_t)dmeta_size / 4u) + 7u) / 8u;
     size_t fvis_bytes = (((size_t)fmeta_size / 4u) + 7u) / 8u;
@@ -823,7 +973,17 @@ static const char * vrom_mount_locked(void) {
         return "cannot load RomFS metadata";
     }
 
+    vrom_refused[0] = 0;
     int rc = vrom_walk_locked(ctx, 0, 0, host, 0);
+    /* the translation's required files must be among those mounted: one the walk could not use (in a linked folder), or
+     * gone since files_lang_root chose the folder, would leave the Chinese text over the stock font */
+    char need[64];
+    for (size_t k = 0; !rc && albw_files_lang && files_need_rel(k, need, sizeof need); k++)
+        if (!(ctx->need_seen & 1u << k)) {
+            fs_warn("translation: %s was not mounted", need);
+            snprintf(vrom_refused, sizeof vrom_refused, "%s could not be used", need);
+            rc = -2;
+        }
     int missing = albw_arabic && ctx->translated != arabic_archive_count();
     free(ctx->dvis);
     free(ctx->fvis);
@@ -833,7 +993,8 @@ static const char * vrom_mount_locked(void) {
         vrom_free_extents(ctx->extents, ctx->n_extents);
         free(ctx->meta);
         free(ctx);
-        return rc == -2 ? "archive reconstruction failed" : rc ? "RomFS walk failed" : "missing translation inputs";
+        if (rc == -2) return vrom_refused[0] ? vrom_refused : "archive reconstruction failed";
+        return rc ? "RomFS walk failed" : "missing translation inputs";
     }
 
     vrom.meta = ctx->meta;
@@ -842,6 +1003,7 @@ static const char * vrom_mount_locked(void) {
     vrom.extents = ctx->extents;
     vrom.n_extents = ctx->n_extents;
     vrom.cap_extents = ctx->cap_extents;
+    vrom.files = ctx->files;
     vrom.active = 1;
     free(ctx);
     fprintf(stderr, "fs: romfs override active: %zu file(s) from %s\n", vrom.n_extents, host ? root : "Arabic");
@@ -2241,11 +2403,25 @@ static int fs_tag_own(void) {
     return rom.usa ? 4 : 0;
 }
 static uint32_t fs_archive_tag(void) { return fs_tags[fs_tag_own()].tag; }
+/* "FRTF", after FSH1 while a files-language is mounted: which copy of its files (vrom_files_mix). The tag above already
+ * keeps the language itself; states without a files-language, and those from before this section, have none. */
+#define FS_FILES_TAG 0x46545246u
+/* skip FS_FILES_TAG if it is next: 1 = there (*files = its value, or b->err when damaged), 0 = not */
+static int fs_files_get(SsBuf *b, uint64_t *files) {
+    SsBuf next = *b;
+    size_t n;
+    if (ss_get_u32(&next) != FS_FILES_TAG || next.err) return 0;
+    const void *p = ss_get_section(b, FS_FILES_TAG, &n);
+    if (p && n == sizeof *files) memcpy(files, p, sizeof *files);
+    else b->err = 1;
+    return 1;
+}
 
 void albw_fs_ss_write(SsBuf *b) {
     pthread_mutex_lock(&fs_lock);
     ss_section(b, fs_archive_tag(), archives, sizeof archives);
     ss_section(b, 0x31485346u, handles, sizeof handles);     /* "FSH1" */
+    if (albw_files_lang && vrom.active) ss_section(b, FS_FILES_TAG, &vrom.files, sizeof vrom.files);
     pthread_mutex_unlock(&fs_lock);
 }
 
@@ -2269,6 +2445,12 @@ int albw_fs_ss_check(SsBuf *b, char *why, size_t whylen) {
         snprintf(why, whylen, "damaged state (files)");
         return -1;
     }
+    uint64_t files = 0;
+    int has_files = fs_files_get(b, &files);
+    if (b->err) {
+        snprintf(why, whylen, "damaged state (translation files)");
+        return -1;
+    }
     for (int i = 0; i < MAX_ARCHIVES; i++) {
         if (arch[i].kind != ARCH_FREE && arch[i].kind != ARCH_ROM && arch[i].kind != ARCH_HOST) {
             snprintf(why, whylen, "damaged state (invalid archive kind)");
@@ -2281,8 +2463,13 @@ int albw_fs_ss_check(SsBuf *b, char *why, size_t whylen) {
     }
     pthread_mutex_lock(&fs_lock);
     int vrom_active = vrom.active;
-    uint64_t vrom_total = vrom.total_size;
+    uint64_t vrom_total = vrom.total_size, vrom_files = vrom.files;
     pthread_mutex_unlock(&fs_lock);
+    if (has_files && (!albw_files_lang || !vrom_active || files != vrom_files)) {
+        snprintf(why, whylen, "the %s%stranslation files changed since this state was saved",
+                 albw_files_lang ? files_langs[albw_files_lang].name : "", albw_files_lang ? " " : "");
+        return -1;
+    }
     for (int i = 0; i < MAX_HANDLES; i++) {
         int k = hnd[i].kind;
         if (k != H_FREE && k != H_ROM && k != H_HOST && k != H_DIR && k != H_VROM) {
@@ -2307,6 +2494,8 @@ void albw_fs_ss_load(SsBuf *b) {
     size_t n;
     const void *arch = ss_get_section(b, fs_archive_tag(), &n);
     const __typeof__(handles[0]) *hnd = ss_get_section(b, 0x31485346u, &n);
+    uint64_t files;
+    fs_files_get(b, &files);   /* checked by albw_fs_ss_check */
     pthread_mutex_lock(&fs_lock);
     for (int i = 0; i < MAX_HANDLES; i++) {
         int keep = hnd[i].kind == H_HOST && handles[i].kind == H_HOST && handles[i].fd >= 0 && !handles[i].closed;

@@ -1703,11 +1703,13 @@ __attribute__((weak)) int albw_menu_context(int no_player) {
 /* sdk/menu_control.c: a cutscene, dialogue or other event is running, or there is no player. */
 __attribute__((weak)) int albw_menu_event(int context) { return context != MENU_FIELD; }
 __attribute__((weak)) int albw_menu_page(void) { return ALBW_PAGE_NONE; }
-__attribute__((weak)) void albw_menu_info_key(PlatInput *p) { (void)p; }
+__attribute__((weak)) void albw_menu_info_key(PlatInput *p, int on) { (void)p; (void)on; }
+__attribute__((weak)) void albw_menu_ss_loaded(void) {}
 __attribute__((weak)) int albw_menu_info_open(void) { return 0; }
 __attribute__((weak)) int albw_strip_has_pouch(void) { return 0; }
 static void pause_view_update(int menu_open);   /* pause_view.c */
-static int g_backdrop_ready;
+static void pause_view_reset(void);
+__attribute__((weak)) int albw_gfx_screens_shown(void);   /* sdk/gfx.c (qol_plat.c: 1 without it) */
 static Target *pause_backdrop(void);
 static void pause_view_draw(GLuint fbo, const Layout *l);
 static int g_not_playing;   /* an event or the game's pause menu; set by plat_poll */
@@ -2952,7 +2954,8 @@ __attribute__((weak)) void albw_menu_start(PlatInput *p, int context, int on) {
 
 static void plat_ss_reset_ui(void) {
     rb_invalidate_all();
-    g_backdrop_ready = 0;   /* a still picture of the old scene */
+    pause_view_reset();   /* a still picture of the old scene */
+    albw_menu_ss_loaded();   /* the held contact against the loaded game's pressed buttons (sdk/menu_control.c) */
     g_title_prompt = 0;
     g_title_pending = 0;
     g_title_rb_frame = 0;
@@ -3132,7 +3135,7 @@ int plat_poll(void) {
         /* the Pause: Select keeps acting as Start, so it also closes what it opened */
         albw_menu_start(&in, context, ss_active && g_layout_cfg.ss_start && !g_layout_cfg.show_bottom &&
                                       !g_ss_front && !g_menu_open);
-        if (ss_active) albw_menu_info_key(&in);
+        albw_menu_info_key(&in, ss_active);
         g_menu_overlay = albw_menu_input(&in, context);
         plat_qol_rec_menu(g_menu_overlay || albw_strip_active());   /* ALBW_RECORD: not in the recording */
         pause_view_update(ss_active && g_menu_overlay);

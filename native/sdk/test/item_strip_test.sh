@@ -45,7 +45,7 @@ clang "${flags[@]}" -std=gnu11 -Wno-deprecated-non-prototype -Wno-error=int-conv
     "$src/work8/ds_srv/ds3/func_00427688.c" native/robust/func_0066DA28.c \
     native/hot/func_0012C790.c "$d"/001/func_{0012C85C,0012E878}.c native/compilefix/func_0046019C.c \
     "$d"/004/func_{004A59F8,0047A614,0047A69C,0047A098,0047B5E4,0045FFD4,0045F76C,0045F8B8,0045FA3C,0045FE0C,00460554,00460710,0045FCE4,0045FBD0,0045F574}.c \
-    native/sdk/{item_strip,menu_control,hits}.c native/sdk/test/item_strip_test.c "$tmp"/*.o \
+    native/sdk/{item_strip,menu_control,menu_gesture,hits}.c native/sdk/test/item_strip_test.c "$tmp"/*.o \
     -Wl,--gc-sections -lm -o "$tmp/test"
 args=()
 if [[ -f build/data/gamedata.o ]]; then

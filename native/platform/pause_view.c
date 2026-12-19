@@ -21,8 +21,15 @@ enum { INFO_HALF_W = 161, INFO_Y = 4, INFO_H = 168, INFO_CORNER = 13 };
 static void pause_view_update(int menu_open) {
     g_pause.page = menu_open ? albw_menu_page() : ALBW_PAGE_NONE;
     g_pause.info = g_pause.page && albw_menu_info_open();
-    g_pause.pouch = albw_strip_has_pouch();
+    g_pause.pouch = g_pause.page == ALBW_PAGE_ITEMS && albw_strip_has_pouch();
     if (!menu_open) g_backdrop_ready = 0;   /* kept while a message hides it */
+}
+
+/* A save state was loaded (plat_ss_reset_ui): the next composite runs before the next poll, so the page polled
+ * before the load must not be drawn over the loaded game. */
+static void pause_view_reset(void) {
+    memset(&g_pause, 0, sizeof g_pause);
+    g_backdrop_ready = 0;
 }
 
 static void backdrop_resize(int w, int h) {
@@ -53,6 +60,9 @@ static void backdrop_take(void) {
  * framebuffer, viewport and uniforms. */
 static __attribute__((noinline)) Target *pause_backdrop(void) {
     if (!g_pause.page) return NULL;
+    /* After a load the top screen holds the old scene or present_now's fill colour until the loaded game shows a
+     * frame: no still of that (qol_plat.c: no slot picture either). */
+    if (!g_backdrop_ready && !albw_gfx_screens_shown()) return NULL;
     if (!g_backdrop_ready) backdrop_take();
     return &g_backdrop;
 }
@@ -112,7 +122,8 @@ static const char *pause_help_text(void) {
         return g_pause.pouch ? "A: Set to Y    X: Set to X    Y: Info    L / R: Page    B: Close"
                              : "A: Set to Y    Y: Info    L / R: Page    B: Close";
     case ALBW_PAGE_GEAR: return "Y: Info    L / R: Page    B: Close";
-    default: return "A: Select    L / R: Page    B: Close";
+    case ALBW_PAGE_MAP: return "A: Select    L / R: Page    B: Close";
+    default: return "A: Select    B: Close";   /* Warp: no page turn */
     }
 }
 

@@ -108,6 +108,7 @@ extern void func_0045F614(void), func_0046017C(void), func_0045FBC0(void), func_
 extern void func_0045F8B8(void), func_0045FA3C(void), func_0045FE0C(void), func_00460554(void);
 extern void func_0045FBD0(void), func_0012E878(void *), func_004B99AC(void), func_0047A69C(void *), func_0047A614(void *), func_0045F574(void *);
 int albw_menu_input(PlatInput *,int);
+int albw_strip_has_pouch(void);
 
 static void prepare(int count, int y, int x)
 {
@@ -479,6 +480,18 @@ int main(int argc,char **argv)
     press(toward3);
     for (int i=0;i<123;++i) press(0);
     closed(); assert(!decisions && !moves);
+    /* The pouch (X) is read every poll, also before a player is bound to PlayerData (+0x10). */
+    prepare(4,2,3);
+    W(actor,0x40c+0x28+4*0x27)=1;   /* 0055696C(PlayerData, 0x27) */
+    assert(albw_strip_has_pouch());
+    W(player,16)=0;
+    assert(!albw_strip_has_pouch());
+    W(player,16)=P(actor);
+    data_0070FB60[0]=0;
+    assert(!albw_strip_has_pouch());
+    data_0070FB60[0]=P(player);
+    W(actor,0x40c+0x28+4*0x27)=0;
+    assert(!albw_strip_has_pouch());
     printf("item_strip OK (105 slider cases, %s order, native decisions and cancels)\n",
            argc>1?"local":"synthetic");
 }

@@ -39,7 +39,12 @@ static struct {
 } picker;
 
 int albw_strip_active(void) { return picker.strip != 0; }
-int albw_strip_has_pouch(void) { return data_0070FB60[0] && func_0055696C(data_0070FB60[0], 0x27); }
+/* 0055696C reads through the bound player (+0x10): none yet, no pouch. */
+int albw_strip_has_pouch(void)
+{
+    uint32_t pd = data_0070FB60[0];
+    return pd && W(pd,0x10) && func_0055696C(pd, 0x27);
+}
 int albw_strip_preview(uint32_t layout) { return layout && picker.opening == layout; }
 
 static int available(uint32_t player)

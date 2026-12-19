@@ -12,7 +12,8 @@ size_t yaz0_size(const uint8_t *s, size_t n) {
     return (size_t)((uint32_t)s[4] << 24 | (uint32_t)s[5] << 16 | (uint32_t)s[6] << 8 | s[7]);
 }
 
-int yaz0_decompress(const uint8_t *src, size_t n, uint8_t *dst, size_t dst_size) {
+/* exact: a back-reference longer than the output left is an error, not clipped (see yaz0.h) */
+static int decode(const uint8_t *src, size_t n, uint8_t *dst, size_t dst_size, int exact) {
     if (!yaz0_is(src, n)) return -1;
     size_t si = 16, di = 0;
     uint32_t group = 0, bits = 0;
@@ -37,7 +38,10 @@ int yaz0_decompress(const uint8_t *src, size_t n, uint8_t *dst, size_t dst_size)
                 len += 2;
             }
             if (dist > di) return -1;
-            if (len > dst_size - di) len = dst_size - di;
+            if (len > dst_size - di) {
+                if (exact) return -1;
+                len = dst_size - di;
+            }
             for (size_t k = 0; k < len; k++, di++) dst[di] = dst[di - dist];
         }
         group <<= 1;
@@ -45,6 +49,9 @@ int yaz0_decompress(const uint8_t *src, size_t n, uint8_t *dst, size_t dst_size)
     }
     return 0;
 }
+
+int yaz0_decompress(const uint8_t *src, size_t n, uint8_t *dst, size_t dst_size) { return decode(src, n, dst, dst_size, 0); }
+int yaz0_decompress_exact(const uint8_t *src, size_t n, uint8_t *dst, size_t dst_size) { return decode(src, n, dst, dst_size, 1); }
 
 uint8_t *yaz0_decompress_alloc(const uint8_t *src, size_t n, size_t *out_size) {
     size_t sz = yaz0_size(src, n);

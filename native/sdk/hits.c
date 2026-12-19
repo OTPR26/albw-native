@@ -96,6 +96,40 @@ int albw_aim(const AlbwHit *h, int index, int *x, int *y)
     return 0;
 }
 
+/* The touch page's buttons the game holds pressed (002BFF00 sets 8 on a new contact inside one). With no contact on
+ * its next read, 002BFF00 takes that as a release there, the tap that acts (0x10). Finds a point (x, y on the bottom
+ * screen) inside none of them, by the game's own pane test (004077E4): a contact there is one slid off, and 002BFF00
+ * drops each press itself (0x20, which the button's own code sees, 0047495C), pressing nothing else (not a new
+ * contact). 0 when none is pressed. A press with no such point (a box over the whole screen) is dropped here, as
+ * 002BFF00 drops one whose owner has closed: 8 cleared, no 0x10 or 0x20. */
+int albw_hits_slide_off(int *x, int *y)
+{
+    static const int16_t spot[][2] = {{0, 0}, {319, 0}, {0, 239}, {319, 239}, {160, 0}, {160, 239}, {0, 120}, {319, 120}};
+    uint32_t page = albw_touch_page(), held[HIT_CAP];
+    int n = 0;
+    if (!page || !(U32(page, 0x18) & 0x80) || !(U32(page, 0x68) & 4)) return 0;
+    uint32_t head = page + 0x58, off = U32(page, 0x64), node = U32(page, 0x5C);
+    for (int guard = 0; node && node != head && guard < 256 && n < HIT_CAP; guard++, node = U32(node, 4)) {
+        uint32_t hit = node - off, owner = U32(hit, 0);
+        if ((U16(hit, 0x16) & 0x48) == 0x48 && U32(hit, 4) && owner && U8(owner, 0xD) == 3 && U8(owner, 0xE) == 3)
+            held[n++] = hit;
+    }
+    if (!n) return 0;
+    for (unsigned s = 0; s < sizeof spot / sizeof *spot; s++) {
+        float point[] = {spot[s][0] - 160.0f, 120.0f - spot[s][1]};
+        int i = 0;
+        while (i < n && !func_004077E4(U32(held[i], 4), point)) i++;
+        if (i < n) continue;
+        *x = spot[s][0], *y = spot[s][1];
+        return 1;
+    }
+    for (int i = 0; i < n; i++) {
+        *(uint16_t *)(uintptr_t)(held[i] + 0x16) &= 0xffc7;
+        *(uint32_t *)(uintptr_t)(held[i] + 8) = 0;
+    }
+    return 0;
+}
+
 /* A map has no fixed button table. Use the nearest centre within 45
  * degrees. On a ragged row several panes may lead to one neighbour,
  * so an immediate reverse follows the actual move, by live pane ID. */

@@ -1,7 +1,9 @@
 /* R3 freezes the field map only. Scripted pages run live and native
- * children keep their own input and freeze lifetimes. State travels in .ssmap. */
+ * children keep their own input and freeze lifetimes. State travels in .ssmap, but for the keys and contact the
+ * player holds on the description popup (menu_gesture.h). */
 #include "hits.h"
 #include "item_strip.h"
+#include "menu_gesture.h"
 #include "../platform/platform.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -433,23 +435,28 @@ void albw_menu_start(PlatInput *p, int context, int on)
 }
 
 /* The paused menu's page, for the port's own drawing. None in the live overlay of a tutorial or while the
- * game shows a message: the top screen must be seen then. */
+ * game shows a message: the top screen must be seen then. Other: Warp and the map's other states (no L / R). */
 int albw_menu_page(void)
 {
     uint32_t ui = data_007142C8[0];
     uint32_t root = ui ? WORD(ui, 0x80) : 0;
     if (!menu.root || menu.root != root || menu.prompt_ui || event_owns(ui)) return ALBW_PAGE_NONE;
     int state = BYTE(root, 0x78);
-    return state == ITEMS ? ALBW_PAGE_ITEMS : state == GEAR ? ALBW_PAGE_GEAR : ALBW_PAGE_MAP;
+    return state == ITEMS ? ALBW_PAGE_ITEMS : state == GEAR ? ALBW_PAGE_GEAR :
+           state == MAP ? ALBW_PAGE_MAP : ALBW_PAGE_OTHER;
 }
 
-/* Single-screen mode: Y shows the selected item's description; Y, A or B puts it away. */
+/* Single-screen mode: Y shows the selected item's description; Y, A, B or a new touch puts it away. The keys and
+ * contact held are albw_menu_hands (menu_gesture.h), outside save states. */
 static struct {
     int open;
-    uint32_t keys, eaten;   /* as last held; presses the game must not see */
     uint32_t send;          /* a key pressed for the player, until the game has read it */
     uint32_t send_read;     /* albw_input_reads when it was pressed */
+    int check;              /* Gear: open only if the game shows a description for that key */
+    uint32_t slot;          /* Gear: the piece asked about (26 and up: none selected yet) */
 } info;
+
+enum { INFO_SETTLE = 2 };   /* reads after the key for the description to come up */
 
 /* The game has a description up (0051ABE4 shows the window at +0x70, 0051AD10 hides it). */
 static int description_up(void)
@@ -464,46 +471,100 @@ int albw_menu_info_open(void)
     return info.open && description_up();
 }
 
-/* Has the player picked a piece of equipment yet? Gear opens with none selected. */
-static int gear_selected(void)
+/* The piece of equipment selected; 26 and up: none yet (Gear opens with none selected). */
+static uint32_t gear_slot(void)
 {
     uint32_t page = WORD(data_007142C8[0], 0x54);
     uint32_t body = page ? WORD(page, 0x78) : 0;
-    return body && WORD(body, 0x130) < 26;
+    return body ? WORD(body, 0x130) : 26;
 }
 
-/* In Gear, A makes the game show the description (native_page), and a direction selects the first piece. */
+/* In Gear, A makes the game show the description (native_page), and a direction selects the first piece. The keys
+ * pressed with it, and a contact, are the request's until let go. */
 static void show_gear_info(uint32_t pressed)
 {
-    info.open = 1;
-    info.eaten |= pressed;
-    info.send = gear_selected() ? KEY_A : KEY_DRIGHT;
+    info.open = info.check = 1;
+    albw_menu_hands.eaten |= pressed;
+    info.slot = gear_slot();
+    info.send = info.slot < 26 ? KEY_A : KEY_DRIGHT;
     info.send_read = albw_input_reads;
 }
 
-void albw_menu_info_key(PlatInput *p)
+/* on: single-screen mode. Runs on every poll (not in a replay), so that off closes the popup, and a key the popup
+ * took stays its own until let go. A contact (mouse, or the stylus finger on Android) is a key here: the popup
+ * covers most of the page, so a touch while it is up must not reach the page under it. A new one puts it away, and
+ * is the popup's until let go. Y does not bring it up over a contact the game has read: that one is on whatever it
+ * touched (002BFF00 holds the button pressed, 8), and taken away there it would be a release on it, a tap (0x10).
+ * One the game has not read yet, pressed with Y or in the same frame, is the popup's: Y wins. */
+void albw_menu_info_key(PlatInput *p, int on)
 {
-    uint32_t held = p->held & (KEY_A | KEY_B | KEY_Y);
-    uint32_t pressed = held & ~info.keys;
-    int page = albw_menu_page();
-    info.keys = held;
-    info.eaten &= held;
+    uint32_t held = p->held & (KEY_A | KEY_B | KEY_Y | KEY_TOUCH);
+    uint32_t pressed = held & ~albw_menu_hands.keys;
+    int page = on ? albw_menu_page() : ALBW_PAGE_NONE;
+    albw_menu_hands.keys = held;
+    albw_menu_hands.eaten &= held;
+    if (pressed & KEY_TOUCH) albw_menu_hands.touch_read = albw_input_reads;
+    int read = (held & ~albw_menu_hands.eaten & KEY_TOUCH) && albw_menu_hands.touch_read != albw_input_reads;
+    if (info.send_read != albw_input_reads) info.send = 0;
+    /* Gear: the popup is for the piece asked about, once the game has read the key. One not found yet has no
+     * description (00463E98 hides it): no popup then. Nor for a description that comes up later, or for a piece the
+     * player has moved on to meanwhile. Settled before a key or contact counts as putting the popup away. */
+    if (info.check && !info.send) {
+        uint32_t slot = page == ALBW_PAGE_GEAR ? gear_slot() : 26;
+        if (info.slot >= 26) info.slot = slot;   /* none was selected: the piece the direction sent selects */
+        if (!info.open) info.check = 0;
+        else if (page != ALBW_PAGE_GEAR || slot != info.slot || albw_input_reads - info.send_read > INFO_SETTLE)
+            info.open = info.check = 0;
+        else if (description_up()) info.check = 0;
+    }
     if (page != ALBW_PAGE_ITEMS && page != ALBW_PAGE_GEAR) {
         info.open = info.send = 0;
     } else if (pressed && albw_menu_info_open()) {
         info.open = 0;
-        info.eaten |= pressed;
+        albw_menu_hands.eaten |= pressed;
     } else if (page == ALBW_PAGE_GEAR && (pressed & (KEY_A | KEY_Y))) {
-        show_gear_info(pressed);
+        if (read) albw_menu_hands.eaten |= pressed;   /* nothing asked for; the keys are still not the game's */
+        else show_gear_info(pressed | (held & KEY_TOUCH));   /* a contact not read yet is the request's too */
     } else if (pressed & KEY_Y) {
-        info.open = description_up();   /* an empty slot has none */
-        info.eaten |= KEY_Y;
+        info.open = !read && description_up();   /* an empty slot has none */
+        albw_menu_hands.eaten |= KEY_Y;
     } else if (pressed) {
         info.open = 0;
     }
-    p->held &= ~info.eaten;
-    if (info.send_read != albw_input_reads) info.send = 0;
+    if (albw_menu_info_open()) albw_menu_hands.eaten |= held & KEY_TOUCH;
+    /* After a load the game can hold a button pressed under a contact of the saved state (002BFF00, 8). If the
+     * contact held now is the popup's, the game would see it let go there, a tap (0x10). Show it slid off those buttons
+     * for the game's next read first, even if let go meanwhile: the game drops the presses itself (0x20). */
+    if (albw_menu_hands.loaded) {
+        int x, y;
+        albw_menu_hands.loaded = 0;
+        if ((held & albw_menu_hands.eaten & KEY_TOUCH) && albw_hits_slide_off(&x, &y)) {
+            albw_menu_hands.slide = 1;
+            albw_menu_hands.slide_x = x, albw_menu_hands.slide_y = y;
+            albw_menu_hands.slide_read = albw_input_reads;
+        }
+    }
+    p->held &= ~albw_menu_hands.eaten;
+    if (albw_menu_hands.eaten & KEY_TOUCH) p->touch = 0;
+    if (albw_menu_hands.slide && albw_menu_hands.slide_read == albw_input_reads) {
+        p->touch = 1;
+        p->touch_x = albw_menu_hands.slide_x;
+        p->touch_y = albw_menu_hands.slide_y;
+        p->held |= KEY_TOUCH;
+    } else {
+        albw_menu_hands.slide = 0;
+    }
     p->held |= info.send;
+}
+
+/* A save state was loaded (plat_ss_loaded): the game's touch state is the saved one, the player's hands are not. A
+ * contact held across the load is the loaded game's from its next read on, unless it is the popup's (then
+ * albw_menu_info_key shows it off what the game holds pressed). */
+void albw_menu_ss_loaded(void)
+{
+    albw_menu_hands.loaded = 1;
+    albw_menu_hands.slide = 0;
+    albw_menu_hands.touch_read = albw_input_reads - 1;
 }
 
 static void swallow_keys(PlatInput *p)
@@ -666,10 +727,11 @@ int albw_menu_input(PlatInput *p, int context)
         /* B goes through the original close animations, 8 times 15 of the game's
          * reads apart: opening transitions would have ignored the first edge. Each
          * B is held until one of the game's reads has seen it, and the reads in
-         * between see it let go, so each one is a new press. */
+         * between see it let go, so each one is a new press. After the last, a page asked for (L / R) is given
+         * up: a later close by the game or a tab must not open it. */
         if (menu.closing && albw_input_reads - menu.closing_read >= 15) {
             menu.closing_read = albw_input_reads;
-            if (++menu.closing > 8) menu.closing = 0;
+            if (++menu.closing > 8) menu.closing = menu.want = 0;
         }
         if (menu.closing) {
             int owns_page = page && (page == root || (state == GEAR && page == WORD(ui,0x54)) ||

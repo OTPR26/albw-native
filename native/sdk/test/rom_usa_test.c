@@ -16,6 +16,7 @@
 
 int albw_arabic, albw_files_lang;
 uint8_t *region_archive(const uint8_t *f, size_t n, const uint8_t *r, size_t m, size_t *o) { (void)f; (void)n; (void)r; (void)m; (void)o; return NULL; }
+const char *region_archive_check(const uint8_t *f, size_t n) { (void)f; (void)n; return NULL; }
 static int arabic_chosen;                 /* layout.cfg `language ar`: what services.c's cfg_language sets */
 int cfg_language(void) { albw_arabic |= arabic_chosen; return 1; }
 size_t arabic_archive_count(void) { return 0; }

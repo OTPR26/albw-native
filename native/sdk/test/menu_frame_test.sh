@@ -16,7 +16,7 @@ clang "${flags[@]}" -Idecomp/include -std=gnu11 -c "$d/001/func_00166720.c" \
     -o "$tmp/hits.o"
 clang "${flags[@]}" -Idecomp/include -Wno-error=int-conversion -c "$d/004/func_0048F7D4.c" -o "$tmp/edges.o"
 clang "${flags[@]}" -Idecomp/include -std=gnu11 -Wl,--gc-sections \
-    native/sdk/{menu_control,hits,services}.c native/sdk/test/menu_frame_test.c \
+    native/sdk/{menu_control,menu_gesture,hits,services}.c native/sdk/test/menu_frame_test.c \
     decomp/src/src/work8/lead/matched_1020/0048BDDC.c \
     "$d"/001/func_{0019ADE8,0012E878}.c "$d"/002/func_{002BFF00,002C0174}.c \
     "$d"/004/func_{0048D210,00489B3C,0048D4B4,004AB57C,0048F6C4,004946A4,0048F3D8}.c \
