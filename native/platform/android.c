@@ -206,8 +206,13 @@ void albw_android_setup(void) {
                                              ".local/share/albw-port/chinese"};
         for (size_t i = 0; i < sizeof shared / sizeof *shared; i++) {
             snprintf(d, sizeof d, "%s/%s", g_base, shared[i]);
-            mkdir(d, 02775);
-            if (chmod(d, 02775)) fprintf(stderr, "android: cannot open %s to other programs (%s)\n", d, strerror(errno));
+            if (mkdir(d, 02775) && errno != EEXIST)
+                fprintf(stderr, "android: cannot make %s (%s)\n", d, strerror(errno));
+            struct stat st;   /* a file there (not a folder) keeps its mode: chmod would make it group-writable */
+            if (stat(d, &st) || !S_ISDIR(st.st_mode))
+                fprintf(stderr, "android: %s is not a folder, left as it is\n", d);
+            else if (chmod(d, 02775))
+                fprintf(stderr, "android: cannot open %s to other programs (%s)\n", d, strerror(errno));
         }
     }
     /* ALBW_ANDROID_SHARED_DIRS_END */

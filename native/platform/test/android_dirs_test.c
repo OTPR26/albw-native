@@ -43,6 +43,27 @@ int main(int argc, char **argv) {
         CHECK(folder_exists, dirs[i]);
         if (folder_exists) CHECK((st.st_mode & 07777) == 02775, dirs[i]);
     }
+    /* a file where a folder goes (a translation copied as a single file, say) is left as it was: chmod 02775 on it
+     * made it group-writable and executable (review round 2 F3) */
+    char root[1200];
+    snprintf(root, sizeof root, "%s/file-case", argv[1]);
+    static const char *const made[] = {"", "/.local", "/.local/share", "/.local/share/albw-port"};
+    for (size_t i = 0; i < sizeof made / sizeof *made; i++) {
+        snprintf(p, sizeof p, "%s%s", root, made[i]);
+        if (mkdir(p, 0755) && errno != EEXIST) { perror(p); return 2; }
+    }
+    snprintf(p, sizeof p, "%s/.local/share/albw-port/portuguese", root);
+    FILE *f = fopen(p, "w");
+    if (!f || fclose(f) || chmod(p, 0644)) { perror(p); return 2; }
+    snprintf(g_base, sizeof g_base, "%s", root);
+    shared_dirs();
+    struct stat st;
+    int file_kept = stat(p, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 07777) == 0644;
+    CHECK(file_kept, "a file at .local/share/albw-port/portuguese");
+    if (!file_kept && stat(p, &st) == 0) fprintf(stderr, "android_dirs_test: its mode is now %04o\n", (unsigned)(st.st_mode & 07777));
+    snprintf(p, sizeof p, "%s/.local/share/albw-port/chinese", root);   /* the others are still made */
+    CHECK(stat(p, &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 07777) == 02775, ".local/share/albw-port/chinese beside it");
+
     if (failures) return 1;
     printf("android_dirs_test: %zu folders made group-writable\n", sizeof dirs / sizeof *dirs);
     return 0;
