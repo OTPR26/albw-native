@@ -111,5 +111,6 @@ and thread stacks. Run `python3 tools/arm64/map_test.py` to verify save-state ra
 
 Passing these tests is not evidence that the whole game works. Gameplay,
 controller/rumble behavior, ordinary saves and same-build save states require
-separate validation with the European ROM. A US ROM is not compatible with this
-project's current address map.
+separate validation with the European ROM. Building needs the European ROM. The
+American ROM uses the same European game code and fixed addresses (the game reads its
+US/ RomFS folders, chosen at run time), but it is untested on ARM64.
