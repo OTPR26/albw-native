@@ -126,7 +126,7 @@ int main(int argc, char **argv) {
                     UiWrapLines pw;
                     ui_text_wrap(dest, sub_px, hb.w, &pw);
                     int path_fits = drawn_lines(hb, sub_px, 3.0f * dp, &pw) >= pw.line_count;
-                    if (!dest_shown && !path_fits && note && at == text) {
+                    if (!dest_shown && !path_fits && note && shown > 0 && at == text) {
                         if (getenv("HELP_FIT_VERBOSE"))
                             printf("menu_help_fit_test: %dx%d pd %.2f ds %.2f ui %d%% with a note: %d lines show, "
                                    "the path alone takes %d: its start shows\n", screens[s].w, screens[s].h,
