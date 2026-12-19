@@ -142,6 +142,52 @@ def defaults_table(src, table):
     return None if re.search(r"(?m)^\s*#", body) else body   # #if: which defaults are compiled is unknown here
 
 
+ANDROID_DIR = "Android/data/io.github.spacestate1.albwnative/files/.local/share/albw-port/"
+
+
+def lang_help(src, android):
+    """The help lines of Esc > File > Game language in menu.c's menu_help as this build compiles them: the string
+    of each return in case MI_LANG (#ifdef / #ifndef ALBW_ANDROID followed, adjacent literals joined)."""
+    f = re.search(r"const char \*menu_help\(int i\) \{(.*?)\n\}\n", src, re.S)
+    c = f and re.search(r"case MI_LANG:(.*?)\n\s*case MI_", f.group(1), re.S)
+    if not c:
+        return None
+    keep, stack = [], []
+    for line in c.group(1).splitlines():
+        p = re.match(r"\s*#\s*(ifdef|ifndef|else|endif)\b\s*(\w*)", line)
+        if p:
+            kw, arg = p.groups()
+            if kw in ("ifdef", "ifndef"):
+                stack.append(True if arg != "ALBW_ANDROID" else android == (kw == "ifdef"))
+            elif kw == "else" and stack:
+                stack[-1] = not stack[-1]
+            elif kw == "endif" and stack:
+                stack.pop()
+            continue
+        if all(stack):
+            keep.append(line)
+    text = re.sub(r"/\*.*?\*/", "", "\n".join(keep), flags=re.S)
+    return ["".join(re.findall(r'"((?:[^"\\]|\\.)*)"', r)) for r in re.findall(r"return\s+(.*?);", text, re.S)]
+
+
+def check_lang_help(src):
+    """Portuguese / Chinese need files the player adds: the help line names their folder. A phone has no README
+    and no ~/.local: there it is the app's own folder (android.c makes both). The desktop text stays."""
+    bad = []
+    for plat in ("desktop", "android"):
+        h = lang_help(src, plat == "android")
+        if not h:
+            return [f"{plat}: menu_help case MI_LANG not found"]
+        for folder in ("portuguese", "chinese"):
+            hits = [t for t in h if folder in t]
+            if plat == "android":
+                if not any(ANDROID_DIR + folder in t and "see README" not in t for t in hits):
+                    bad.append(f"android: the {folder} help line does not name {ANDROID_DIR + folder}")
+            elif not any(f"in the {folder} folder (see README)" in t for t in hits):
+                bad.append(f"desktop: the {folder} help line changed (want 'in the {folder} folder (see README)')")
+    return bad
+
+
 def self_test():
     """The parser against small menu_collect_section bodies: each hides an item behind a condition it must see."""
     def body(text):
@@ -209,6 +255,15 @@ def self_test():
                       "PAD") is not None:
         print("ui_menu_check self-test: a defaults table with a preprocessor line was accepted", file=sys.stderr)
         bad += 1
+    # lang_help: the Android branch for Android, the other for the desktop; literals over two lines are one string
+    fn = ('static const char *menu_help(int i) {\n    switch (i) {\n    case MI_LANG:\n#ifdef ALBW_ANDROID\n'
+          '        if (x) return "a" /* c */\n            "b";\n#else\n        if (x) return "d";\n#endif\n'
+          '        return "e";\n    case MI_QUIT: return "q";\n    }\n}\n')
+    for android, want in ((True, ["ab", "e"]), (False, ["d", "e"])):
+        if lang_help(fn, android) != want:
+            print(f"ui_menu_check self-test: lang_help android={android} gave {lang_help(fn, android)}, want {want}",
+                  file=sys.stderr)
+            bad += 1
     return bad
 
 
@@ -227,6 +282,7 @@ def main():
                 bad.append(f"{plat}: Esc menu {sec} no longer has {item}")
             elif got[item]:
                 bad.append(f"{plat}: Esc menu {sec} adds {item} only under a condition (a player may not find it)")
+    bad += check_lang_help(src)
     inp = open("native/platform/input.c", encoding="utf-8").read()
     for table, col in (("KEYS", 1), ("PAD", 2)):
         t = defaults_table(inp, table)

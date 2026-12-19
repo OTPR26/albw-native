@@ -866,8 +866,17 @@ static MENU_NOINLINE const char *menu_help(int i) {
     case MI_SET_SEL: return "Select a speedrun or practice save-set folder from save-sets/.";
     case MI_SET_LOAD: return "Back up current save files, apply the selected save set, and restart.";
     case MI_LANG:
+#ifdef ALBW_ANDROID   /* no README or ~/.local on a phone: the app's own folder (android.c makes both) */
+        if (menu_language() == 7)
+            return "Copy the translation files to Android/data/io.github.spacestate1.albwnative/files/.local/share/"
+                   "albw-port/portuguese (USB or adb). Restart to apply.";
+        if (menu_language() == 8)
+            return "Copy the translation files to Android/data/io.github.spacestate1.albwnative/files/.local/share/"
+                   "albw-port/chinese (USB or adb). Restart to apply.";
+#else
         if (menu_language() == 7) return "Needs the translation files in the portuguese folder (see README). Restart to apply.";
         if (menu_language() == 8) return "Needs the translation files in the chinese folder (see README). Restart to apply.";
+#endif
         return "Use < and > to choose a language. Restart to apply. Unsaved progress will be lost.";
     case MI_CONTROLS: return "Reload input.cfg from disk after manual edits.";
     case MI_RESET: return "Restart the game cleanly from boot. Unsaved game progress is lost.";
